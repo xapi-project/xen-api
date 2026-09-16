@@ -2044,20 +2044,42 @@ module VM = struct
     let rename_domain di =
       debug "Renaming domain %d from %s to %s" di.Xenctrl.domid old_name
         new_name ;
+      (* Fail before touching the domain if [new_name] is already taken. On
+         failure the domain keeps [old_name], so the caller's cleanup (which
+         uses [old_name]) can still find and destroy it.
+         If a later step fails, the handle is restored to [old_name] for the
+         same reason. *)
+      if DB.exists new_name then
+        raise (Xenopsd_error (Already_exists ("extra", new_name))) ;
       Xenctrl.domain_sethandle xc di.Xenctrl.domid new_name ;
-      ( match when' with
-      | Pre_migration ->
-          (* Write the key to the destination, if it's written on the origin
-             subtree the value will get overwritten by [Domain.move_xstree] *)
-          let origin_uuid_path = Printf.sprintf "/vm/%s/origin-uuid" new_name in
-          debug "xenstore-write %s <- %s" origin_uuid_path old_name ;
-          xs.Xs.write origin_uuid_path old_name
-      | Post_migration ->
-          let final_uuid_path = Printf.sprintf "/vm/%s/final-uuid" old_name in
-          safe_rm xs final_uuid_path
+      ( try
+          ( match when' with
+          | Pre_migration ->
+              (* Write the key to the destination, if it's written on the origin
+                 subtree the value will get overwritten by [Domain.move_xstree] *)
+              let origin_uuid_path =
+                Printf.sprintf "/vm/%s/origin-uuid" new_name
+              in
+              debug "xenstore-write %s <- %s" origin_uuid_path old_name ;
+              xs.Xs.write origin_uuid_path old_name
+          | Post_migration ->
+              let final_uuid_path =
+                Printf.sprintf "/vm/%s/final-uuid" old_name
+              in
+              safe_rm xs final_uuid_path
+          ) ;
+          debug "Moving xenstore tree" ;
+          Domain.move_xstree ~xs di.Xenctrl.domid old_name new_name
+        with e ->
+          (* Keep current backtrace before reverting domain_sethandle *)
+          let bt = Printexc.get_raw_backtrace () in
+          ( try Xenctrl.domain_sethandle xc di.Xenctrl.domid old_name
+            with e' ->
+              warn "Failed to restore domain handle to %s: %s" old_name
+                (Printexc.to_string e')
+          ) ;
+          Printexc.raise_with_backtrace e bt
       ) ;
-      debug "Moving xenstore tree" ;
-      Domain.move_xstree ~xs di.Xenctrl.domid old_name new_name ;
       DB.rename old_name new_name ;
       Watcher.mark_refresh_domains ()
     in
