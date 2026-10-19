@@ -1436,7 +1436,9 @@ let rec bisect f lower upper =
     else
       bisect f lower mid
 
-(* All non best-effort VMs which are running should be kept running at all costs *)
+(* All non best-effort VMs which are running should be kept running at all costs.
+   Keep this equivalent to the database filter in
+   [Xapi_ha_vm_failover.all_protected_vms]. *)
 let vm_should_always_run always_run restart_priority =
   always_run && restart_priority = Constants.ha_restart
 
