@@ -3599,7 +3599,7 @@ let enable_redo_log ~__context ~sr =
      	 * is already in use) *)
   if not (Db.Pool.get_ha_enabled ~__context ~self:pool) then (
     Redo_log.enable_and_flush
-      (Context.database_of __context |> Xapi_database.Db_ref.get_database)
+      (Context.database_of __context)
       Xapi_ha.ha_redo_log Xapi_globs.gen_metadata_vdi_reason ;
     Localdb.put Constants.redo_log_enabled "true"
   ) ;
