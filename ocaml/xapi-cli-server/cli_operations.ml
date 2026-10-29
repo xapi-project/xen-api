@@ -7097,33 +7097,63 @@ let host_get_system_status_capabilities printer rpc session_id params =
     )
 
 let host_get_system_status fd _printer rpc session_id params =
-  let filename = Cli_args.get "filename" params in
+  let filename = Cli_args.get_opt "filename" params in
   let entries = Cli_args.get_default "entries" params "" in
-  let output = try Cli_args.get "output" params with _ -> "tar.bz2" in
-  ( match output with
-  | "tar.bz2" | "tar" | "zip" ->
-      ()
-  | _ ->
-      failwith "Invalid output format. Must be 'tar', 'zip' or 'tar.bz2'"
-  ) ;
+  let output =
+    match
+      System_status_helpers.Output.of_string
+        (Cli_args.get_default "output" params "tar.bz2")
+    with
+    | Some output ->
+        output
+    | None ->
+        failwith "Invalid output format. Must be 'tar', 'zip' or 'tar.bz2'"
+  in
+  let time = Date.now () in
+  let ignore_params = ["filename"; "entries"; "output"] in
+  let hosts = select_hosts rpc session_id params ignore_params in
+  if Option.is_some filename && List.length hosts > 1 then
+    failwith
+      "filename cannot be given when several hosts match. Select a single \
+       host, or use --multiple without filename to get one file per host" ;
+  let uuid host = safe_get_field (field_lookup host.fields "uuid") in
+  let hostname host = safe_get_field (field_lookup host.fields "hostname") in
   let op _ host =
     let doit task_id =
-      let uuid = safe_get_field (field_lookup host.fields "uuid") in
+      let host_uuid = uuid host in
+      let filename =
+        match filename with
+        | Some filename ->
+            filename
+        | None ->
+            let other_hostnames =
+              hosts
+              |> List.filter (fun other -> uuid other <> host_uuid)
+              |> List.map hostname
+            in
+            let host =
+              System_status_helpers.host_identifier ~other_hostnames
+                ~hostname:(hostname host) ~uuid:host_uuid
+            in
+            System_status_helpers.make_filename ~time ~host ~output
+      in
       let someone =
-        try SpecificHost (Client.Host.get_by_uuid ~rpc ~session_id ~uuid)
+        try
+          SpecificHost (Client.Host.get_by_uuid ~rpc ~session_id ~uuid:host_uuid)
         with _ -> Master
       in
       let prefix = uri_of_someone rpc session_id someone in
       let url =
         Printf.sprintf "%s%s?session_id=%s&entries=%s&output=%s&task_id=%s"
           prefix Constants.system_status_uri (Ref.string_of session_id) entries
-          output (Ref.string_of task_id)
+          (System_status_helpers.Output.to_extension output)
+          (Ref.string_of task_id)
       in
       HttpGet (filename, url)
     in
     track_http_operation fd rpc session_id doit "system-status download"
   in
-  ignore (do_host_op rpc session_id op params ["filename"; "entries"; "output"])
+  ignore (do_host_op_on_hosts op params hosts)
 
 let host_set_hostname_live _printer rpc session_id params =
   let host_uuid = Cli_args.get "host-uuid" params in

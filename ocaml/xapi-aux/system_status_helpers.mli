@@ -23,11 +23,15 @@ module Output : sig
   val to_mime : t -> string
 end
 
-val host_identifier : hostname:string -> uuid:string -> string
-(** [host_identifier ~hostname ~uuid] is what identifies a host in the name of
-    its system status report: [hostname], or [uuid] if [hostname] does not
-    satisfy [Cli_protocol.is_valid_hostname], because the xe client would
-    refuse the name. *)
+val host_identifier :
+  other_hostnames:string list -> hostname:string -> uuid:string -> string
+(** [host_identifier ~other_hostnames ~hostname ~uuid] is what identifies a
+    host in the name of its system status report: [hostname], or [uuid] if
+    [hostname] is one of [other_hostnames], the host names of the other hosts
+    whose reports are requested together, or does not satisfy
+    [Cli_protocol.is_valid_hostname]. Nothing prevents hosts from having the
+    same host name, and the xe client would refuse a name containing an
+    invalid one. *)
 
 val make_filename :
   time:Clock.Date.t -> host:string -> output:Output.t -> string

@@ -8,7 +8,7 @@ let uuid = "0b2b1a2e-7a4c-4b1e-9e55-3c5d8a7f6e21"
 let outputs = Output.[Tar; TarBz2; Zip]
 
 let make_filename ~hostname ~output =
-  let host = host_identifier ~hostname ~uuid in
+  let host = host_identifier ~other_hostnames:[] ~hostname ~uuid in
   make_filename ~time ~host ~output
 
 let filename () =
@@ -51,10 +51,17 @@ let accepted_by_xe () =
     )
     hostnames
 
+let shared_hostname () =
+  let other_hostnames = ["host1"; "host2"] in
+  let identifier hostname = host_identifier ~other_hostnames ~hostname ~uuid in
+  check string "shared" uuid (identifier "host1") ;
+  check string "not shared" "host3" (identifier "host3")
+
 let tests =
   [
     test_case "filename" `Quick filename
   ; test_case "accepted by xe" `Quick accepted_by_xe
+  ; test_case "shared host name" `Quick shared_hostname
   ]
 
 let () = run __MODULE__ [(__MODULE__, tests)]

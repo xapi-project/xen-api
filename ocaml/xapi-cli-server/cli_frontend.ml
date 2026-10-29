@@ -981,12 +981,18 @@ let rec cmdtable_data : (string * cmd_spec) list =
     )
   ; ( "host-get-system-status"
     , {
-        reqd= ["filename"]
-      ; optn= ["entries"; "output"]
+        reqd= []
+      ; optn= ["filename"; "entries"; "output"]
       ; help=
-          "Download system status into <filename>.  Entries is a \
-           comma-separated list.  Output may be 'tar', 'tar.bz2' (the default) \
-           or 'zip'."
+          "Download system status into <filename>.  Without filename, the \
+           status of the selected host, or of each selected host with \
+           --multiple, is downloaded into the current directory, under a name \
+           containing the time at which the command started and the host \
+           name.  The host UUID replaces the host name if several of the \
+           selected hosts share it, or if it contains other characters than \
+           letters, digits, '-' and '.'.  filename cannot be given when \
+           several hosts match.  Entries is a comma-separated list.  Output \
+           may be 'tar', 'tar.bz2' (the default) or 'zip'."
       ; implementation= With_fd Cli_operations.host_get_system_status
       ; flags= [Host_selectors]
       }

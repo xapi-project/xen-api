@@ -43,11 +43,12 @@ module Output = struct
         "application/zip"
 end
 
-let host_identifier ~hostname ~uuid =
-  if Cli_protocol.is_valid_hostname hostname then
-    hostname
-  else
+let host_identifier ~other_hostnames ~hostname ~uuid =
+  let is_shared = List.mem hostname other_hostnames in
+  if is_shared || not (Cli_protocol.is_valid_hostname hostname) then
     uuid
+  else
+    hostname
 
 let make_filename ~time ~host ~output =
   let timestamp = Clock.Date.to_iso8601_basic time in
