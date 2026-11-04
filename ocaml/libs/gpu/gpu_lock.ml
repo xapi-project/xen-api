@@ -30,12 +30,22 @@ let key_of_label = function 1 -> On | 2 -> Off | _ -> Pending
 
 let label_of_key = function Pending -> 0 | On -> 1 | Off -> 2
 
-type reason = Busy of string | Stuck of string | Unusable of string
+type helper = Read of Xcp_pci.address
+
+type reason =
+  | Busy of string
+  | Stuck of string
+  | Unusable of string
+  | Not_engaged
 
 type refusal = {reason: reason; holders: int option}
 
 let transient r =
-  match r.reason with Busy _ -> true | Stuck _ | Unusable _ -> false
+  match r.reason with
+  | Busy _ ->
+      true
+  | Stuck _ | Unusable _ | Not_engaged ->
+      false
 
 let reason_text = function
   | Busy what ->
@@ -44,6 +54,8 @@ let reason_text = function
       "a holder of the GPU lock is stuck: " ^ what
   | Unusable why ->
       "the GPU lock is unusable: " ^ why
+  | Not_engaged ->
+      "the GPU lock is not in use on this host"
 
 let describe r =
   Printf.sprintf "%s; holders: %s (see the host's log or gpu-lock-cli status)"
@@ -81,6 +93,10 @@ let local_text = function
       "enable VFs of " ^ Xcp_pci.string_of_address card
   | Vf_disable card ->
       "disable VFs of " ^ Xcp_pci.string_of_address card
+
+let helper_text = function
+  | Read card ->
+      "read " ^ Xcp_pci.string_of_address card
 
 (* A holder as a JSON object of one line, for logs: a process name cannot
    break the line *)
@@ -305,6 +321,33 @@ module Make (B : Lock_rw.S) = struct
       |> Result.fold
            ~ok:(fun h -> with_held h use)
            ~error:(fun r -> raise (Refused r))
+
+  (* No helper runs where the lock is not engaged: one given no lock file
+     would run unlocked. Neither that refusal nor a busy one is logged: a
+     caller that polls skips them, and the helper's reply names the holders *)
+  let delegate t intent ~timeout run =
+    if not (t.engaged ()) then
+      Error {reason= Not_engaged; holders= None}
+    else
+      let (Lock_rw.Lock_file path) = B.rendezvous t.backend host in
+      let ms = Int64.div (Mtime.Span.to_uint64_ns timeout) 1_000_000L in
+      let lock_args =
+        ["--lock-file=" ^ path; Printf.sprintf "--lock-timeout=%Ld" ms]
+      in
+      let outcome =
+        Result.fold ~ok:Result.ok ~error:(function
+          | `Lock_timeout ->
+              Error {reason= Busy (helper_text intent); holders= None}
+          | `Lock_unsafe ->
+              refuse t host (Unusable "the helper found it unsafe twice")
+          )
+      in
+      match run ~lock_args with
+      | Error `Lock_unsafe ->
+          repair t host (waiter t timeout) ~reason:"the helper found it unsafe"
+          |> Fun.flip Result.bind (fun () -> outcome (run ~lock_args))
+      | (Ok _ | Error `Lock_timeout) as first ->
+          outcome first
 
   module Gate = struct
     let ensure t ~timeout = repair t host (waiter t timeout) ~reason:"ensure"
