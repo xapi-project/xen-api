@@ -22,7 +22,7 @@ type event =
   | Unpaused
   | Suspended
   | Shutdown of {forced: bool}
-  | Rebooted of {forced: bool}
+  | Rebooted of {host: API.ref_host; forced: bool}
   | Migrated of {source: API.ref_host; destination: API.ref_host}
   | Snapshotted of {snapshot_name: string}
   | Checkpointed of {snapshot_name: string}

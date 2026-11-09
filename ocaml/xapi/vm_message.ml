@@ -19,7 +19,7 @@ type event =
   | Unpaused
   | Suspended
   | Shutdown of {forced: bool}
-  | Rebooted of {forced: bool}
+  | Rebooted of {host: API.ref_host; forced: bool}
   | Migrated of {source: API.ref_host; destination: API.ref_host}
   | Snapshotted of {snapshot_name: string}
   | Checkpointed of {snapshot_name: string}
@@ -52,6 +52,20 @@ let message = function
   | Cloned _ ->
       Api_messages.vm_cloned
 
+(* Whether the event gives the VM a new domain *)
+let creates_domain = function
+  | Started _ | Resumed _ | Rebooted _ | Migrated _ ->
+      true
+  | Paused
+  | Unpaused
+  | Suspended
+  | Shutdown _
+  | Snapshotted _
+  | Checkpointed _
+  | Snapshot_reverted _
+  | Cloned _ ->
+      false
+
 let body ~__context ~vm event =
   let host_name self = Db.Host.get_name_label ~__context ~self in
   let host_uuid self = Db.Host.get_uuid ~__context ~self in
@@ -73,10 +87,16 @@ let body ~__context ~vm event =
         "shutdown"
     | Shutdown {forced= true} ->
         "shutdown forcibly"
-    | Rebooted {forced= false} ->
-        "rebooted cleanly"
-    | Rebooted {forced= true} ->
-        "rebooted forcibly"
+    | Rebooted {host; forced} ->
+        (* The caller reads [host] before the reboot: VM.resident_on is
+           null after the reboot if the VM halted in between. *)
+        Printf.sprintf "rebooted %s, host: %s (uuid: %s)"
+          ( if forced then
+              "forcibly"
+            else
+              "cleanly"
+          )
+          (host_name host) (host_uuid host)
     | Migrated {source; destination} ->
         Printf.sprintf
           "migrated from host '%s' (uuid: %s) to host '%s' (uuid: %s)"
@@ -94,10 +114,16 @@ let body ~__context ~vm event =
         Printf.sprintf "cloned (new uuid: %s)"
           (Db.VM.get_uuid ~__context ~self:clone)
   in
-  Printf.sprintf "VM '%s' (uuid: %s) %s"
+  let domid =
+    if creates_domain event then
+      Printf.sprintf ", domid: %Ld" (Db.VM.get_domid ~__context ~self:vm)
+    else
+      ""
+  in
+  Printf.sprintf "VM '%s' (uuid: %s) %s%s"
     (Db.VM.get_name_label ~__context ~self:vm)
     (Db.VM.get_uuid ~__context ~self:vm)
-    what
+    what domid
 
 let create ~__context ~vm event =
   let body = body ~__context ~vm event in

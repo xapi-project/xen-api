@@ -2187,19 +2187,23 @@ functor
         let remote_fn = Client.VM.clean_reboot ~vm in
         (* Mark all the VBDs to prevent someone nicking one of the VDIs (or attaching
            			   a conflicting VBD) while the devices are detached *)
-        with_vm_operation ~__context ~self:vm ~doc:"VM.clean_reboot"
-          ~op:`clean_reboot (fun () ->
-            with_vbds_marked ~__context ~vm ~doc:"VM.clean_reboot" ~op:`attach
-              (fun _vbds ->
-                with_vifs_marked ~__context ~vm ~doc:"VM.clean_reboot"
-                  ~op:`attach (fun _vifs ->
-                    (* CA-31903: we don't need to reserve memory for reboot
+        let host =
+          with_vm_operation ~__context ~self:vm ~doc:"VM.clean_reboot"
+            ~op:`clean_reboot (fun () ->
+              let host = Db.VM.get_resident_on ~__context ~self:vm in
+              with_vbds_marked ~__context ~vm ~doc:"VM.clean_reboot" ~op:`attach
+                (fun _vbds ->
+                  with_vifs_marked ~__context ~vm ~doc:"VM.clean_reboot"
+                    ~op:`attach (fun _vifs ->
+                      (* CA-31903: we don't need to reserve memory for reboot
                        because the memory settings can't change across reboot. *)
-                    forward_vm_op ~local_fn ~__context ~vm ~remote_fn
-                )
-            )
-        ) ;
-        Vm_message.create ~__context ~vm (Rebooted {forced= false}) ;
+                      forward_vm_op ~local_fn ~__context ~vm ~remote_fn
+                  )
+              ) ;
+              host
+          )
+        in
+        Vm_message.create ~__context ~vm (Rebooted {host; forced= false}) ;
         update_vbd_operations ~__context ~vm ;
         update_vif_operations ~__context ~vm
 
@@ -2284,7 +2288,7 @@ functor
                 )
             )
         ) ;
-        Vm_message.create ~__context ~vm (Rebooted {forced= true}) ;
+        Vm_message.create ~__context ~vm (Rebooted {host; forced= true}) ;
         update_vbd_operations ~__context ~vm ;
         update_vif_operations ~__context ~vm
 
