@@ -6,7 +6,8 @@
 # - /etc/nsswitch.conf
 # - /etc/pam.d/sshd
 # - /etc/pam.d/hcp_users
-# - /etc/ssh/ssh_config
+# - /etc/ssh/sshd_config.d/50-xapi-extauth-AD.conf, or /etc/ssh/sshd_config
+#   when sshd_config does not include sshd_config.d first
 #
 # This module can be called directly as a plugin.  It handles
 # Active Directory being enabled or disabled as the hosts external_auth_type,
@@ -19,6 +20,7 @@ import abc
 import subprocess
 import os
 import shutil
+import stat
 import tempfile
 import logging
 import logging.handlers
@@ -32,6 +34,9 @@ import XenAPIPlugin
 
 HCP_USERS = "/etc/security/hcp_ad_users.conf"
 HCP_GROUPS = "/etc/security/hcp_ad_groups.conf"
+SSHD_CONFIG = "/etc/ssh/sshd_config"
+SSHD_DROPIN_DIR = "/etc/ssh/sshd_config.d"
+SSHD_DROPIN = os.path.join(SSHD_DROPIN_DIR, "50-xapi-extauth-AD.conf")
 
 
 def setup_logger():
@@ -339,15 +344,65 @@ class NssConfig(KeyValueConfig):
 
 
 class SshdConfig(KeyValueConfig):
-    """Class to manage sshd configuration"""
+    """
+    Class to manage the sshd settings required by AD authentication
+
+    sshd keeps the first value it reads for a keyword. When the first directive
+    of sshd_config includes the drop-in directory, the settings go to a drop-in
+    file and sshd_config is left untouched. Otherwise, they are written to
+    sshd_config itself.
+    """
+
+    ad_keys = (
+        "KbdInteractiveAuthentication",
+        # Deprecated alias of KbdInteractiveAuthentication since OpenSSH 8.7:
+        # set it too, as sshd keeps whichever of both comes first
+        "ChallengeResponseAuthentication",
+        "GSSAPIAuthentication",
+        "GSSAPICleanupCredentials",
+    )
 
     def __init__(self, session, args, ad_enabled=True):
-        super(SshdConfig, self).__init__("/etc/ssh/sshd_config", session, args, ad_enabled,
-                                         sep=" ")
-        value = "yes" if ad_enabled else "no"
-        self._update_key_value("ChallengeResponseAuthentication", value)
-        self._update_key_value("GSSAPIAuthentication", value)
-        self._update_key_value("GSSAPICleanupCredentials", value)
+        super(SshdConfig, self).__init__(SSHD_CONFIG, session, args, ad_enabled, sep=" ")
+        self._value = "yes" if ad_enabled else "no"
+        self._use_dropin = self._includes_dropin_first()
+        self._file_mode = 0o600
+        if self._use_dropin:
+            self._file_path = SSHD_DROPIN
+        else:
+            if os.path.exists(SSHD_CONFIG):
+                # Keep the permissions sshd_config was installed with
+                self._file_mode = stat.S_IMODE(os.stat(SSHD_CONFIG).st_mode)
+            for key in self.ad_keys:
+                self._update_key_value(key, self._value)
+
+    def _includes_dropin_first(self):
+        """Whether the first directive of sshd_config includes the drop-in directory"""
+        for line in self._lines:
+            item = line.split()
+            if item and not item[0].startswith("#"):
+                return item == ["Include", "{}/*.conf".format(SSHD_DROPIN_DIR)]
+        return False
+
+    def _apply_to_cache(self):
+        if self._use_dropin:
+            # Written with "no" too when AD is disabled, to override any
+            # "yes" left in sshd_config by earlier versions of this hook
+            self._lines = ["# Managed by xapi (extauth-hook-AD.py), do not edit."]
+            self._lines += ["{} {}".format(key, self._value) for key in self.ad_keys]
+            self._lines.append("")  # ending new line
+        else:
+            super(SshdConfig, self)._apply_to_cache()
+
+    def _install(self):
+        if os.path.exists(self._file_path):
+            with open(self._file_path, "r", encoding="utf-8") as file:
+                if file.read() == "\n".join(self._lines):
+                    return  # Already up to date
+        if self._use_dropin and not os.path.isdir(SSHD_DROPIN_DIR):
+            os.makedirs(SSHD_DROPIN_DIR)
+            os.chmod(SSHD_DROPIN_DIR, 0o700)
+        super(SshdConfig, self)._install()
 
     def apply(self):
         super(SshdConfig, self).apply()
