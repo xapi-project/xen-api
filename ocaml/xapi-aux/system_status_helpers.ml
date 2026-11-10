@@ -43,6 +43,12 @@ module Output = struct
         "application/zip"
 end
 
+let host_identifier ~hostname ~uuid =
+  if Cli_protocol.is_valid_hostname hostname then
+    hostname
+  else
+    uuid
+
 let make_filename ~time ~host ~output =
   let timestamp = Clock.Date.to_iso8601_basic time in
   Printf.sprintf "system_status-%s-%s.%s" timestamp host

@@ -52,8 +52,9 @@ module Bugtool = struct
   let filename __context output =
     let self = Helpers.get_localhost ~__context in
     let hostname = Db.Host.get_hostname ~__context ~self in
-    System_status_helpers.make_filename ~time:(Clock.Date.now ()) ~host:hostname
-      ~output
+    let uuid = Db.Host.get_uuid ~__context ~self in
+    let host = System_status_helpers.host_identifier ~hostname ~uuid in
+    System_status_helpers.make_filename ~time:(Clock.Date.now ()) ~host ~output
 end
 
 let get_capabilities () = Helpers.get_process_output Bugtool.cmd_capabilities

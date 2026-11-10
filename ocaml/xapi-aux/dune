@@ -1,7 +1,7 @@
 (library
   (name xapi_aux)
   (modes best)
-  (modules :standard \ version_test tar_helpers_test)
+  (modules :standard \ version_test tar_helpers_test system_status_helpers_test)
   (libraries
     astring
     clock
@@ -12,6 +12,7 @@
     tar
     threads.posix
     unix
+    xapi-cli-protocol
     xapi-consts
     xapi-idl.network
     xapi-inventory
@@ -24,11 +25,12 @@
   (wrapped false)
 )
 
-; to run these tests: dune exec ./version_test.exe ./tar_helpers_test.exe
+; to run these tests: dune exec ./version_test.exe ./tar_helpers_test.exe ./system_status_helpers_test.exe
 (tests
- (names version_test tar_helpers_test)
+ (names version_test tar_helpers_test system_status_helpers_test)
   (modes (best exe))
-  (modules version_test tar_helpers_test)
+  (modules version_test tar_helpers_test system_status_helpers_test)
   (package xapi)
   (libraries
-    xapi_aux alcotest cstruct tar unix xapi-stdext-unix))
+    xapi_aux alcotest clock cstruct tar unix xapi-cli-protocol
+    xapi-stdext-unix))

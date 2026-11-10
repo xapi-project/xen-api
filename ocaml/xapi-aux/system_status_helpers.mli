@@ -23,6 +23,12 @@ module Output : sig
   val to_mime : t -> string
 end
 
+val host_identifier : hostname:string -> uuid:string -> string
+(** [host_identifier ~hostname ~uuid] is what identifies a host in the name of
+    its system status report: [hostname], or [uuid] if [hostname] does not
+    satisfy [Cli_protocol.is_valid_hostname], because the xe client would
+    refuse the name. *)
+
 val make_filename :
   time:Clock.Date.t -> host:string -> output:Output.t -> string
 (** [make_filename ~time ~host ~output] is the name under which the system
@@ -31,4 +37,5 @@ val make_filename :
     [time] must be in UTC. It is written in the ISO 8601 basic format
     (20261110T163518Z), so that the name contains no colon: tar would take the
     part before it for the name of a remote host (tar -f host:file), and
-    Windows does not allow it in file names. *)
+    Windows does not allow it in file names. [host] must be given by
+    [host_identifier]. *)
