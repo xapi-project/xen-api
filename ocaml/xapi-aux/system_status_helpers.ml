@@ -44,6 +44,6 @@ module Output = struct
 end
 
 let make_filename ~time ~host ~output =
-  let timestamp = Clock.Date.to_ptime time |> Ptime.to_rfc3339 ~tz_offset_s:0 in
+  let timestamp = Clock.Date.to_iso8601_basic time in
   Printf.sprintf "system_status-%s-%s.%s" timestamp host
     (Output.to_extension output)

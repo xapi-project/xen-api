@@ -28,4 +28,7 @@ val make_filename :
 (** [make_filename ~time ~host ~output] is the name under which the system
     status report of [host], requested at [time], is downloaded. The report
     itself is generated later than [time], when the host handles the request.
-    *)
+    [time] must be in UTC. It is written in the ISO 8601 basic format
+    (20261110T163518Z), so that the name contains no colon: tar would take the
+    part before it for the name of a remote host (tar -f host:file), and
+    Windows does not allow it in file names. *)
