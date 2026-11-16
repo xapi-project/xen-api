@@ -314,3 +314,41 @@ let unmarshal_protocol (fd : Unix.file_descr) =
     let minor', _ = unmarshal_int (minor_str, 0) in
     (major', minor')
   with e -> raise (Unmarshal_failure (e, Buffer.contents buf))
+
+let is_hostname_char = function
+  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '.' ->
+      true
+  | _ ->
+      false
+
+let is_valid_hostname s =
+  let n = String.length s in
+  n > 0
+  && n <= 64
+  && String.for_all is_hostname_char s
+  && s.[0] <> '-'
+  && s.[n - 1] <> '-'
+
+(* system_status-<timestamp>-<hostname>.<tar|tar.bz2|zip>, where the
+   timestamp is a UTC time written by [Clock.Date.to_iso8601_basic] *)
+let system_status_filename_re =
+  Re.compile
+    (Re.whole_string
+       (Re.Posix.re
+          {|system_status-[0-9]{8}T[0-9]{6}Z-(.+)\.(tar|tar\.bz2|zip)|}
+       )
+    )
+
+let is_system_status_filename name =
+  match Re.exec_opt system_status_filename_re name with
+  | Some groups ->
+      is_valid_hostname (Re.Group.get groups 1)
+  | None ->
+      false
+
+let is_server_filename_accepted ~command filename =
+  match command with
+  | "host-get-system-status" ->
+      is_system_status_filename filename
+  | _ ->
+      false

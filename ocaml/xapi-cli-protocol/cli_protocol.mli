@@ -72,3 +72,22 @@ val marshal_protocol : Unix.file_descr -> unit
 exception Not_a_cli_server
 
 val unmarshal_protocol : Unix.file_descr -> int * int
+
+(** {2 Names of downloaded files chosen by the server}
+
+    The xe client writes a downloaded file only if its name appears on its
+    command line, or if [is_server_filename_accepted] accepts it. *)
+
+val is_valid_hostname : string -> bool
+(** [is_valid_hostname s] holds if [s] is made of ASCII letters, digits, '-'
+    and '.', does not start or end with '-', and is 1 to 64 characters long. *)
+
+val is_server_filename_accepted : command:string -> string -> bool
+(** [is_server_filename_accepted ~command name] holds if the xe client may
+    write a file called [name], chosen by the server, while running [command].
+    For host-get-system-status, [name] must be of the form
+    system_status-<timestamp>-<hostname>.<tar|tar.bz2|zip>, with a UTC
+    timestamp in the ISO 8601 basic format (20261110T163518Z) and a host name
+    accepted by [is_valid_hostname]. Such a name contains no '/' and does not
+    start with a dot, so the file is created in the current directory and is
+    not hidden. *)
