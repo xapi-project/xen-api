@@ -17,7 +17,6 @@
 
 open Xapi_stdext_unix
 
-(** Used to ensure that we actually are talking to a thin CLI server *)
 let major = 0
 
 let minor = 2
@@ -26,37 +25,20 @@ let minor = 2
     a totally different kind of server (eg a standard HTTP server) *)
 let prefix = "XenSource thin CLI protocol"
 
-(* Be careful to add/remove/modify the commands. The CLI interface is expected
-   to be extreme stable. Please keep following in mind when doing the changes:
-     1. backwards compatibility support. E.g. a very old CLI client may need to
-        be supported still,
-     2. a new command should be one for general purpose only rather than for a
-        specific usage. *)
-
-(** Command sent by the server to the client.
-    If the command is "Save" then the server waits for "OK" from the client
-    and then streams a list of data chunks to the client. *)
 type command =
   | Print of string
-  | Debug of string (* debug message to optionally display *)
-  | Load of string (* filename *)
-  | HttpGet of string * string (* filename * path *)
-  | HttpPut of string * string (* filename * path *)
-  | HttpConnect of string (* path *)
-  | Prompt (* request the user enter some text *)
-  | Exit of int (* exit with a success or failure code *)
-  | Error of string * string list (* code params *)
+  | Debug of string
+  | Load of string
+  | HttpGet of string * string
+  | HttpPut of string * string
+  | HttpConnect of string
+  | Prompt
+  | Exit of int
+  | Error of string * string list
   | PrintStderr of string
 
-(* print something to stderr *)
-
-(** In response to a server command, the client sends one of these.
-    If the command was "Load" or "Prompt" then the client sends a list
-    of data chunks. *)
 type response = OK | Wait | Failed
 
-(** When streaming binary data, send in chunks with a known length and a
-    special End marker at the end. *)
 type blob_header = Chunk of int32 | End
 
 type message = Command of command | Response of response | Blob of blob_header
@@ -274,7 +256,6 @@ let marshal_message = function
 let write_string (fd : Unix.file_descr) buf =
   Unixext.really_write fd buf 0 (String.length buf)
 
-(** Marshal a message to a file descriptor prefixing it with total header length *)
 let marshal (fd : Unix.file_descr) x =
   let payload = marshal_message x in
   write_string fd (marshal_int (String.length payload)) ;
@@ -297,7 +278,6 @@ let unmarshal_message pos =
   | n ->
       raise (Unknown_tag ("blob_header", n))
 
-(** Unmarshal a message from a file descriptor *)
 let unmarshal (fd : Unix.file_descr) =
   let buf = Buffer.create 0 in
   try
@@ -313,8 +293,6 @@ let unmarshal (fd : Unix.file_descr) =
 
 let marshal_protocol (fd : Unix.file_descr) =
   write_string fd (prefix ^ marshal_int major ^ marshal_int minor)
-
-exception Protocol_mismatch of string
 
 exception Not_a_cli_server
 
