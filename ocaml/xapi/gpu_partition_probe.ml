@@ -293,8 +293,7 @@ let case_of_probe ~gpu_instances ~(error : Wire.Envelope.Core.nullable_error)
   in
   match (data.probe, mode) with
   | Some {result= Known Probe.Case.Partitions; _}, Some mode
-    when mig_on && gpu_instances <> [] && List.for_all recordable gpu_instances
-    ->
+    when mig_on && gpu_instances <> [] ->
       Ok (Partitions {mode; gpu_instances})
   | Some {result= Known Probe.Case.None_carved; _}, Some mode
     when (not mig_on) || profiles = Some (Known Wire.Geometry.Profiles_status.Ok)
@@ -464,6 +463,7 @@ let case_of_pages ~bdf ({first; next} as pages) =
             gi.placement.size
       )
       gpu_instances ;
+    let* () = require (List.for_all recordable gpu_instances) in
     case_of_probe ~gpu_instances ~error:first.core.error first.mode.data
   ) else
     decode_failed

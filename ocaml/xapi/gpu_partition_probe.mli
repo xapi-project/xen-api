@@ -44,7 +44,7 @@ type t =
             (** those of every page, in order. Each has a name that the
                 helper does not flag and that is valid XML text,
                 and a placement on the GPU; a reply with any other is
-                unreadable *)
+                unreadable, whatever its case *)
     }
   | None_carved of {mode: Gpu.Partition_mode.mode}
       (** can be divided, is not *)

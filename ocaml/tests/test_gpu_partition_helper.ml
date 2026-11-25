@@ -422,6 +422,18 @@ let decoding =
   ; reads "a GPU instance whose name the helper flags is refused"
       [with_instances [{gpu_instance with name_status= Some (Known Invalid)}]]
       refused
+  ; reads
+      "a GPU instance whose name the helper flags is refused when the MIG mode \
+       is unknown"
+      [
+        with_probe ~reason:(Value (Known Mode_unknown)) (Known Unreadable)
+          (with_mig (mig_mode Unknown Enabled)
+             (with_instances
+                [{gpu_instance with name_status= Some (Known Invalid)}]
+             )
+          )
+      ]
+      refused
   ; reads "a GPU instance whose name is not valid XML text is refused"
       [with_instances [{gpu_instance with profile_name= "MIG 1g.24gb\x01"}]]
       refused
