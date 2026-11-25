@@ -17,6 +17,11 @@ open API
 (* A directory to use for temporary files. *)
 let working_area = Filename.(concat (get_temp_dir_name ()) "xapi-test")
 
+(* A new path that no earlier run of the tests used *)
+let unused_path () =
+  let path = Filename.temp_file "gpu-lock-test" "" in
+  Sys.remove path ; path
+
 let make_uuid () = Uuidx.(to_string (make ()))
 
 let assert_raises_api_error (code : string) ?(args : string list option)

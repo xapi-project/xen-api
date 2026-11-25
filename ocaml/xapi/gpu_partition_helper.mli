@@ -29,6 +29,17 @@ val read_card :
 (** Reads the GPU at a PCI address: [run] gets the helper's arguments for the
     GPU, then [lock_args], which say whether the helper takes the GPU lock *)
 
+val read_card_locked :
+     lock:Gpu_lock.t
+  -> run:(string list -> Gpu_partition_probe.run_result)
+  -> string
+  -> Gpu_partition_probe.reply
+(** As [read_card], with [lock]'s lock arguments: the helper takes the host
+    GPU lock itself, shared, waiting up to 10 s for it.
+    @raise Gpu_lock.Refused when [lock] is not engaged: nothing ran. A read
+    through {!read_cards_at_start} then finds the GPU unreadable, as when the
+    helper crashes. *)
+
 val read_cards_at_start :
      __context:Context.t
   -> host:API.ref_host

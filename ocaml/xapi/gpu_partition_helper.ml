@@ -16,9 +16,14 @@ module D = Debug.Make (struct let name = __MODULE__ end)
 
 let page_size = 65536
 
-(* The helper's own budget for a read is 4 s; the rest is for its start and
-   exit *)
-let timeout = Mtime.Span.(5 * s)
+(* How long a read waits for the host GPU lock: past one VF enable or disable
+   by NVIDIA's sriov-manage, which took 5.4-5.9 s on dom0 *)
+let lock_timeout = Mtime.Span.(10 * s)
+
+(* The helper's own deadline is its wait for the GPU lock, then 4 s for the
+   read and 1 s for its exit; xapi waits a second longer, so that the helper
+   answers first *)
+let timeout = Mtime.Span.(add lock_timeout (6 * s))
 
 let run_helper args =
   match
@@ -48,6 +53,31 @@ let read_card ~run ~lock_args bdf =
   let request = Gpu_partition_probe.request ~page_size bdf in
   Gpu_partition_probe.decode request
     (run (Gpu_partition_probe.helper_args request @ lock_args))
+
+(* The helper takes the host GPU lock itself, shared. A lock object that the
+   helper finds unsafe is repaired once; a lock that is not engaged runs no
+   helper, as a helper given no lock file would read unlocked *)
+let read_card_locked ~lock ~run bdf =
+  let last = ref None in
+  let read ~lock_args =
+    let reply = read_card ~run ~lock_args bdf in
+    last := Some reply ;
+    match reply.Gpu_partition_probe.probe with
+    | Unreadable {reason= Helper (Known Lock_timeout); _} ->
+        Error `Lock_timeout
+    | Unreadable {reason= Helper (Known Lock_unsafe); _} ->
+        Error `Lock_unsafe
+    | Partitions _ | None_carved _ | Unreadable _ | Not_applicable ->
+        Ok reply
+  in
+  let card = Gpu_lock.Read (Xcp_pci.address_of_string bdf) in
+  (* the delegate runs first, so that [last] holds the helper's last reply *)
+  let outcome = Gpu_lock.delegate lock card ~timeout:lock_timeout read in
+  match (outcome, !last) with
+  | Ok reply, _ | Error (_ : Gpu_lock.refusal), Some reply ->
+      reply
+  | Error refusal, None ->
+      raise (Gpu_lock.Refused refusal)
 
 let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host

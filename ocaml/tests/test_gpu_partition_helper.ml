@@ -646,6 +646,23 @@ let gpu ~__context ~host ?(vendor_id = "10de") ?(driver_name = "nvidia")
   in
   Test_common.make_pgpu ~__context ~host ~pCI ~partition_mode ()
 
+(* Under the GPU lock, a lock object that the helper finds unsafe is
+   repaired, and the helper runs again *)
+let a_locked_read_repairs_an_unsafe_lock () =
+  let dir = Test_common.unused_path () in
+  let lock = Gpu_lock.create ~dir ~engaged:(Fun.const true) () in
+  let replies =
+    Queue.of_seq
+      (List.to_seq [(77, failed (Known Lock_unsafe)); (0, partitions)])
+  in
+  let run (_ : string list) =
+    let exit, reply = Queue.pop replies in
+    Ok {exit= Some exit; stdout= lines [reply]}
+  in
+  let {probe; _} = Gpu_partition_helper.read_card_locked ~lock ~run card in
+  (probe, Partition_mode.(to_api (of_observations (axes probe))))
+  |> Alcotest.check reading "read, after the repair" partitioned
+
 (* The start's card read leaves out a GPU whose PCI record is gone, rather
    than fail on it, and still reads the others *)
 let a_gpu_whose_pci_record_is_gone_is_not_read () =
@@ -810,6 +827,8 @@ let starting_up =
     [
       test_case "a helper that cannot run is not started" `Quick
         a_helper_that_cannot_run_is_not_started
+    ; test_case "a locked read repairs a lock the helper found unsafe" `Quick
+        a_locked_read_repairs_an_unsafe_lock
     ; test_case "a GPU whose PCI record is gone is not read" `Quick
         a_gpu_whose_pci_record_is_gone_is_not_read
     ; test_case "each card is unknown until its answer is written" `Quick
