@@ -146,7 +146,10 @@ let host_wide = function
       false
 
 type t =
-  | Partitions of {mode: Partition_mode.mode}
+  | Partitions of {
+        mode: Partition_mode.mode
+      ; gpu_instances: Wire.Geometry.gpu_instance list
+    }
   | None_carved of {mode: Partition_mode.mode}
   | Unreadable of {mode: Partition_mode.mode option; reason: reason}
   | Not_applicable
@@ -252,9 +255,19 @@ let helper_reason kind =
   | Ok (Unknown _) | Error _ ->
       Ok (Helper kind)
 
+(* A GPU instance is recorded as given: its name exactly, and its placement,
+   which starts at 0 or later and has a size of 1 or more, so that a repeat
+   overlaps its first copy *)
+let recordable (gi : Wire.Geometry.gpu_instance) =
+  Option.is_none gi.name_status
+  && Xapi_stdext_encodings.Utf8.XML.is_valid gi.profile_name
+  && gi.placement.start >= 0
+  && gi.placement.size > 0
+  && gi.placement.start <= max_int - gi.placement.size
+
 (* The case is decided by data.probe; only a usage error, which stops before
    the probe, has none *)
-let case_of_probe ~has_gpu_instance ~(error : Wire.Envelope.Core.nullable_error)
+let case_of_probe ~gpu_instances ~(error : Wire.Envelope.Core.nullable_error)
     (data : Mode_view.data) =
   let* mode = Option.fold ~none:(Ok None) ~some:mode_of_mig data.mig_mode in
   let mig_on =
@@ -280,8 +293,9 @@ let case_of_probe ~has_gpu_instance ~(error : Wire.Envelope.Core.nullable_error)
   in
   match (data.probe, mode) with
   | Some {result= Known Probe.Case.Partitions; _}, Some mode
-    when mig_on && has_gpu_instance ->
-      Ok (Partitions {mode})
+    when mig_on && gpu_instances <> [] && List.for_all recordable gpu_instances
+    ->
+      Ok (Partitions {mode; gpu_instances})
   | Some {result= Known Probe.Case.None_carved; _}, Some mode
     when (not mig_on) || profiles = Some (Known Wire.Geometry.Profiles_status.Ok)
     ->
@@ -405,35 +419,53 @@ let check_pages ~page_size ~no_document cores =
   | (Some _ | None) :: _ | [] ->
       decode_failed
 
-(* Page 1 gives the mode and the case. No page names another GPU, and a page
-   after the first lists GPU instances only if page 1 read them *)
-let case_of_pages ~bdf {first; next} =
-  let on_first, opened =
+(* The GPU instances of a reply's pages, page 1's first *)
+let gpu_instances {first; next} =
+  let on_first =
     match first.mode.data.geometry with
     | Some {gpu_instances= Value l; _} ->
-        (l <> [], true)
+        l
     | Some {gpu_instances= Null; _} | None ->
-        (false, false)
+        []
   in
-  let lists (p : next_page) =
+  let on_next (p : next_page) =
     match p.next.data.geometry with
-    | Some {gpu_instances= Some (_ :: _); _} ->
+    | Some {gpu_instances= Some l; _} ->
+        l
+    | Some {gpu_instances= None; _} | None ->
+        []
+  in
+  on_first @ List.concat_map on_next next
+
+(* Page 1 gives the mode and the case. No page names another GPU, and a page
+   after the first lists GPU instances only if page 1 read them *)
+let case_of_pages ~bdf ({first; next} as pages) =
+  let opened =
+    match first.mode.data.geometry with
+    | Some {gpu_instances= Value _; _} ->
         true
-    | Some {gpu_instances= Some [] | None; _} | None ->
+    | Some {gpu_instances= Null; _} | None ->
         false
   in
+  let gpu_instances = gpu_instances pages in
   let asked =
     match first.mode.device with Null -> true | Value d -> d.bdf = bdf
   in
   if
     asked
     && List.for_all (fun (p : next_page) -> p.next.device.bdf = bdf) next
-    && (opened || not (List.exists lists next))
-  then
-    case_of_probe
-      ~has_gpu_instance:(on_first || List.exists lists next)
-      ~error:first.core.error first.mode.data
-  else
+    && (opened || gpu_instances = [])
+  then (
+    List.iter
+      (fun (gi : Wire.Geometry.gpu_instance) ->
+        if not (recordable gi) then
+          D.debug "%s: GPU %s: GPU instance %d %S at %d:%d cannot be recorded"
+            __FUNCTION__ bdf gi.gi_id gi.profile_name gi.placement.start
+            gi.placement.size
+      )
+      gpu_instances ;
+    case_of_probe ~gpu_instances ~error:first.core.error first.mode.data
+  ) else
     decode_failed
 
 let decode ({bdf; page_size; _} as request) run =
@@ -464,25 +496,10 @@ let decode ({bdf; page_size; _} as request) run =
   ; request
   }
 
-(* The GPU instances of a reply's pages, page 1's first *)
-let gpu_instance_ids {first; next} =
-  let on_first =
-    match first.mode.data.geometry with
-    | Some {gpu_instances= Value l; _} ->
-        l
-    | Some {gpu_instances= Null; _} | None ->
-        []
-  in
-  let on_next (p : next_page) =
-    match p.next.data.geometry with
-    | Some {gpu_instances= Some l; _} ->
-        l
-    | Some {gpu_instances= None; _} | None ->
-        []
-  in
+let gpu_instance_ids pages =
   List.map
     (fun (gi : Wire.Geometry.gpu_instance) -> gi.gi_id)
-    (on_first @ List.concat_map on_next next)
+    (gpu_instances pages)
 
 (* The creatable section of each page, page 1's first *)
 let creatable_sections {first; next} =
