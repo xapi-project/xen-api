@@ -306,28 +306,69 @@ let assert_can_live_import_vgpu ~__context vgpu_record =
             )
         )
   in
-  let capacity_exists =
-    List.exists
-      (fun pgpu ->
-        try
-          Xapi_pgpu_helpers.assert_capacity_exists_for_VGPU_type ~__context
-            ~self:pgpu ~vgpu_type:vgpu_record.API.vGPU_type ;
-          true
-        with _ -> false
-      )
-      local_pgpus
+  (* Only a refusal means "this PGPU has no room". Anything else that goes
+     wrong while deciding, such as a database error or a cancelled task, is
+     a failure of that PGPU's check, not a missing GPU. *)
+  let check pgpu =
+    match
+      Xapi_pgpu_helpers.get_remaining_capacity_internal ~__context ~self:pgpu
+        ~vgpu_type:vgpu_record.API.vGPU_type ~pre_allocate_list:[]
+    with
+    | Ok _ ->
+        `Fits
+    | Error
+        ( Vgpu_refusal.Type_not_supported _
+        | Type_not_enabled _
+        | Type_incompatible_with_running _
+        | Insufficient_capacity _
+        | Group_contains_no_pgpus _ ) ->
+        `Refused
+    | Error (Unexpected Division_by_zero) ->
+        (* A VGPU type created by an import has size 0 until its
+           definition is read from the driver; the capacity sum divides by
+           it. Keep treating that as no room for now. *)
+        `Refused
+    | Error (Unexpected e) ->
+        `Failed e
   in
-  if not capacity_exists then
-    raise
-      Api_errors.(
-        Server_error
-          ( vm_requires_gpu
-          , [
-              Ref.string_of vgpu_record.API.vGPU_VM
-            ; Ref.string_of vgpu_record.API.vGPU_GPU_group
-            ]
-          )
-      )
+  (* Every PGPU is checked, so the outcome does not depend on the order the
+     database returns them in: one PGPU that fits is enough, and a failure
+     on another is only logged. With none that fits, the first failure is
+     raised. *)
+  let outcomes = List.map (fun pgpu -> (pgpu, check pgpu)) local_pgpus in
+  let failures =
+    List.filter_map
+      (function
+        | pgpu, `Failed e -> Some (pgpu, e) | _, (`Fits | `Refused) -> None
+        )
+      outcomes
+  in
+  let capacity_exists =
+    List.exists (function _, `Fits -> true | _ -> false) outcomes
+  in
+  match (capacity_exists, failures) with
+  | true, _ ->
+      List.iter
+        (fun (pgpu, e) ->
+          warn "%s: checking PGPU %s for VGPU type %s failed: %s" __FUNCTION__
+            (Ref.string_of pgpu)
+            (Ref.string_of vgpu_record.API.vGPU_type)
+            (Printexc.to_string e)
+        )
+        failures
+  | false, (_, e) :: _ ->
+      raise e
+  | false, [] ->
+      raise
+        Api_errors.(
+          Server_error
+            ( vm_requires_gpu
+            , [
+                Ref.string_of vgpu_record.API.vGPU_VM
+              ; Ref.string_of vgpu_record.API.vGPU_GPU_group
+              ]
+            )
+        )
 
 (* The signature for a set of functions which we must provide to be able to import an object type. *)
 module type HandlerTools = sig
