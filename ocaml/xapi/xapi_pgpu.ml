@@ -50,12 +50,15 @@ let has_nvidia_gpu ~__context ~host =
       && is_nvidia_vendor (Db.PCI.get_vendor_id ~__context ~self:pci)
   )
 
+(* As in has_nvidia_gpu, a GPU whose PCI record is gone is left out *)
 let nvidia_cards ~__context ~host =
   Db.Host.get_PGPUs ~__context ~self:host
-  |> List.map (fun self ->
-      ( self
-      , Db.PCI.get_record ~__context ~self:(Db.PGPU.get_PCI ~__context ~self)
-      )
+  |> List.filter_map (fun self ->
+      let pci = Db.PGPU.get_PCI ~__context ~self in
+      if Db.is_valid_ref __context pci then
+        Some (self, Db.PCI.get_record ~__context ~self:pci)
+      else
+        None
   )
   |> List.filter (fun (_, pci) -> is_nvidia_vendor pci.API.pCI_vendor_id)
 
@@ -632,6 +635,7 @@ let partitioning_ended ~__context ~host =
   |> List.iter (set_possibly_enabled_or ~__context ~otherwise:`not_in_use)
 
 let set_not_checked ~__context ~self =
+  (* by its own record: its PCI record may be gone (see has_nvidia_gpu) *)
   debug "%s: GPU %s: partition_mode not_checked" __FUNCTION__
-    (Db.PCI.get_pci_id ~__context ~self:(Db.PGPU.get_PCI ~__context ~self)) ;
+    (Db.PGPU.get_uuid ~__context ~self) ;
   Db.PGPU.set_partition_mode ~__context ~self ~value:`not_checked

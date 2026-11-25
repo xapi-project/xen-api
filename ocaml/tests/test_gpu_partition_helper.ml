@@ -646,6 +646,25 @@ let gpu ~__context ~host ?(vendor_id = "10de") ?(driver_name = "nvidia")
   in
   Test_common.make_pgpu ~__context ~host ~pCI ~partition_mode ()
 
+(* The start's card read leaves out a GPU whose PCI record is gone, rather
+   than fail on it, and still reads the others *)
+let a_gpu_whose_pci_record_is_gone_is_not_read () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let gone = gpu ~__context ~host "0000:27:00.0" in
+  let kept = gpu ~__context ~host "0000:41:00.0" in
+  Db.PCI.destroy ~__context ~self:(Db.PGPU.get_PCI ~__context ~self:gone) ;
+  let asked = ref [] in
+  let read_card bdf =
+    asked := bdf :: !asked ;
+    failwith "not read"
+  in
+  Gpu_partition_helper.read_cards_at_start ~__context ~host ~read_card ;
+  Alcotest.(check (pair (list string) (list string)))
+    "GPUs read; partition modes"
+    (["0000:41:00.0"], ["not_checked"; "unknown"])
+    (!asked, partition_modes ~__context [gone; kept])
+
 (* A start-up read of three GPUs bound to nvidia, the middle one failing, beside
    GPUs it must not ask *)
 let read_at_start () =
@@ -791,6 +810,8 @@ let starting_up =
     [
       test_case "a helper that cannot run is not started" `Quick
         a_helper_that_cannot_run_is_not_started
+    ; test_case "a GPU whose PCI record is gone is not read" `Quick
+        a_gpu_whose_pci_record_is_gone_is_not_read
     ; test_case "each card is unknown until its answer is written" `Quick
         each_card_is_unknown_until_its_answer_is_written
     ; test_case "only this host's GPUs bound to nvidia are asked" `Quick
