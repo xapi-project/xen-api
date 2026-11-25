@@ -98,6 +98,7 @@ module Vendor_nvidia : sig
     ; max_y: int64
     ; file_path: string
     ; type_id: string
+    ; type_name: string
     ; compatible_model_names_in_vm: string list
     ; compatible_model_names_on_pgpu: string list
     ; partition_slices: int64 option
@@ -110,6 +111,9 @@ module Vendor_nvidia : sig
     host_driver_version:string -> supported_versions:string list -> bool
 
   val read_whitelist : whitelist:string -> id:gpu -> vgpu_conf list
+
+  val model_name_of :
+    vsubdev_id:int -> type_name:string -> string option -> string
 end
 
 module Vendor_intel : sig
