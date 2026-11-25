@@ -214,8 +214,8 @@ module Make (B : Lock_rw.S) = struct
 
   let inode_text h = Printf.sprintf "inode %d" (B.inode h)
 
-  (* a census on dom0 takes 30-60 ms, measured *)
-  let refusal_holders_timeout = Mtime.Span.(200 * ms)
+  (* a census on dom0 takes 30-60 ms, measured: four times the slowest *)
+  let refusal_holders_timeout = Mtime.Span.(240 * ms)
 
   let census t key =
     match B.holders t.backend key (waiter t refusal_holders_timeout) with
