@@ -18,11 +18,7 @@ module D = Debug.Make (struct let name = "xapi_vgpu_type" end)
 
 open D
 
-let ( *** ) = Int64.mul
-
 let ( /// ) = Int64.div
-
-let ( +++ ) = Int64.add
 
 let ( --- ) = Int64.sub
 
@@ -500,8 +496,6 @@ module Vendor_nvidia = struct
   let pt_when_vgpu = true
 
   let whitelist_file () = !Xapi_globs.nvidia_whitelist
-
-  let device_id_of_conf conf = conf.identifier.Identifier.pdev_id
 
   let get_host_driver_version () =
     try
