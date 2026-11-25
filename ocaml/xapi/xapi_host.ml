@@ -2760,10 +2760,9 @@ let gpu_lock_engaged_in_either_daemon () =
   Xapi_pgpu.gpu_lock_engaged ()
   || Sys.file_exists !Xapi_globs.gpu_lock_engaged_file
 
-let release_gpu_lock ~__context =
+let release_gpu_lock ~__context ~lock =
   let fn = __FUNCTION__ in
   let timeout = gpu_lock_engage_timeout in
-  let lock = Xapi_pgpu.gpu_lock in
   let ( let* ) = Result.bind in
   let describe what refusal = what ^ ": " ^ Gpu_lock.describe refusal in
   let run result step =
@@ -2818,7 +2817,7 @@ let gpu_partition_helper_available () =
   with Unix.Unix_error _ -> false
 
 (* Callers hold gpu_partitioning_m *)
-let evaluate_gpu_partitioning ~__context ~after_boot =
+let evaluate_gpu_partitioning ~__context ~lock ~after_boot =
   let self = Helpers.get_localhost ~__context in
   let fn = __FUNCTION__ in
   match
@@ -2839,7 +2838,7 @@ let evaluate_gpu_partitioning ~__context ~after_boot =
         | `entering | `active | `leaving ->
             `leaving
         | `not_reported | `inactive ->
-            release_gpu_lock ~__context
+            release_gpu_lock ~__context ~lock
             |> Result.iter_error
                  (warn
                     "%s: the GPU lock's release stopped: %s; setting the \
@@ -2875,10 +2874,15 @@ let gpu_partitioning_evaluation =
   let name = "GPU partitioning evaluation" in
   At_least_once_more.make_waitable ~lock:gpu_partitioning_m name (fun () ->
       Server_helpers.exec_with_new_task name (fun __context ->
-          evaluate_gpu_partitioning ~__context
+          evaluate_gpu_partitioning ~__context ~lock:Xapi_pgpu.gpu_lock
             ~after_boot:(Atomic.exchange after_boot_pending false)
       )
   )
+
+(* A test's own GPU lock can be given; production passes the host's *)
+let sync_gpu_partitioning_on ~lock ~__context ~after_boot =
+  with_lock gpu_partitioning_m @@ fun () ->
+  evaluate_gpu_partitioning ~__context ~lock ~after_boot
 
 let apply_operation_type = "apply_gpu_partitioning"
 

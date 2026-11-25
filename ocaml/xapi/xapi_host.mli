@@ -698,6 +698,10 @@ val apply_gpu_partitioning_within :
     fails with OTHER_OPERATION_IN_PROGRESS, and that evaluation still applies
     the setting. Production code calls {!apply_gpu_partitioning} *)
 
+val sync_gpu_partitioning_on :
+  lock:Gpu_lock.t -> __context:Context.t -> after_boot:bool -> unit
+(** One evaluation on the given GPU lock, which tests make their own *)
+
 val set_gpu_partitioning_forced :
      __context:Context.t
   -> timeout:Mtime.Span.t
