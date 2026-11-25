@@ -26,12 +26,13 @@ let create () =
    one lock must apply the same values, so they live here, with the waits *)
 let blocked_by_ttl = Mtime.Span.(20 * s)
 
-(* 6 samples over 2 s: a healthy holder waits in the kernel for less than
-   that, a wedged driver call for minutes (measured for the host GPU lock:
-   about a second). A flock has no holding thread, so any thread counts *)
+(* 6 samples over 7 s: a healthy holder waits in the kernel for less than
+   that, a wedged driver call for minutes. The window is about twice the
+   longest healthy wait measured: 3.3 s in one wait of a driver call that
+   sets up a device. A flock has no holding thread, so any thread counts *)
 let stuck_samples = 6
 
-let stuck_interval = Mtime.Span.(400 * ms)
+let stuck_interval = Mtime.Span.(1400 * ms)
 
 type stuck = {process: int * string; threads: int list}
 
