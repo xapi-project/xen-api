@@ -760,6 +760,20 @@ let a_reason_of_the_host_does_not_copy_the_first_gpus_mode () =
     (1, ["enabled"; "unknown"; "unknown"])
     (asked, List.sort String.compare modes)
 
+(* A GPU's rows come from the same answer as its partition mode *)
+let the_start_up_read_records_the_partitions_it_reads () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let self = gpu ~__context ~host card in
+  let run _ = Ok {exit= Some 0; stdout= lines [partitions]} in
+  Gpu_partition_helper.(
+    read_cards_at_start ~__context ~host
+      ~read_card:(read_card ~run ~lock_args:no_lock_args)
+  ) ;
+  Db.PGPU.get_partitions ~__context ~self
+  |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
+  |> Alcotest.(check (list string)) "the GPU's rows" ["MIG 1g.24gb"]
+
 let starting_up =
   Alcotest.
     [
@@ -787,6 +801,8 @@ let starting_up =
         "library too old, a reason of the host: the GPUs not asked do not take \
          the first GPU's mode"
         `Quick a_reason_of_the_host_does_not_copy_the_first_gpus_mode
+    ; test_case "the start-up read records the partitions it reads" `Quick
+        the_start_up_read_records_the_partitions_it_reads
     ]
 
 let asking_no_section_adds_no_sections_argument () =
