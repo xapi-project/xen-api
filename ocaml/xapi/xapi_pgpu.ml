@@ -114,26 +114,27 @@ let create ~__context ~pCI ~gPU_group ~host ~other_config ~supported_VGPU_types
     (Ref.string_of host) ;
   pgpu
 
-let sync_pci_hidden ~__context ~pgpu ~pci =
-  (* Determine whether dom0 can access the GPU. On boot, we determine
-     	 * this from the boot config and put the result in the database.
-     	 * Otherwise, we determine this from the database. *)
-  if !Xapi_globs.on_system_boot then (
-    let is_pci_hidden = Pciops.is_pci_hidden ~__context pci in
-    let dom0_access =
-      if is_pci_hidden then
-        `disabled
-      else
-        `enabled
-    in
-    Db.PGPU.set_dom0_access ~__context ~self:pgpu ~value:dom0_access ;
-    is_pci_hidden
-  ) else
+let sync_pci_hidden ~__context ~dom0_access_from ~pgpu ~pci =
+  (* Whether dom0 can access the GPU: read from the boot configuration and
+     stored, or read from the database *)
+  match dom0_access_from with
+  | `Boot_config ->
+      let is_pci_hidden = Pciops.is_pci_hidden ~__context pci in
+      let dom0_access =
+        if is_pci_hidden then
+          `disabled
+        else
+          `enabled
+      in
+      Db.PGPU.set_dom0_access ~__context ~self:pgpu ~value:dom0_access ;
+      is_pci_hidden
+  | `Database -> (
     match Db.PGPU.get_dom0_access ~__context ~self:pgpu with
     | `disabled | `enable_on_reboot ->
         true
     | `enabled | `disable_on_reboot ->
         false
+  )
 
 let is_local_pgpu ~__context (_, pci_rec) =
   let localhost = Helpers.get_localhost ~__context in
@@ -145,7 +146,7 @@ let is_local_pgpu ~__context (_, pci_rec) =
   && pci_rec.Db_actions.pCI_physical_function = Ref.null
 
 (* Makes DB match reality for pgpus on local host *)
-let update_gpus ~__context =
+let update_gpus ~__context ~dom0_access_from =
   let host = Helpers.get_localhost ~__context in
   let system_display_device = Xapi_pci.get_system_display_device () in
   let existing_pgpus =
@@ -172,7 +173,9 @@ let update_gpus ~__context =
       let rf, rc =
         List.find (fun (_, rc) -> rc.API.pGPU_PCI = pci) existing_pgpus
       in
-      let is_pci_hidden = sync_pci_hidden ~__context ~pgpu:rf ~pci in
+      let is_pci_hidden =
+        sync_pci_hidden ~__context ~dom0_access_from ~pgpu:rf ~pci
+      in
       (* Now we've determined whether the PCI is hidden, we can work out the
          list of supported VGPU types. *)
       let supported_VGPU_types =
@@ -343,9 +346,27 @@ type sync_result = [`Synced | `Held_back]
 
 let start_sync : sync_result option Atomic.t = Atomic.make None
 
+(* The sync, run with update_gpus_m held. [dom0_access_from] says where each
+   known GPU's dom0 access is read from: the boot configuration at the first
+   start after a boot, the database otherwise *)
+let sync_gpus_nolock ~__context ~dom0_access_from : sync_result =
+  let host = Helpers.get_localhost ~__context in
+  if sync_held_back ~__context ~host then
+    `Held_back
+  else (
+    update_gpus ~__context ~dom0_access_from ;
+    `Synced
+  )
+
 let sync_gpus ~__context () : sync_result =
   let host = Helpers.get_localhost ~__context in
   let fn = __FUNCTION__ in
+  let dom0_access_from =
+    if !Xapi_globs.on_system_boot then
+      `Boot_config
+    else
+      `Database
+  in
   with_lock update_gpus_m @@ fun () ->
   (* stored under the lock, so that an older sync's result never replaces a
      newer one's *)
@@ -353,20 +374,20 @@ let sync_gpus ~__context () : sync_result =
     Atomic.set start_sync (Some result) ;
     result
   in
-  if sync_held_back ~__context ~host then (
-    info
-      "%s: held back: this host's versions (%s) are behind the pool's newest \
-       (%s). Its GPU records are not refreshed, nor its GPUs read, until a \
-       start at the newest version: finish this host's upgrade"
-      fn
-      (versions_of ~__context host)
-      (Helpers.Checks.RPU.max_version_in_pool ~__context
-      |> Helpers.Checks.versions_string_of
-      ) ;
-    stored `Held_back
-  ) else (
-    update_gpus ~__context ; stored `Synced
-  )
+  match sync_gpus_nolock ~__context ~dom0_access_from with
+  | `Synced ->
+      stored `Synced
+  | `Held_back ->
+      info
+        "%s: held back: this host's versions (%s) are behind the pool's newest \
+         (%s). Its GPU records are not refreshed, nor its GPUs read, until a \
+         start at the newest version: finish this host's upgrade"
+        fn
+        (versions_of ~__context host)
+        (Helpers.Checks.RPU.max_version_in_pool ~__context
+        |> Helpers.Checks.versions_string_of
+        ) ;
+      stored `Held_back
 
 let update_group_enabled_VGPU_types ~__context ~self =
   let group = Db.PGPU.get_GPU_group ~__context ~self in
