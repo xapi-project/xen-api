@@ -7782,6 +7782,11 @@ let pgpu_disable_dom0_access printer rpc session_id params =
   let result = Client.PGPU.disable_dom0_access ~rpc ~session_id ~self:ref in
   printer (Cli_printer.PMsg (Record_util.pci_dom0_access_to_string result))
 
+let pgpu_scan _printer rpc session_id params =
+  let host_uuid = Cli_args.get "host-uuid" params in
+  let host = Client.Host.get_by_uuid ~rpc ~session_id ~uuid:host_uuid in
+  Client.PGPU.scan ~rpc ~session_id ~host
+
 let lvhd_enable_thin_provisioning _printer rpc session_id params =
   let sr_uuid = Cli_args.get "sr-uuid" params in
   let initial_allocation =

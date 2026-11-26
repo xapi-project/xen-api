@@ -25,6 +25,13 @@ val start_sync : sync_result option Atomic.t
 (** What {!sync_gpus} last returned; [None] before it first runs, as while
     xapi's start-up GPU sync is switched off *)
 
+val scan : __context:Context.t -> host:API.ref_host -> unit
+(** Syncs this host's GPUs as {!sync_gpus} does, reading known GPUs' dom0
+    access from the database. Calls that wait for the sync's lock share the
+    next sync. Raises NOT_SUPPORTED_DURING_UPGRADE where {!sync_held_back}
+    holds, and OTHER_OPERATION_IN_PROGRESS if no sync that covers the call
+    has ended within {!Xapi_globs.gpu_partitioning_apply_timeout} *)
+
 val gpu_partitioning_on : API.pool_gpu_partitioning -> bool
 (** Whether a value of the pool's GPU partitioning setting means enabled *)
 
@@ -128,7 +135,16 @@ val set_not_checked : __context:Context.t -> self:API.ref_PGPU -> unit
 
 (* Below exposed only for ease of testing *)
 
+val update_gpus_m : Mutex.t
+(** Held by every sync of this host's GPUs *)
+
+val scan_test_rpc : (Rpc.call -> Rpc.response) option ref
+(** The RPC each {!scan} sync's context uses, if set *)
+
+val scan_within : __context:Context.t -> timeout:Mtime.Span.t option -> unit
+(** {!scan}, waiting at most [timeout] for the sync that covers the call *)
+
 val sync_held_back : __context:Context.t -> host:API.ref_host -> bool
 (** Whether the pool's GPU partitioning setting is enabled and [host] is behind
     the pool's newest version, so that its GPU sync must not run. Production
-    code calls {!sync_gpus} *)
+    code calls {!sync_gpus} and {!scan} *)

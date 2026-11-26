@@ -7599,6 +7599,30 @@ module PGPU = struct
       ~result:(pci_dom0_access, "The accessibility of this PGPU from dom0")
       ~allowed_roles:_R_POOL_OP ()
 
+  let scan =
+    call ~name:"scan" ~lifecycle:[]
+      ~doc:
+        "Synchronise the host's PGPU records with its GPUs, as the toolstack's \
+         start does, even where the start is configured to skip it. Each \
+         PGPU's dom0_access is kept as stored. PCI devices are not read again, \
+         so a GPU without a PCI record, such as one added since the toolstack \
+         started, is not found until a toolstack restart. Run it on one host \
+         at a time: where the hosts' GPU drivers differ, the VGPU type records \
+         they share follow the host synchronised last. A change to the enabled \
+         VGPU types of one of the host's PGPUs made while it runs can be lost. \
+         Calls that arrive while a synchronisation of the host runs share the \
+         next one; a call whose synchronisation has not ended within 2 minutes \
+         fails, and that synchronisation still runs. While the pool's GPU \
+         partitioning is enabled, a host behind the pool's newest version \
+         refuses it and changes nothing."
+      ~params:[(Ref _host, "host", "The host whose GPUs are synchronised")]
+      ~errs:
+        [
+          Api_errors.not_supported_during_upgrade
+        ; Api_errors.other_operation_in_progress
+        ]
+      ~allowed_roles:_R_POOL_OP ()
+
   let t =
     create_obj ~name:_pgpu ~descr:"A physical GPU (pGPU)" ~doccomments:[]
       ~gen_constructor_destructor:false ~gen_events:true ~in_db:true
@@ -7612,6 +7636,7 @@ module PGPU = struct
         ; get_remaining_capacity
         ; enable_dom0_access
         ; disable_dom0_access
+        ; scan
         ]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None

@@ -144,6 +144,12 @@ let is_local_pgpu ~__context (_, pci_rec) =
          (int_of_id pci_rec.Db_actions.pCI_class_id)
      )
   && pci_rec.Db_actions.pCI_physical_function = Ref.null
+  (* a VF whose link to its PF is not set: a PCI re-read running now has not
+     set it yet, or found no PF *)
+  && not
+       Xapi_pci_helpers.PCIcache.(
+         is_virtual (make ()) pci_rec.Db_actions.pCI_pci_id
+       )
 
 (* Makes DB match reality for pgpus on local host *)
 let update_gpus ~__context ~dom0_access_from =
@@ -218,9 +224,8 @@ let update_gpus ~__context ~dom0_access_from =
       populate_compatibility_metadata ~__context ~pgpu:rf ~pgpu_pci:pci ;
       (rf, rc)
     with Not_found ->
-      (* If a new PCI has appeared then we know this is a system boot.
-         We determine whether dom0 can access the device by looking in the
-         boot config. *)
+      (* A GPU without a PGPU record has no stored dom0 access: read it from
+         the boot configuration, whatever [dom0_access_from] says *)
       let is_pci_hidden = Pciops.is_pci_hidden ~__context pci in
       let supported_VGPU_types =
         Xapi_vgpu_type.find_or_create_supported_types ~__context ~pci
@@ -388,6 +393,56 @@ let sync_gpus ~__context () : sync_result =
         |> Helpers.Checks.versions_string_of
         ) ;
       stored `Held_back
+
+(* PGPU.scan. A run takes update_gpus_m, then covers every call made before
+   it started, so calls that wait together share one sync. A run stores its
+   result before it ends, so a call that its run covers reads that result or
+   a later one *)
+let scan_result : sync_result option Atomic.t = Atomic.make None
+
+(* Set by tests: the RPC of each run's context *)
+let scan_test_rpc = ref None
+
+let scan_sync =
+  let name = "PGPU.scan sync" in
+  At_least_once_more.make_waitable ~lock:update_gpus_m name (fun () ->
+      Server_helpers.exec_with_new_task name (fun __context ->
+          Option.iter (Context.set_test_rpc __context) !scan_test_rpc ;
+          (* Not yet: where the sync is not held back, re-read the host's PCI
+             devices as the start does (Xapi_pci.update_pcis), under a lock
+             shared with its other callers, so that a scan finds new GPUs *)
+          let result =
+            sync_gpus_nolock ~__context ~dom0_access_from:`Database
+          in
+          Atomic.set scan_result (Some result)
+      )
+  )
+
+let scan_within ~__context ~timeout =
+  let n = At_least_once_more.request scan_sync in
+  match At_least_once_more.await ~timeout scan_sync n with
+  | Finished (Ok ()) -> (
+    match Atomic.get scan_result with
+    | Some `Synced ->
+        ()
+    | Some `Held_back ->
+        raise Api_errors.(Server_error (not_supported_during_upgrade, []))
+    | None ->
+        failwith "PGPU.scan: a finished sync stored no result"
+  )
+  | Finished (Error (e, bt)) ->
+      Printexc.raise_with_backtrace e bt
+  | Not_finished ->
+      let host = Helpers.get_localhost ~__context in
+      raise
+        Api_errors.(
+          Server_error
+            (other_operation_in_progress, ["host"; Ref.string_of host])
+        )
+
+let scan ~__context ~host:_ =
+  scan_within ~__context
+    ~timeout:(Some !Xapi_globs.gpu_partitioning_apply_timeout)
 
 let update_group_enabled_VGPU_types ~__context ~self =
   let group = Db.PGPU.get_GPU_group ~__context ~self in

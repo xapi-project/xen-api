@@ -3572,6 +3572,20 @@ let rec cmdtable_data : (string * cmd_spec) list =
       ; flags= []
       }
     )
+  ; ( "pgpu-scan"
+    , {
+        reqd= ["host-uuid"]
+      ; optn= []
+      ; help=
+          "Synchronise the host's PGPU records with its GPUs, without a \
+           toolstack restart. GPUs added since the toolstack started may need \
+           a restart to be found, and a change to enabled VGPU types made \
+           while it runs can be lost. Scan one host at a time and, where \
+           hosts' GPU drivers differ, a host with the newest driver last."
+      ; implementation= No_fd Cli_operations.pgpu_scan
+      ; flags= []
+      }
+    )
   ; ( "lvhd-enable-thin-provisioning"
     , {
         reqd= ["sr-uuid"; "initial-allocation"; "allocation-quantum"]
