@@ -8977,6 +8977,7 @@ let expose_get_all_messages_for =
   ; _gpu_group
   ; _vgpu
   ; _vgpu_type
+  ; _gpu_partition
   ; _dr_task
   ; _pvs_site
   ; _pvs_server
