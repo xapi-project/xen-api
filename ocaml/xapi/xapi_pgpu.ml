@@ -108,7 +108,7 @@ let create ~__context ~pCI ~gPU_group ~host ~other_config ~supported_VGPU_types
       (maybe_fetch_compatibility_metadata ~__context ~pgpu_pci:pCI)
     ~partition_mode:`not_in_use ~supported_partition_profiles:[]
     ~remaining_partition_profiles:[] ~partition_layout_generation:0L
-    ~requires_reset:false ;
+    ~requires_reset:false ~partition_mode_intent:`inherited ;
   Db.PGPU.set_supported_VGPU_types ~__context ~self:pgpu
     ~value:supported_VGPU_types ;
   Db.PGPU.set_enabled_VGPU_types ~__context ~self:pgpu

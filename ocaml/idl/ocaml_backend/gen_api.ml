@@ -70,6 +70,21 @@ let overrides =
          `add | Rpc.String \"del\" -> `del | Rpc.String \"mod\" -> `_mod | _ \
          -> failwith \"Unmarshalling error\""
     )
+  ; (* external is escaped as `_external, but its name on the wire stays
+       external. Like the derived conversion, ignores the case it reads *)
+    ( "partition_mode_intent"
+    , "let rpc_of_partition_mode_intent x = match x with | `inherited -> \
+       Rpc.String \"inherited\" | `enabled -> Rpc.String \"enabled\" | \
+       `disabled -> Rpc.String \"disabled\" | `adopted -> Rpc.String \
+       \"adopted\" | `not_checked -> Rpc.String \"not_checked\" | `_external \
+       -> Rpc.String \"external\"\n"
+      ^ "let partition_mode_intent_of_rpc x = match x with | Rpc.String s -> \
+         (match String.lowercase_ascii s with | \"inherited\" -> `inherited | \
+         \"enabled\" -> `enabled | \"disabled\" -> `disabled | \"adopted\" -> \
+         `adopted | \"not_checked\" -> `not_checked | \"external\" -> \
+         `_external | _ -> failwith \"Unknown tag/contents\") | _ -> failwith \
+         \"Unknown tag/contents\""
+    )
   ]
 
 (** Generate enum__all and enum_to_string bindings for all enums *)

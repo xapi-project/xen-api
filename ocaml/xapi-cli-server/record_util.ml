@@ -429,6 +429,20 @@ let bond_mode_of_string m =
   | s ->
       record_failure "Invalid bond mode. Got %s" s
 
+let partition_mode_intent_to_string = function
+  | `inherited ->
+      "inherited"
+  | `enabled ->
+      "enabled"
+  | `disabled ->
+      "disabled"
+  | `adopted ->
+      "adopted"
+  | `not_checked ->
+      "not_checked"
+  | `_external ->
+      "external"
+
 (* Intentional shadowing - inconsistent underscore/dash *)
 let allocation_algorithm_to_string = function
   | `depth_first ->
