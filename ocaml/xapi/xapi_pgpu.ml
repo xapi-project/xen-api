@@ -114,12 +114,16 @@ let create ~__context ~pCI ~gPU_group ~host ~other_config ~supported_VGPU_types
     (Ref.string_of host) ;
   pgpu
 
+(* Reads from the boot configuration whether dom0 is denied a PCI device;
+   the unit tests, which cannot run the program it runs, replace it *)
+let read_pci_hidden = ref Pciops.is_pci_hidden
+
 let sync_pci_hidden ~__context ~dom0_access_from ~pgpu ~pci =
   (* Whether dom0 can access the GPU: read from the boot configuration and
      stored, or read from the database *)
   match dom0_access_from with
   | `Boot_config ->
-      let is_pci_hidden = Pciops.is_pci_hidden ~__context pci in
+      let is_pci_hidden = !read_pci_hidden ~__context pci in
       let dom0_access =
         if is_pci_hidden then
           `disabled
@@ -385,13 +389,41 @@ let sync_gpus ~__context () : sync_result =
   | `Held_back ->
       info
         "%s: held back: this host's versions (%s) are behind the pool's newest \
-         (%s). Its GPU records are not refreshed, nor its GPUs read, until a \
-         start at the newest version: finish this host's upgrade"
+         (%s). Its shared GPU records are not refreshed, nor its GPUs read, \
+         until a start at the newest version: finish this host's upgrade"
         fn
         (versions_of ~__context host)
         (Helpers.Checks.RPU.max_version_in_pool ~__context
         |> Helpers.Checks.versions_string_of
         ) ;
+      (* At the first start after a boot, store each GPU's dom0 access from the
+         boot configuration: it is this host's own, not a record that hosts
+         share, and the boot may have applied a change that waited for it. A
+         GPU whose PCI record is gone is left to a later sync *)
+      ( match dom0_access_from with
+      | `Boot_config ->
+          Db.Host.get_PGPUs ~__context ~self:host
+          |> List.iter (fun pgpu ->
+              let pci = Db.PGPU.get_PCI ~__context ~self:pgpu in
+              if Db.is_valid_ref __context pci then
+                Helpers.log_exn_continue
+                  (Printf.sprintf
+                     "%s: reading the dom0 access of GPU %s from the boot \
+                      configuration"
+                     fn
+                     (Db.PGPU.get_uuid ~__context ~self:pgpu)
+                  )
+                  (fun pci ->
+                    let (_ : bool) =
+                      sync_pci_hidden ~__context ~dom0_access_from ~pgpu ~pci
+                    in
+                    ()
+                  )
+                  pci
+          )
+      | `Database ->
+          ()
+      ) ;
       stored `Held_back
 
 (* PGPU.scan. A run takes update_gpus_m, then covers every call made before

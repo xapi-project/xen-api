@@ -515,6 +515,122 @@ let test_has_nvidia_gpu_pci_gone () =
   Xapi_pgpu.has_nvidia_gpu ~__context ~host
   |> Alcotest.(check bool) "not counted" false
 
+(* Runs this host's GPU sync at the first start after a boot, or at another
+   start, with [read] as the read of the boot configuration; then restores
+   both *)
+let at_start ~__context ~after_boot ~read =
+  let on_system_boot = !Xapi_globs.on_system_boot in
+  let read_pci_hidden = !Xapi_pgpu.read_pci_hidden in
+  Xapi_globs.on_system_boot := after_boot ;
+  Xapi_pgpu.read_pci_hidden := read ;
+  Fun.protect
+    ~finally:(fun () ->
+      Xapi_globs.on_system_boot := on_system_boot ;
+      Xapi_pgpu.read_pci_hidden := read_pci_hidden
+    )
+    (fun () -> Xapi_pgpu.sync_gpus ~__context ())
+
+(* A read of the boot configuration that says every device is hidden, and
+   records the PCI devices it read *)
+let recording_read () =
+  let read = ref [] in
+  let record ~__context:_ pci =
+    read := Ref.string_of pci :: !read ;
+    true
+  in
+  (record, read)
+
+let fails_to_read ~__context:_ _ =
+  failwith "the boot configuration is unreadable"
+
+let dom0_access ~__context self =
+  API.pci_dom0_access_to_string (Db.PGPU.get_dom0_access ~__context ~self)
+
+(* Held back at the first start after a boot, with [read] as the read of the
+   boot configuration: the GPU's stored dom0 access is [expected] *)
+let held_back_after_boot ~read ~expected () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let self = make_gpu ~__context ~host:master ~dom0_access:`disable_on_reboot in
+  let result = at_start ~__context ~after_boot:true ~read in
+  Alcotest.(check (pair string string))
+    "held back, the stored value" ("held back", expected)
+    (sync_result result, dom0_access ~__context self)
+
+(* Held back at the first start after a boot, the start stores the dom0 access
+   that the boot applied: here a change that waited for it *)
+let test_sync_gpus_held_back_after_boot_reads =
+  held_back_after_boot ~read:(fun ~__context:_ _ -> true) ~expected:"disabled"
+
+(* Held back at the first start after a boot, the start stores the dom0 access
+   that the boot applied: here the boot left the GPU to dom0 *)
+let test_sync_gpus_held_back_after_boot_left_to_dom0 =
+  held_back_after_boot ~read:(fun ~__context:_ _ -> false) ~expected:"enabled"
+
+let test_sync_gpus_held_back_after_boot_pci_gone () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let self = make_gpu ~__context ~host:master ~dom0_access:`enabled in
+  Db.PCI.destroy ~__context ~self:(Db.PGPU.get_PCI ~__context ~self) ;
+  let read, pcis_read = recording_read () in
+  let result = at_start ~__context ~after_boot:true ~read in
+  Alcotest.(check (pair string (list string)))
+    "held back, the devices read" ("held back", [])
+    (sync_result result, !pcis_read)
+
+(* A read that fails is logged and the start goes on *)
+let test_sync_gpus_held_back_after_boot_read_fails =
+  held_back_after_boot ~read:fails_to_read ~expected:"disable_on_reboot"
+
+(* The first read fails, whichever GPU it is for; the other GPU is still
+   read *)
+let test_sync_gpus_held_back_after_boot_one_read_fails () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let gpus =
+    List.init 2 (fun _ ->
+        make_gpu ~__context ~host:master ~dom0_access:`disable_on_reboot
+    )
+  in
+  let reads = ref 0 in
+  let read ~__context pci =
+    incr reads ;
+    if !reads = 1 then
+      fails_to_read ~__context pci
+    else
+      true
+  in
+  let (_ : Xapi_pgpu.sync_result) =
+    at_start ~__context ~after_boot:true ~read
+  in
+  Alcotest.(check (list string))
+    "the stored values"
+    ["disable_on_reboot"; "disabled"]
+    (List.map (dom0_access ~__context) gpus |> List.sort String.compare)
+
+let test_sync_gpus_held_back_not_after_boot () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let (_ : API.ref_PGPU) =
+    make_gpu ~__context ~host:master ~dom0_access:`disable_on_reboot
+  in
+  let read, pcis_read = recording_read () in
+  let result = at_start ~__context ~after_boot:false ~read in
+  Alcotest.(check (pair string (list string)))
+    "held back, the devices read" ("held back", [])
+    (sync_result result, !pcis_read)
+
+let test_sync_gpus_held_back_after_boot_other_host () =
+  let __context, _, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let self = make_gpu ~__context ~host:other ~dom0_access:`disable_on_reboot in
+  let read, pcis_read = recording_read () in
+  let result = at_start ~__context ~after_boot:true ~read in
+  Alcotest.(check (triple string (list string) string))
+    "held back, the devices read, the other host's stored value"
+    ("held back", [], "disable_on_reboot")
+    (sync_result result, !pcis_read, dom0_access ~__context self)
+
 let test_sync_held_back =
   [
     ( "held back: setting disabled, a behind host syncs as before"
@@ -556,6 +672,34 @@ let test_sync_held_back =
   ; ( "sync_gpus: hosts at one version, the sync runs"
     , `Quick
     , test_sync_gpus_one_version_synced
+    )
+  ; ( "sync_gpus: held back after a boot, dom0 access is read"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_reads
+    )
+  ; ( "sync_gpus: held back after a boot, a GPU left to dom0 is stored enabled"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_left_to_dom0
+    )
+  ; ( "sync_gpus: held back after a boot, a GPU without a PCI record is not read"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_pci_gone
+    )
+  ; ( "sync_gpus: held back after a boot, a failed read keeps the stored value"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_read_fails
+    )
+  ; ( "sync_gpus: held back after a boot, a failed read does not stop the others"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_one_read_fails
+    )
+  ; ( "sync_gpus: held back, not after a boot, dom0 access is not read"
+    , `Quick
+    , test_sync_gpus_held_back_not_after_boot
+    )
+  ; ( "sync_gpus: held back after a boot, another host's GPU is not read"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_other_host
     )
   ; ( "has_nvidia_gpu: a GPU whose PCI record is gone is not counted"
     , `Quick

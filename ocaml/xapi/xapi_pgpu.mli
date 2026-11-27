@@ -19,7 +19,10 @@ type sync_result = [`Synced | `Held_back]
 
 val sync_gpus : __context:Context.t -> unit -> sync_result
 (** Synchronise the PGPU objects in the database with the actual devices
- *  in the local host, unless {!sync_held_back} holds for it. *)
+ *  in the local host, unless {!sync_held_back} holds for it; then, when
+ *  xapi's start is the first since a boot, it only stores each GPU's dom0
+ *  access as the boot configuration gives it. In production, only xapi's
+ *  start calls it: a later sync reads dom0 access as {!scan} does. *)
 
 val start_sync : sync_result option Atomic.t
 (** What {!sync_gpus} last returned; [None] before it first runs, as while
@@ -140,6 +143,9 @@ val update_gpus_m : Mutex.t
 
 val scan_test_rpc : (Rpc.call -> Rpc.response) option ref
 (** The RPC each {!scan} sync's context uses, if set *)
+
+val read_pci_hidden : (__context:Context.t -> API.ref_PCI -> bool) ref
+(** Reads from the boot configuration whether dom0 is denied a PCI device *)
 
 val scan_within : __context:Context.t -> timeout:Mtime.Span.t option -> unit
 (** {!scan}, waiting at most [timeout] for the sync that covers the call *)
