@@ -212,6 +212,23 @@ let create ~__context ~vendor_name ~model_name ~framebuffer_size ~max_heads
     (Ref.string_of ref) vendor_name model_name ;
   ref
 
+(* The order in which the GPU syncs' lookup and the database GC's merge take
+   rows of one identifier: a row that a PGPU lists, whose fields a host's sync
+   wrote, before one that no PGPU lists; then the smallest reference. Hosts
+   that sync their GPUs at the same time can each create such a row. Later
+   versions must keep the order, as hosts on two versions share the rows *)
+let kept_first ~supported_on rows =
+  let unlisted (_, r) = supported_on r = [] in
+  List.sort
+    (fun ((a, _) as x) ((b, _) as y) ->
+      match Bool.compare (unlisted x) (unlisted y) with
+      | 0 ->
+          Ref.compare a b
+      | c ->
+          c
+    )
+    rows
+
 let find_and_update ~__context vgpu_type =
   let identifier_string = Identifier.to_string vgpu_type.identifier in
   let fail () =
@@ -226,8 +243,13 @@ let find_and_update ~__context vgpu_type =
       )
   in
   (* First try to look up by identifier. *)
-  match Db.VGPU_type.get_internal_records_where ~__context ~expr:new_expr with
-  | [(vgpu_type_ref, rc)] ->
+  match
+    Db.VGPU_type.get_internal_records_where ~__context ~expr:new_expr
+    |> kept_first ~supported_on:(fun rc ->
+        rc.Db_actions.vGPU_type_supported_on_PGPUs
+    )
+  with
+  | (vgpu_type_ref, rc) :: _ ->
       (* If looking up by identifier succeeds, update that VGPU_type's vendor_name
          		 * and model_name. *)
       if vgpu_type.vendor_name <> rc.Db_actions.vGPU_type_vendor_name then
@@ -263,8 +285,6 @@ let find_and_update ~__context vgpu_type =
     | _ ->
         fail ()
   )
-  | _ ->
-      fail ()
 
 let find_or_create ~__context vgpu_type =
   let implementation = Identifier.to_implementation vgpu_type.identifier in

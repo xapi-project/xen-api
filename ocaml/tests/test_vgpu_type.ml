@@ -608,6 +608,227 @@ let test_identifier_lookup () =
     test_model_name
     (Db.VGPU_type.get_model_name ~__context ~self:k100_ref_1)
 
+(*--- Copies of one VGPU type, which hosts that sync at once can create ---*)
+
+(* A row with k100's identifier, named by its reference *)
+let k100_copy ~__context name =
+  make_vgpu_type ~__context
+    ~ref:(Ref.of_string ("OpaqueRef:" ^ name))
+    ~identifier:(Identifier.to_string k100.identifier)
+    ()
+
+(* One pass of the database GC's two VGPU_type subtasks, in the GC's order *)
+let gc_vgpu_types_pass ~__context =
+  List.iter
+    (fun (name, gc) ->
+      if List.mem name ["VGPU_types"; "VGPU_type copies"] then gc ~__context
+    )
+    Db_gc_util.gc_subtask_list
+
+let vgpu_type_ref = Alcotest_comparators.ref ()
+
+let vgpu_type_refs = Alcotest.list vgpu_type_ref
+
+let type_of ~__context self = Db.VGPU.get_type ~__context ~self
+
+(* A new database with two rows of k100's identifier, made in this order: a,
+   which has the smaller reference, then b *)
+let two_copies () =
+  let __context = make_test_database () in
+  let a = k100_copy ~__context "a" in
+  let b = k100_copy ~__context "b" in
+  (__context, a, b)
+
+(* No PGPU lists either row: the lookup takes the smallest reference *)
+let test_lookup_two_rows_uses_smallest_ref () =
+  let __context, a, _ = two_copies () in
+  Alcotest.check vgpu_type_ref "the row with the smallest reference" a
+    (find_or_create ~__context k100)
+
+(* The lookup and the merge keep a row that a PGPU lists, before one with a
+   smaller reference that none lists *)
+let test_lookup_and_merge_keep_a_listed_row () =
+  let __context, a, b = two_copies () in
+  let (_ : API.ref_PGPU) =
+    Test_common.make_pgpu ~__context ~supported_VGPU_types:[b] ()
+  in
+  let vgpu = Test_common.make_vgpu ~__context ~_type:a () in
+  let found = find_or_create ~__context k100 in
+  Db_gc_util.gc_VGPU_type_copies ~__context ;
+  Alcotest.(check (pair vgpu_type_ref vgpu_type_ref))
+    "the lookup's row, then the VGPU's row after the merge" (b, b)
+    (found, type_of ~__context vgpu)
+
+let test_gc_copies_move_vgpus () =
+  let __context, a, b = two_copies () in
+  let vgpu = Test_common.make_vgpu ~__context ~_type:b () in
+  Db_gc_util.gc_VGPU_type_copies ~__context ;
+  Alcotest.check vgpu_type_ref "the VGPU's row" a (type_of ~__context vgpu)
+
+let test_gc_copies_move_every_copy_to_the_first () =
+  let __context = make_test_database () in
+  let a = k100_copy ~__context "a" in
+  let vgpus =
+    List.map
+      (fun name ->
+        Test_common.make_vgpu ~__context ~_type:(k100_copy ~__context name) ()
+      )
+      ["b"; "c"]
+  in
+  Db_gc_util.gc_VGPU_type_copies ~__context ;
+  Alcotest.check vgpu_type_refs "both VGPUs' rows" [a; a]
+    (List.map (type_of ~__context) vgpus)
+
+(* Both rows are listed, so the smallest reference is kept *)
+let test_gc_copies_move_pgpu_entries () =
+  let __context, a, b = two_copies () in
+  let (_ : API.ref_PGPU) =
+    Test_common.make_pgpu ~__context ~supported_VGPU_types:[a] ()
+  in
+  let self =
+    Test_common.make_pgpu ~__context ~supported_VGPU_types:[b]
+      ~enabled_VGPU_types:[b]
+      ~supported_VGPU_max_capacities:[(b, 4L)]
+      ()
+  in
+  Db_gc_util.gc_VGPU_type_copies ~__context ;
+  Alcotest.check vgpu_type_refs "supported" [a]
+    (Db.PGPU.get_supported_VGPU_types ~__context ~self) ;
+  Alcotest.check vgpu_type_refs "enabled" [a]
+    (Db.PGPU.get_enabled_VGPU_types ~__context ~self) ;
+  Alcotest.(check (list (pair vgpu_type_ref int64)))
+    "capacities"
+    [(a, 4L)]
+    (Db.PGPU.get_supported_VGPU_max_capacities ~__context ~self)
+
+(* Both rows are listed, so the smallest reference is kept. A PGPU on which an
+   administrator disabled the type keeps it disabled *)
+let test_gc_copies_keep_a_disabled_entry_disabled () =
+  let __context, a, b = two_copies () in
+  let (_ : API.ref_PGPU) =
+    Test_common.make_pgpu ~__context ~supported_VGPU_types:[a] ()
+  in
+  let self = Test_common.make_pgpu ~__context ~supported_VGPU_types:[b] () in
+  Db_gc_util.gc_VGPU_type_copies ~__context ;
+  Alcotest.(check (pair vgpu_type_refs vgpu_type_refs))
+    "the PGPU's supported and enabled" ([a], [])
+    ( Db.PGPU.get_supported_VGPU_types ~__context ~self
+    , Db.PGPU.get_enabled_VGPU_types ~__context ~self
+    )
+
+let test_gc_copies_update_gpu_groups () =
+  let __context, a, b = two_copies () in
+  let (_ : API.ref_PGPU) =
+    Test_common.make_pgpu ~__context ~supported_VGPU_types:[a] ()
+  in
+  let self = Test_common.make_gpu_group ~__context () in
+  let (_ : API.ref_PGPU) =
+    Test_common.make_pgpu ~__context ~gPU_group:self ~supported_VGPU_types:[b]
+      ~enabled_VGPU_types:[b] ()
+  in
+  Xapi_gpu_group.update_supported_VGPU_types ~__context ~self ;
+  Xapi_gpu_group.update_enabled_VGPU_types ~__context ~self ;
+  Db_gc_util.gc_VGPU_type_copies ~__context ;
+  Alcotest.(check (pair vgpu_type_refs vgpu_type_refs))
+    "the group's supported and enabled" ([a], [a])
+    ( Db.GPU_group.get_supported_VGPU_types ~__context ~self
+    , Db.GPU_group.get_enabled_VGPU_types ~__context ~self
+    )
+
+(* A sync still writing the copy meanwhile lists a row that exists *)
+let test_gc_copy_deleted_at_next_pass () =
+  let __context, a, b = two_copies () in
+  let (_ : API.ref_PGPU) =
+    Test_common.make_pgpu ~__context ~supported_VGPU_types:[a] ()
+  in
+  let (_ : API.ref_VGPU) = Test_common.make_vgpu ~__context ~_type:b () in
+  gc_vgpu_types_pass ~__context ;
+  let after_one = Db.is_valid_ref __context b in
+  gc_vgpu_types_pass ~__context ;
+  Alcotest.(check (pair bool bool))
+    "the copy exists after one pass, and not after two" (true, false)
+    (after_one, Db.is_valid_ref __context b)
+
+(* A GPU sync can enable a copy just after the copies' users were moved: the
+   copy stays while a PGPU enables it, and the next pass moves that entry *)
+let test_gc_copy_still_enabled_is_kept_then_moved () =
+  let __context, a, b = two_copies () in
+  let self =
+    Test_common.make_pgpu ~__context ~supported_VGPU_types:[a]
+      ~enabled_VGPU_types:[b] ()
+  in
+  gc_vgpu_types_pass ~__context ;
+  Alcotest.(check (pair bool vgpu_type_refs))
+    "after one pass: the copy exists, the PGPU enables the kept row" (true, [a])
+    ( Db.is_valid_ref __context b
+    , Db.PGPU.get_enabled_VGPU_types ~__context ~self
+    ) ;
+  gc_vgpu_types_pass ~__context ;
+  Alcotest.(check bool)
+    "after two passes: the copy is gone" false
+    (Db.is_valid_ref __context b)
+
+(* Rows that [make_rows] makes, none a copy of another: the GC leaves each
+   VGPU on its row *)
+let gc_copies_skip ~make_rows () =
+  let __context = make_test_database () in
+  let rows = make_rows ~__context in
+  let vgpus =
+    List.map (fun row -> Test_common.make_vgpu ~__context ~_type:row ()) rows
+  in
+  Db_gc_util.gc_VGPU_type_copies ~__context ;
+  Alcotest.check vgpu_type_refs "each VGPU's row" rows
+    (List.map (type_of ~__context) vgpus)
+
+let test_gc_copies_skip_rows_without_identifier =
+  gc_copies_skip ~make_rows:(fun ~__context ->
+      List.init 2 (fun _ -> make_vgpu_type ~__context ())
+  )
+
+let test_gc_copies_skip_distinct_identifiers =
+  gc_copies_skip ~make_rows:(fun ~__context ->
+      List.map
+        (fun t ->
+          make_vgpu_type ~__context ~vendor_name:k100.vendor_name
+            ~model_name:k100.model_name
+            ~identifier:(Identifier.to_string t.identifier)
+            ()
+        )
+        [k100; k140q]
+  )
+
+(* A listed row holding a value of a later version, which this version cannot
+   read: neither VGPU_type subtask raises, and the merge moves nothing *)
+let test_gc_copies_skip_an_unknown_value () =
+  let __context, a, b = two_copies () in
+  let (_ : API.ref_PGPU) =
+    Test_common.make_pgpu ~__context ~supported_VGPU_types:[a] ()
+  in
+  let vgpu = Test_common.make_vgpu ~__context ~_type:b () in
+  Xapi_database.Db_ref.update_database
+    (Context.database_of __context)
+    (Xapi_database.Db_cache_types.set_field "VGPU_type" (Ref.string_of a)
+       "implementation" (Schema.Value.String "a_later_value")
+    ) ;
+  gc_vgpu_types_pass ~__context ;
+  Alcotest.check vgpu_type_ref "the VGPU's row, unchanged" b
+    (type_of ~__context vgpu)
+
+(* An unused row holding a value of a later version, which this version cannot
+   read: the rule for unused rows deletes it *)
+let test_gc_deletes_an_unused_row_with_an_unknown_value () =
+  let __context = make_test_database () in
+  let self = k100_copy ~__context "a" in
+  Xapi_database.Db_ref.update_database
+    (Context.database_of __context)
+    (Xapi_database.Db_cache_types.set_field "VGPU_type" (Ref.string_of self)
+       "implementation" (Schema.Value.String "a_later_value")
+    ) ;
+  gc_vgpu_types_pass ~__context ;
+  Alcotest.(check bool)
+    "the row exists after a pass" false
+    (Db.is_valid_ref __context self)
+
 let test_vendor_model_lookup () =
   let __context = make_test_database () in
   let k100_ref_1 = find_or_create ~__context k100 in
@@ -728,6 +949,46 @@ let test =
   [
     ("find_or_create", `Quick, test_find_or_create)
   ; ("identifier_lookup", `Quick, test_identifier_lookup)
+  ; ( "lookup_two_rows_uses_smallest_ref"
+    , `Quick
+    , test_lookup_two_rows_uses_smallest_ref
+    )
+  ; ( "lookup_and_merge_keep_a_listed_row"
+    , `Quick
+    , test_lookup_and_merge_keep_a_listed_row
+    )
+  ; ("gc_copies_move_vgpus", `Quick, test_gc_copies_move_vgpus)
+  ; ( "gc_copies_move_every_copy_to_the_first"
+    , `Quick
+    , test_gc_copies_move_every_copy_to_the_first
+    )
+  ; ("gc_copies_move_pgpu_entries", `Quick, test_gc_copies_move_pgpu_entries)
+  ; ( "gc_copies_keep_a_disabled_entry_disabled"
+    , `Quick
+    , test_gc_copies_keep_a_disabled_entry_disabled
+    )
+  ; ("gc_copies_update_gpu_groups", `Quick, test_gc_copies_update_gpu_groups)
+  ; ("gc_copy_deleted_at_next_pass", `Quick, test_gc_copy_deleted_at_next_pass)
+  ; ( "gc_copy_still_enabled_is_kept_then_moved"
+    , `Quick
+    , test_gc_copy_still_enabled_is_kept_then_moved
+    )
+  ; ( "gc_copies_skip_rows_without_identifier"
+    , `Quick
+    , test_gc_copies_skip_rows_without_identifier
+    )
+  ; ( "gc_copies_skip_distinct_identifiers"
+    , `Quick
+    , test_gc_copies_skip_distinct_identifiers
+    )
+  ; ( "gc_copies_skip_an_unknown_value"
+    , `Quick
+    , test_gc_copies_skip_an_unknown_value
+    )
+  ; ( "gc_deletes_an_unused_row_with_an_unknown_value"
+    , `Quick
+    , test_gc_deletes_an_unused_row_with_an_unknown_value
+    )
   ; ("vendor_model_lookup", `Quick, test_vendor_model_lookup)
   ; ("last_sync_wins", `Quick, test_last_sync_wins)
   ; ("partition_fields_created", `Quick, test_partition_fields_created)
