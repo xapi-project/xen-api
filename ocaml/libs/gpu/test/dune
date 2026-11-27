@@ -21,6 +21,12 @@
  (libraries gpu alcotest))
 
 (test
+ (name test_partition_mode_intent)
+ (package xapi-gpu)
+ (modules test_partition_mode_intent)
+ (libraries gpu alcotest))
+
+(test
  (name test_gpu_partition_adoption)
  (package xapi-gpu)
  (modules test_gpu_partition_adoption)

@@ -3,7 +3,7 @@
  (public_name xapi-gpu)
  (preprocess (pps ppx_deriving.std))
  (flags (:standard -w -39@8))
- (modules partition_mode gpu_partition_lifecycle host_partitioning gpu_capacity gpu_partition_order gpu_partition_adoption)
+ (modules partition_mode gpu_partition_lifecycle host_partitioning gpu_capacity gpu_partition_order gpu_partition_adoption partition_mode_intent)
  (libraries xapi-stdext-pervasives))
 
 (library
