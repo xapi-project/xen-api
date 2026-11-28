@@ -118,6 +118,32 @@ let test_utf8 () =
     (fun () -> Db.VM.set_name_label ~__context ~self:vm_ref ~value:"abc\xffdef"
   )
 
+(* A member's create of a row that exists with another uuid, as sent again
+   after a lost reply when the row changed, fails with the integrity error *)
+let test_member_integrity_error () =
+  let __context = make_test_database () in
+  let self = make_vm ~__context () in
+  let uuid = Db.VM.get_uuid ~__context ~self in
+  let module Member = Db_rpc_client_v1.Make (struct
+    let initialise () = ()
+
+    (* As the coordinator's HTTP server, answer an exception of the listener
+       with an error status, on which the member sends the request again *)
+    let rpc request =
+      try
+        Xml.parse_string request
+        |> Db_remote_cache_access_v1.DBCacheRemoteListener.process_xmlrpc
+        |> Xml.to_string
+      with e -> raise (Http_client.Http_error ("500", Printexc.to_string e))
+  end) in
+  Alcotest.check_raises "the member's create"
+    (Db_exn.Integrity_violation ("VM", "uuid", uuid))
+    (fun () ->
+      Member.create_row Db_ref.Remote "VM"
+        [("uuid", "another uuid")]
+        (Ref.string_of self)
+    )
+
 let test =
   [
     ("test_db_get_all_records_race", `Quick, test_db_get_all_records_race)
@@ -128,4 +154,5 @@ let test =
     )
   ; ("test_empty_key_in_map", `Quick, test_empty_key_in_map)
   ; ("test_utf8", `Quick, test_utf8)
+  ; ("test_member_integrity_error", `Quick, test_member_integrity_error)
   ]

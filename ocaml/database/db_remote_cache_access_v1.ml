@@ -122,6 +122,8 @@ module DBCacheRemoteListener = struct
     | Uniqueness_constraint_violation (s1, s2, s3) ->
         failure "uniqueness_constraint_violation"
           (marshall_3strings (s1, s2, s3))
+    | Integrity_violation (s1, s2, s3) ->
+        failure "integrity_violation" (marshall_3strings (s1, s2, s3))
     | Read_missing_uuid (s1, s2, s3) ->
         failure "read_missing_uuid" (marshall_3strings (s1, s2, s3))
     | Too_many_values (s1, s2, s3) ->

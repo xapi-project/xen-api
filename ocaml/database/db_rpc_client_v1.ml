@@ -41,6 +41,9 @@ functor
           | "uniqueness_constraint_violation" ->
               let x, y, z = unmarshall_3strings exn_params_xml in
               raise (Uniqueness_constraint_violation (x, y, z))
+          | "integrity_violation" ->
+              let x, y, z = unmarshall_3strings exn_params_xml in
+              raise (Integrity_violation (x, y, z))
           | "read_missing_uuid" ->
               let x, y, z = unmarshall_3strings exn_params_xml in
               raise (Read_missing_uuid (x, y, z))
