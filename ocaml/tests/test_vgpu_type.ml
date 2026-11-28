@@ -945,6 +945,92 @@ let test_partition_fields_default () =
   check_partition ~__context ~self ~what:"negative" ~stored:(-1L, -2L)
     ~expected:(None, None)
 
+(*--- A new row's uuid, derived from its pool's uuid and its identifier ---*)
+
+(* The version 5 uuid, in xapi's namespace (Uuidx.Hash), of the string
+   "11111111-2222-4333-8444-555555555555/0001:nvidia,0ff2,,0fe7,101e": the
+   test pool's uuid, then k100's identifier; computed apart from the code
+   under test *)
+let k100_uuid = "fb1f3bbb-6df6-5b4e-910f-77427ef6b03a"
+
+let database_of_known_pool_uuid () =
+  let __context = make_test_database () in
+  Db.Pool.set_uuid ~__context
+    ~self:(Helpers.get_pool ~__context)
+    ~value:"11111111-2222-4333-8444-555555555555" ;
+  __context
+
+(* Every host of the pool, on this version and later ones, derives this uuid *)
+let test_uuid_from_identifier () =
+  let __context = database_of_known_pool_uuid () in
+  let self = find_or_create ~__context k100 in
+  Alcotest.(check string)
+    "k100's uuid" k100_uuid
+    (Db.VGPU_type.get_uuid ~__context ~self)
+
+(* Two hosts look a new type up at once, and the database's read delay, in the
+   lookups' get_internal_records_where, makes both miss it: the database
+   refuses the second create, and that host takes the first one's row *)
+let test_two_at_once_one_row () =
+  let __context = make_test_database () in
+  let delay value =
+    Xapi_database.Db_cache_impl.fist_delay_read_records_where := value
+  in
+  let theirs = ref None in
+  let mine =
+    Xapi_stdext_pervasives.Pervasiveext.finally
+      (fun () ->
+        delay true ;
+        let thread =
+          Thread.create
+            (fun () -> theirs := Some (find_or_create ~__context k100))
+            ()
+        in
+        Xapi_stdext_pervasives.Pervasiveext.finally
+          (fun () -> find_or_create ~__context k100)
+          (fun () -> Thread.join thread)
+      )
+      (fun () -> delay false)
+  in
+  Alcotest.(check (pair vgpu_type_refs (option vgpu_type_ref)))
+    "all rows, and the other host's row" ([mine], Some mine)
+    (Db.VGPU_type.get_all ~__context, !theirs)
+
+(* A row whose identifier and names changed after it was created holds the
+   uuid derived from its first identifier: that identifier's type then gets a
+   row of its own, and the other row stays as it is *)
+let test_uuid_held_by_another_type () =
+  let __context = database_of_known_pool_uuid () in
+  let other =
+    make_vgpu_type ~__context ~uuid:k100_uuid
+      ~identifier:(Identifier.to_string k140q.identifier)
+      ~vendor_name:k140q.vendor_name ~model_name:k140q.model_name ()
+  in
+  let self = find_or_create ~__context k100 in
+  Alcotest.(check (pair (slist vgpu_type_ref Ref.compare) string))
+    "all rows, and the other row's identifier"
+    ([other; self], Identifier.to_string k140q.identifier)
+    ( Db.VGPU_type.get_all ~__context
+    , Db.VGPU_type.get_identifier ~__context ~self:other
+    )
+
+(* Before the pool's row exists, at a coordinator's first start, a new row gets
+   a random uuid, and nothing is raised *)
+let test_no_pool_row_yet () =
+  let uuid_without_a_pool_row () =
+    let __context = Mock.make_context_with_new_db "no pool row" in
+    let self = find_or_create ~__context k100 in
+    let pools = List.length (Db.Pool.get_all ~__context) in
+    Alcotest.(check (pair int vgpu_type_refs))
+      "pool rows, and all rows" (0, [self])
+      (pools, Db.VGPU_type.get_all ~__context) ;
+    Db.VGPU_type.get_uuid ~__context ~self
+  in
+  Alcotest.(check (neg string))
+    "k100's uuids in two new databases"
+    (uuid_without_a_pool_row ())
+    (uuid_without_a_pool_row ())
+
 let test =
   [
     ("find_or_create", `Quick, test_find_or_create)
@@ -994,6 +1080,10 @@ let test =
   ; ("partition_fields_created", `Quick, test_partition_fields_created)
   ; ("partition_fields_updated", `Quick, test_partition_fields_updated)
   ; ("partition_fields_default", `Quick, test_partition_fields_default)
+  ; ("uuid_from_identifier", `Quick, test_uuid_from_identifier)
+  ; ("two_at_once_one_row", `Quick, test_two_at_once_one_row)
+  ; ("uuid_held_by_another_type", `Quick, test_uuid_held_by_another_type)
+  ; ("no_pool_row_yet", `Quick, test_no_pool_row_yet)
   ]
 
 let tests =
