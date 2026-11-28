@@ -409,8 +409,8 @@ let vm_assert_equal vm vm' =
             x.devices x'.devices
     )
 
-let with_vm id f =
-  let vm = create_vm id in
+let with_vm ?(customise = Fun.id) id f =
+  let vm = customise (create_vm id) in
   let (id : Vm.id) = Client.VM.add dbg vm in
   finally
     (fun () -> f id)
@@ -632,6 +632,194 @@ let vm_test_suspend_resume _ =
       Client.VM.shutdown dbg id None |> wait_for_task |> success_task ;
       Client.VM.destroy dbg id |> wait_for_task |> success_task
   )
+
+module Handshake = Xenops_migrate.Handshake
+
+(* How the fake destination makes a migration fail *)
+type fake_failure =
+  | Refuse  (** report an error once the source has pinned the VM *)
+  | Cancel  (** cancel the migration task once the source has pinned the VM *)
+  | Fail_pin
+      (** nothing: the pin itself fails, after changing the range, and the
+          source never connects again *)
+  | Fail_after_save
+      (** receive the VM, then report an error instead of synchronisation
+          point 4, after the source suspended and renamed it; first add a VM
+          with the original id, as on a destination on the same host *)
+
+(* Act as the destination of the migration [task] of the VM [id] on [sock],
+   and make it fail as [failure] says. The source runs on a xenopsd worker
+   thread. Every connection is closed when leaving, even on error, so that the
+   source never waits for us. *)
+let fake_destination ~failure sock task id =
+  let with_connection f =
+    let fd, _ = Unix.accept sock in
+    finally
+      (fun () ->
+        Unix.setsockopt_float fd Unix.SO_RCVTIMEO 30. ;
+        f fd
+      )
+      (fun () -> Unix.close fd)
+  in
+  let read_request fd =
+    let ic = Unix.in_channel_of_descr fd in
+    let rec read_headers length =
+      match String.lowercase_ascii (String.trim (input_line ic)) with
+      | "" ->
+          length
+      | header ->
+          read_headers
+            ( try Scanf.sscanf header "content-length: %d" Fun.id
+              with Scanf.Scan_failure _ | Failure _ | End_of_file -> length
+            )
+    in
+    really_input_string ic (read_headers 0)
+  in
+  let write fd s =
+    let (_ : int) = Unix.write_substring fd s 0 (String.length s) in
+    ()
+  in
+  (* Wait until the source closes the connection *)
+  let drain fd =
+    let buf = Bytes.create 4096 in
+    let rec loop () =
+      match Unix.read fd buf 0 (Bytes.length buf) with
+      | 0 ->
+          ()
+      | _ ->
+          loop ()
+      | exception Unix.Unix_error _ ->
+          ()
+    in
+    loop ()
+  in
+  (* VM.import_metadata, the source only logs the id it returns *)
+  with_connection (fun fd ->
+      let (_ : string) = read_request fd in
+      let response = Xmlrpc.string_of_response (Rpc.success (Rpc.String "")) in
+      write fd
+        (Printf.sprintf "HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n%s"
+           (String.length response) response
+        )
+  ) ;
+  let send_error fd error =
+    let error = Rpcmarshal.marshal Errors.error.Rpc.Types.ty error in
+    Handshake.send fd (Handshake.Error (Jsonrpc.to_string error))
+  in
+  (* Memory migration, after the pin *)
+  match failure with
+  | Fail_pin ->
+      ()
+  | Refuse | Cancel | Fail_after_save ->
+      with_connection (fun vm_fd ->
+          let (_ : string) = read_request vm_fd in
+          ( match failure with
+          | Cancel ->
+              (* the source notices at its next cancellation point, in VM_save *)
+              Client.TASK.cancel dbg task ;
+              Handshake.send vm_fd Handshake.Success ;
+              with_connection (fun mem_fd ->
+                  let (_ : string) = read_request mem_fd in
+                  Handshake.send mem_fd Handshake.Success ;
+                  drain mem_fd
+              )
+          | Fail_after_save ->
+              let vm, _ = Client.VM.stat dbg id in
+              Handshake.send vm_fd Handshake.Success ;
+              with_connection (fun mem_fd ->
+                  let (_ : string) = read_request mem_fd in
+                  Handshake.send mem_fd Handshake.Success ;
+                  Handshake.recv_success vm_fd ;
+                  drain mem_fd
+              ) ;
+              (* Synchronisation point 3: the source has suspended and
+                 renamed its VM *)
+              Handshake.recv_success vm_fd ;
+              let (_ : Vm.id) = Client.VM.add dbg vm in
+              send_error vm_fd (Errors.Internal_error "test")
+          | Refuse | Fail_pin ->
+              send_error vm_fd (Errors.Vms_failed_to_cooperate [])
+          ) ;
+          drain vm_fd
+      )
+
+(* A failed or cancelled migration must restore the memory dynamic range of
+   the source VM, which it pinned to stop ballooning, also when the pin itself
+   fails after changing the range; but not once the source has suspended and
+   renamed the VM *)
+let vm_test_migrate_failure_restores_memory ~failure _ =
+  let customise vm = {vm with Vm.memory_dynamic_min= 64L ** 1024L ** 1024L} in
+  if failure = Fail_pin then Xenops_server_simulator.fail_next_range := true ;
+  finally
+    (fun () ->
+      with_vm ~customise example_uuid (fun id ->
+          Client.VM.create dbg id |> wait_for_task |> success_task ;
+          Client.VM.build dbg id false |> wait_for_task |> success_task ;
+          Client.VM.create_device_model dbg id false
+          |> wait_for_task
+          |> success_task ;
+          Client.VM.unpause dbg id |> wait_for_task |> success_task ;
+          let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+          finally
+            (fun () ->
+              (* in case the source never connects *)
+              Unix.setsockopt_float sock Unix.SO_RCVTIMEO 30. ;
+              Unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) ;
+              Unix.listen sock 1 ;
+              let port =
+                match Unix.getsockname sock with
+                | Unix.ADDR_INET (_, port) ->
+                    port
+                | _ ->
+                    assert false
+              in
+              let url = Printf.sprintf "http://127.0.0.1:%d" port in
+              let task =
+                Client.VM.migrate dbg id [] [] [] url false false false
+              in
+              fake_destination ~failure sock task id ;
+              expect_exception
+                (fun e ->
+                  match (e, failure) with
+                  | Cancelled _, Cancel
+                  | Vms_failed_to_cooperate _, Refuse
+                  | Internal_error _, (Fail_pin | Fail_after_save) ->
+                      true
+                  | _ ->
+                      false
+                )
+                (fun () -> wait_for_task task |> success_task) ;
+              let vm = customise (create_vm id) in
+              let domain = Xenops_server_simulator.DB.read_exn id in
+              let open Xenops_server_simulator.Domain in
+              if failure = Fail_after_save then (
+                (* the suspended domain keeps its pin *)
+                assert_equal ~msg:"suspended" ~printer:string_of_bool true
+                  domain.suspended ;
+                assert_equal ~msg:"pinned" ~printer:Int64.to_string
+                  vm.Vm.memory_dynamic_min domain.memory_dynamic_max
+              ) else (
+                assert_equal ~msg:"memory_dynamic_min" ~printer:Int64.to_string
+                  vm.Vm.memory_dynamic_min domain.memory_dynamic_min ;
+                assert_equal ~msg:"memory_dynamic_max" ~printer:Int64.to_string
+                  vm.Vm.memory_dynamic_max domain.memory_dynamic_max
+              )
+            )
+            (fun () -> Unix.close sock)
+      )
+    )
+    (fun () ->
+      Xenops_server_simulator.fail_next_range := false ;
+      if failure = Fail_after_save then
+        (* VM_save renamed the VM; the test added one with the original id *)
+        List.iter
+          (fun ((vm : Vm.t), _) ->
+            (try Client.VM.remove dbg vm.Vm.id with Xenopsd_error _ -> ()) ;
+            if Xenops_server_simulator.DB.exists vm.Vm.id then
+              Xenops_server_simulator.DB.delete vm.Vm.id
+          )
+          (Client.VM.list dbg ())
+    )
 
 module type DEVICE = sig
   type t
@@ -1034,6 +1222,22 @@ let _ =
         )
       ; ("vif_remove_running", `Quick, VifDeviceTests.remove_running)
       ; ("vm_test_suspend_resume", `Quick, vm_test_suspend_resume)
+      ; ( "vm_test_migrate_failure_restores_memory"
+        , `Quick
+        , vm_test_migrate_failure_restores_memory ~failure:Refuse
+        )
+      ; ( "vm_test_migrate_cancel_restores_memory"
+        , `Quick
+        , vm_test_migrate_failure_restores_memory ~failure:Cancel
+        )
+      ; ( "vm_test_migrate_pin_fails_restores_memory"
+        , `Quick
+        , vm_test_migrate_failure_restores_memory ~failure:Fail_pin
+        )
+      ; ( "vm_test_migrate_fails_after_save_keeps_pin"
+        , `Quick
+        , vm_test_migrate_failure_restores_memory ~failure:Fail_after_save
+        )
       ; ("ionice_qos_scheduler", `Quick, ionice_qos_scheduler)
       ; ("ionice_output", `Quick, ionice_output)
       ; ("barrier_ordering", `Quick, barrier_ordering)
