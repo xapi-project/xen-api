@@ -71,6 +71,11 @@ let backend = ref None
 
 let migration_compressor = ref "stream"
 
+(* Balloon a VM down to its dynamic_min before migrating it to another host.
+   When false, migrate it at its current size, and balloon it down only if the
+   destination cannot take it at that size. *)
+let migration_balloon_down_first = ref true
+
 (* Let the balloon driver of a VM finish before it is suspended for a
    migration: pin a localhost migration at the size of the guest, not at
    memory_actual, and pin the VM again above its guest when the driver is
@@ -2464,174 +2469,235 @@ and perform_exn ?result (op : operation) (t : Xenops_task.task_handle) : unit =
       restore_memory_dynamic_range_on_failure @@ fun () ->
       (* CA-78365: set the memory dynamic range to a single value
          to stop ballooning, if ballooning is enabled at all *)
-      ( if vm.memory_dynamic_min <> vm.memory_dynamic_max then
-          (* There's no need to balloon down when doing localhost migration -
-             we're not copying any memory in the first place. This would
-             likely increase VDI migration time as swap would be engaged.
-             Instead change the ballooning target to the current state *)
-          let new_balloon_target =
-            if
-              vmm.vmm_localhost_migration
-              && not !migration_settle_balloon_driver
-            then
-              (B.VM.get_state vm).memory_actual
-            else if vmm.vmm_localhost_migration then (
-              (* memory_actual also counts the pages the guest does not see
-                 (squeezed's memory-offset): a target that includes them is
-                 above the guest's size, above dynamic_max, even above
-                 static_max, for a guest at dynamic_max, and the guest could
-                 never reach it. Use the guest's size, within the dynamic
-                 range.
-
-                 That size is only known within a few pages: squeezed records
-                 memory-offset once per domain, and the Windows PV drivers
-                 later give pages back to Xen, outside their balloon, to map
-                 new grant table frames. Their balloon driver sets
-                 control/balloon-active when its target changes, and clears it
-                 only once it has moved its balloon to the target: an inflate
-                 that fails, or that it finds too slow, as it can for a few
-                 pages, leaves it set, and the guest then ignores the suspend
-                 request of VM_save, which fails (CA-259579). So when the
-                 guest is within 1 MiB of its target, keep that target, which
-                 leaves the balloon driver nothing to do; when it holds more,
-                 which the driver could not or did not yet give back, pin the
-                 VM 1 MiB above what it holds, which the guest reaches by
-                 taking memory; otherwise pin it at what it holds. *)
-              let state = B.VM.get_state vm in
-              let target = state.Vm.memory_target
-              and guest =
-                Int64.sub state.Vm.memory_actual (B.VM.get_memory_offset vm)
-              in
-              (* How far the guest's size computed here may be from what its
-                 balloon driver holds, in either direction: the Windows PV
-                 drivers give Xen one page outside their balloon for each
-                 grant table frame they add, and similar holes for the shared
-                 info page or foreign mappings come and go. Grant frames
-                 dominate: xenopsd gives a domain max(64, 8 * (VIFs + 1) +
-                 VBDs + 1) of them, unless its platform data sets
-                 max_grant_frames: 64 frames (256 KiB) up to 6 VIFs, more
-                 beyond; 1 MiB covers 256 frames. *)
-              let slack =
-                1048576L
-                (* 1 MiB *)
-              in
-              let size =
-                if guest > Int64.add target slack then
-                  Int64.add guest slack
-                else if guest >= Int64.sub target slack then
-                  target
-                else
-                  guest
-              in
-              debug
-                "VM.migrate %s: guest at %Ld bytes, target %Ld: pinning at %Ld \
-                 bytes, within the dynamic range"
-                id guest target size ;
+      let set_pin size =
+        let atomic = VM_set_memory_dynamic_range (id, size, size) in
+        range_pinned := true ;
+        perform_atomic ~progress_callback:(fun _ -> ()) atomic t
+      in
+      (* memory_actual also counts the pages the guest does not see
+         (squeezed's memory-offset) *)
+      let guest_size () =
+        Int64.sub (B.VM.get_state vm).memory_actual (B.VM.get_memory_offset vm)
+      in
+      (* Pin the VM at [size], wait for its balloon driver, and return the
+         size the VM is pinned at in the end. *)
+      let pin_memory size =
+        set_pin size ;
+        (* Waiting here is not essential but adds a degree of safety and
+           reducess unnecessary memory copying. *)
+        (* VM_save waits for the balloon driver again, and fails if it is
+           still active, because the Windows PV drivers ignore a suspend
+           request while their balloon is active (CA-259579). They set
+           control/balloon-active when their target changes and clear it
+           only once their balloon has moved to the target: a guest that
+           cannot shrink to [size] keeps it set, and so would a target at the
+           size it holds, which leaves them nothing to do. If the wait ends
+           while the driver is active, pin the VM 1 MiB above the size of its
+           guest instead, which the guest reaches by taking memory, and send
+           it at that size: squeezed raises the maxmem of the domain with its
+           target, so memory_limit, read after this, covers it. Within
+           dynamic_max, and only if that is more than 256 KiB above the
+           guest's computed size, which can be up to 256 KiB below what its
+           driver holds (a page per grant table frame, 64 frames for most
+           domains): a pin closer to it could be what the driver holds,
+           leaving it nothing to do, where the pin at [size] still lets a
+           guest that starts to shrink late finish before VM_save gives up.
+           Only with migration_settle_balloon_driver: the VM can then be sent
+           larger than at dynamic_min. *)
+        let repin guest =
+          let size' =
+            Int64.add guest 1048576L (* 1 MiB *)
+            |> Int64.min vm.memory_dynamic_max
+            |> Int64.max vm.memory_dynamic_min
+          in
+          if
+            !migration_settle_balloon_driver
+            && Int64.sub size' guest > 262144L (* 256 KiB *)
+            && size' <> size
+          then
+            Some size'
+          else
+            None
+        in
+        let stall_timeout =
+          if
+            !migration_settle_balloon_driver
+            && !migration_ballooning_stall_timeout > 0.
+          then
+            Some !migration_ballooning_stall_timeout
+          else
+            None
+        in
+        (* End the wait early, once the memory of the domain has not changed
+           for the stall timeout, only if the VM can then be pinned again as
+           above: the driver then has a target above its balloon, which it
+           reaches by taking memory, and VM_save waits for it for the whole
+           timeout. Otherwise, as for a guest that still holds dynamic_max,
+           the driver may move again later, which only the whole wait leaves
+           time for. *)
+        let early = ref None in
+        let may_end_early () =
+          let guest = guest_size () in
+          match repin guest with
+          | Some size' ->
+              early := Some (guest, size') ;
+              true
+          | None ->
+              false
+        in
+        try
+          B.VM.wait_ballooning ?stall_timeout ~may_end_early t vm ;
+          size
+        with Xenopsd_error Ballooning_timeout_before_migration -> (
+          let repin =
+            match !early with
+            | Some _ as repin ->
+                repin
+            | None ->
+                let guest = guest_size () in
+                Option.map (fun size' -> (guest, size')) (repin guest)
+          in
+          match repin with
+          | Some (guest, size') ->
+              info
+                "VM.migrate %s: the balloon driver is still active with the \
+                 guest at %Ld bytes, target %Ld: pinning the VM at %Ld bytes"
+                id guest size size' ;
+              set_pin size' ;
+              size'
+          | None ->
               size
-              |> Int64.min vm.memory_dynamic_max
-              |> Int64.max vm.memory_dynamic_min
-            ) else
-              vm.memory_dynamic_min
-          in
-          let set_pin size =
-            let atomic = VM_set_memory_dynamic_range (id, size, size) in
-            range_pinned := true ;
-            perform_atomic ~progress_callback:(fun _ -> ()) atomic t
-          in
-          let (_ : unit) = set_pin new_balloon_target in
-          (* Waiting here is not essential but adds a degree of safety and
-             reducess unnecessary memory copying. *)
-          let stall_timeout =
-            if
-              !migration_settle_balloon_driver
-              && !migration_ballooning_stall_timeout > 0.
-            then
-              Some !migration_ballooning_stall_timeout
-            else
-              None
-          in
-          (* VM_save waits for the balloon driver again, and fails with this
-             error if it is still active, because the Windows PV drivers
-             ignore a suspend request while their balloon is active
-             (CA-259579). They set control/balloon-active when their target
-             changes and clear it only once their balloon has moved to the
-             target: a guest that cannot shrink to the pin keeps it set, and
-             so would a target at the size it holds, which leaves them nothing
-             to do. If the wait ends while the driver is active, pin the VM 1
-             MiB above the size of its guest instead, which it reaches by
-             taking memory, and send it at that size: squeezed raises the
-             maxmem of the domain with its target, so memory_limit, read after
-             this, covers it. Within dynamic_max, and only if that is more
-             than 256 KiB above the size computed here, which can be up to
-             256 KiB below what the driver holds (a page per grant table frame,
-             64 frames for most domains): a pin closer to it could be what the
-             driver holds, leaving it nothing to do, where the pin at
-             dynamic_min still lets a guest that starts to shrink late finish
-             before VM_save gives up. Only with migration_settle_balloon_driver:
-             the VM can then be sent larger than at dynamic_min. *)
-          let guest_size () =
-            (* memory_actual also counts the pages the guest does not see
-               (squeezed's memory-offset) *)
-            Int64.sub (B.VM.get_state vm).memory_actual
-              (B.VM.get_memory_offset vm)
-          in
-          let repin guest =
-            let size' =
-              Int64.add guest 1048576L (* 1 MiB *)
-              |> Int64.min vm.memory_dynamic_max
-              |> Int64.max vm.memory_dynamic_min
-            in
-            if
-              !migration_settle_balloon_driver
-              && Int64.sub size' guest > 262144L (* 256 KiB *)
-              && size' <> new_balloon_target
-            then
-              Some size'
-            else
-              None
-          in
-          (* End the wait early, once the memory of the domain has not changed
-             for the stall timeout, only if the VM can then be pinned again as
-             above: the driver then has a target above its balloon, which it
-             reaches by taking memory, and VM_save waits for it for the whole
-             timeout. Otherwise, as for a guest that still holds dynamic_max,
-             the driver may move again later, which only the whole wait leaves
-             time for. *)
-          let early = ref None in
-          let may_end_early () =
-            let guest = guest_size () in
-            match repin guest with
-            | Some size' ->
-                early := Some (guest, size') ;
-                true
-            | None ->
-                false
-          in
-          try B.VM.wait_ballooning ?stall_timeout ~may_end_early t vm
-          with Xenopsd_error Ballooning_timeout_before_migration -> (
-            let repin =
-              match !early with
-              | Some _ as repin ->
-                  repin
-              | None ->
-                  let guest = guest_size () in
-                  Option.map (fun size' -> (guest, size')) (repin guest)
-            in
-            match repin with
-            | Some (guest, size') ->
-                info
-                  "VM.migrate %s: the balloon driver is still active with the \
-                   guest at %Ld bytes, target %Ld: pinning the VM at %Ld bytes"
-                  id guest new_balloon_target size' ;
-                set_pin size'
-            | None ->
-                ()
-          )
-      ) ;
+        )
+      in
       (* Find out the VM's current memory_limit: this will be used to allocate
          memory on the receiver *)
-      let state = B.VM.get_state vm in
-      info "VM %s has memory_limit = %Ld" id state.Vm.memory_limit ;
+      let memory_state () =
+        let state = B.VM.get_state vm in
+        info "VM %s has memory_limit = %Ld" id state.Vm.memory_limit ;
+        state
+      in
+      (* Unless migration_balloon_down_first is set, send the VM to another
+         host at its current size, and balloon it down only if the destination
+         cannot take it at that size *)
+      let balloon_down_on_refusal =
+        (not vmm.vmm_localhost_migration) && not !migration_balloon_down_first
+      in
+      (* There's no need to balloon down when doing localhost migration -
+         we're not copying any memory in the first place. This would
+         likely increase VDI migration time as swap would be engaged.
+         Instead change the ballooning target to the current state *)
+      let pinned_size () =
+        if vmm.vmm_localhost_migration && not !migration_settle_balloon_driver
+        then
+          (B.VM.get_state vm).memory_actual
+        else if vmm.vmm_localhost_migration || balloon_down_on_refusal then (
+          (* memory_actual also counts the pages the guest does not see
+             (squeezed's memory-offset): a target that includes them is
+             above the guest's size, above dynamic_max, even above
+             static_max, for a guest at dynamic_max, and the guest could
+             never reach it. Use the guest's size, within the dynamic
+             range.
+
+             That size is only known within a few pages: squeezed records
+             memory-offset once per domain, and the Windows PV drivers later
+             give pages back to Xen, outside their balloon, to map new grant
+             table frames. Their balloon driver sets control/balloon-active
+             when its target changes, and clears it only once it has moved
+             its balloon to the target: an inflate that fails, or that it
+             finds too slow, as it can for a few pages, leaves it set, and the
+             guest then ignores the suspend request of VM_save, which fails
+             (CA-259579). So when the guest is within 1 MiB of its target, keep
+             that target, which leaves the balloon driver nothing to do; when it
+             holds more, which the driver could not or did not yet give back,
+             pin the VM 1 MiB above what it holds, which the guest reaches
+             by taking memory. *)
+          let state = B.VM.get_state vm in
+          let target = state.Vm.memory_target
+          and guest =
+            Int64.sub state.Vm.memory_actual (B.VM.get_memory_offset vm)
+          in
+          (* How far the guest's size computed here may be from what its
+             balloon driver holds, in either direction: the Windows PV
+             drivers give Xen one page outside their balloon for each grant
+             table frame they add, and similar holes for the shared info page
+             or foreign mappings come and go. Grant frames dominate: xenopsd
+             gives a domain max(64, 8 * (VIFs + 1) + VBDs + 1) of them, unless
+             its platform data sets max_grant_frames: 64 frames (256 KiB) up
+             to 6 VIFs, more beyond; 1 MiB covers 256 frames. Beyond this
+             slack, a guest at its target would be pinned at its computed size
+             and asked to give back at least 256 pages: the driver does not
+             find that too slow, but a guest short of memory may not manage
+             it, and its driver then stays active, as when it cannot shrink to
+             dynamic_min. *)
+          let slack =
+            1048576L
+            (* 1 MiB *)
+          in
+          let size =
+            if guest > Int64.add target slack then
+              Int64.add guest slack
+            else if guest >= Int64.sub target slack then
+              target
+            else
+              guest
+          in
+          debug
+            "VM.migrate %s: guest at %Ld bytes, target %Ld: pinning at %Ld \
+             bytes, within the dynamic range"
+            id guest target size ;
+          size
+          |> Int64.min vm.memory_dynamic_max
+          |> Int64.max vm.memory_dynamic_min
+        ) else
+          vm.memory_dynamic_min
+      in
+      (* Whether to balloon down and try again if the destination refuses the
+         VM, and whether it did. The destination refuses it before any memory
+         is sent if it cannot reserve memory_limit for the domain, even after
+         squeezing its other VMs. Its VM_receive_memory has then ended,
+         leaving the metadata imported above and no domain: it accepts another
+         attempt. *)
+      let retry_on_refusal = ref false and memory_refused = ref false in
+      let with_memory_pinned send_vm =
+        if vm.memory_dynamic_min = vm.memory_dynamic_max then
+          send_vm (memory_state ())
+        else
+          let size = pin_memory (pinned_size ()) in
+          retry_on_refusal :=
+            balloon_down_on_refusal
+            && size > vm.memory_dynamic_min
+            (* the destination might not accept a new vGPU connection yet *)
+            && VGPU_DB.ids id = [] ;
+          let state = memory_state () in
+          try send_vm state
+          with Xenopsd_error _ as e when !memory_refused ->
+            Backtrace.is_important e ;
+            let give_up fmt =
+              Printf.ksprintf
+                (fun reason ->
+                  error "cannot transmit vm to host: %s (%s)"
+                    (Printexc.to_string e) reason ;
+                  raise e
+                )
+                fmt
+            in
+            info
+              "VM.migrate %s: the destination cannot take the VM at %Ld bytes \
+               (%s): ballooning it down to dynamic_min %Ld"
+              id size (Printexc.to_string e) vm.memory_dynamic_min ;
+            ( try ignore (pin_memory vm.memory_dynamic_min : int64) with
+            | Xenopsd_error (Cancelled _) as e' ->
+                raise e'
+            | e' ->
+                give_up "cannot balloon down: %s" (Printexc.to_string e')
+            ) ;
+            let state' = memory_state () in
+            if state'.Vm.memory_limit >= state.Vm.memory_limit then
+              give_up "the VM did not balloon down" ;
+            info "VM.migrate %s: trying again" id ;
+            retry_on_refusal := false ;
+            send_vm state'
+      in
       let url = make_url "/migrate/vm/" new_dest_id in
       let https = Uri.scheme url = Some "https" in
       (* One transport for all the connections of this migration *)
@@ -2641,6 +2707,7 @@ and perform_exn ?result (op : operation) (t : Xenops_task.task_handle) : unit =
         else
           Migrate_connect.Migration_tls.Stunnel
       in
+      with_memory_pinned @@ fun state ->
       Migrate_connect.with_open_uri ~verify_cert tls url (fun vm_fd ->
           let module Handshake = Xenops_migrate.Handshake in
           let do_request fd extra_cookies url =
@@ -2689,19 +2756,29 @@ and perform_exn ?result (op : operation) (t : Xenops_task.task_handle) : unit =
             ( match Handshake.recv vm_fd with
             | Handshake.Success ->
                 ()
-            | Handshake.Error msg -> (
-                error "cannot transmit vm to host: %s" msg ;
-                match
-                  Rpcmarshal.unmarshal Errors.error.Rpc.Types.ty
-                    (Jsonrpc.of_string msg)
-                with
-                | Ok e ->
-                    raise (Xenopsd_error e)
-                | Error _ ->
-                    raise (Xenopsd_error (Internal_error msg))
-                | exception _ ->
-                    raise (Xenopsd_error (Internal_error msg))
-              )
+            | Handshake.Error msg ->
+                let e =
+                  match
+                    Rpcmarshal.unmarshal Errors.error.Rpc.Types.ty
+                      (Jsonrpc.of_string msg)
+                  with
+                  | Ok e ->
+                      e
+                  | Error _ ->
+                      Internal_error msg
+                  | exception _ ->
+                      Internal_error msg
+                in
+                ( match e with
+                | (Cannot_free_this_much_memory _ | Vms_failed_to_cooperate _)
+                  when !retry_on_refusal ->
+                    memory_refused := true ;
+                    info "VM.migrate: the destination cannot reserve memory: %s"
+                      msg
+                | _ ->
+                    error "cannot transmit vm to host: %s" msg
+                ) ;
+                raise (Xenopsd_error e)
             ) ;
             debug "VM.migrate: Synchronisation point 1"
           in

@@ -344,13 +344,12 @@ let options =
     , (fun () -> !Xenops_server.migration_compressor)
     , "Compression method; one of 'stream' (default), 'xenguest'"
     )
-  ; ( "migration-settle-balloon-driver"
-    , Arg.Bool (fun x -> Xenops_server.migration_settle_balloon_driver := x)
-    , (fun () -> string_of_bool !Xenops_server.migration_settle_balloon_driver)
-    , "True to pin a VM migrated on the same host at the size of its guest, \
-       and to pin a VM again above its guest when its balloon driver is still \
-       active after the first wait of a migration, so that the driver can \
-       finish; false (the default) to pin and wait as before"
+  ; ( "migration-balloon-down-first"
+    , Arg.Bool (fun x -> Xenops_server.migration_balloon_down_first := x)
+    , (fun () -> string_of_bool !Xenops_server.migration_balloon_down_first)
+    , "True (default) to balloon a VM down to its dynamic_min before migrating \
+       it to another host. False to migrate it at its current size and balloon \
+       it down only if the destination cannot take it at that size"
     )
   ; ( "migration-ballooning-stall-timeout"
     , Arg.Set_float Xenops_server.migration_ballooning_stall_timeout
@@ -363,6 +362,14 @@ let options =
        dynamic range, and send it at that size, with \
        migration-settle-balloon-driver only; 0 (the default) to wait for all \
        of additional-ballooning-timeout"
+    )
+  ; ( "migration-settle-balloon-driver"
+    , Arg.Bool (fun x -> Xenops_server.migration_settle_balloon_driver := x)
+    , (fun () -> string_of_bool !Xenops_server.migration_settle_balloon_driver)
+    , "True to pin a VM migrated on the same host at the size of its guest, \
+       and to pin a VM again above its guest when its balloon driver is still \
+       active after the first wait of a migration, so that the driver can \
+       finish; false (the default) to pin and wait as before"
     )
   ; ( "migration-tls"
     , Arg.String

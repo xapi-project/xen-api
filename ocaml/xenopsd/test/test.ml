@@ -642,11 +642,16 @@ type fake_attempt =
       (** report this error, as the destination does when it cannot reserve
           memory for the VM *)
   | Cancel  (** accept the VM, then cancel the migration task *)
+  | Cancel_and_refuse of Errors.error
+      (** cancel the migration task, then refuse the VM with this error *)
   | Complete  (** receive the VM *)
   | Accept
       (** accept the VM and its memory connection, until the source closes
           them *)
   | Receive  (** receive the VM if the source sends it, as [Complete] *)
+  | Refuse_after_vgpu of Errors.error
+      (** for a VM with a vGPU: accept its vGPU connection, then refuse the VM
+          with this error *)
   | Fail_after_save of Errors.error
       (** receive the memory of the VM, then report this error at the last
           synchronisation point, once the source has suspended the VM *)
@@ -738,6 +743,18 @@ let fake_destination sock id task attempts =
   let attempt what =
     with_connection @@ fun vm_fd ->
     let headers = read_request vm_fd in
+    ( match what with
+    | Refuse_after_vgpu _ ->
+        (* the source then sends its vGPU, before the first handshake *)
+        with_connection (fun vgpu_fd ->
+            let (_ : (string * string) list) = read_request vgpu_fd in
+            Handshake.send vgpu_fd Handshake.Success ;
+            (* Synchronisation point 1-vgpu *)
+            Handshake.recv_success vm_fd
+        )
+    | _ ->
+        ()
+    ) ;
     let domain = Xenops_server_simulator.DB.read_exn id in
     let observed =
       {
@@ -746,6 +763,9 @@ let fake_destination sock id task attempts =
             (domain.memory_dynamic_min, domain.memory_dynamic_max)
       ; memory_limit= Int64.of_string (cookie headers "memory_limit")
       }
+    in
+    let what =
+      match what with Refuse_after_vgpu error -> Refuse error | what -> what
     in
     ( match what with
     | Refuse error ->
@@ -760,6 +780,10 @@ let fake_destination sock id task attempts =
             Handshake.send mem_fd Handshake.Success ;
             drain mem_fd
         )
+    | Cancel_and_refuse error ->
+        Client.TASK.cancel dbg task ;
+        let error = Rpcmarshal.marshal Errors.error.Rpc.Types.ty error in
+        Handshake.send vm_fd (Handshake.Error (Jsonrpc.to_string error))
     | (Complete | Receive) as what -> (
         Handshake.send vm_fd Handshake.Success ;
         with_connection (fun mem_fd ->
@@ -801,6 +825,8 @@ let fake_destination sock id task attempts =
         let (_ : Vm.id) = Client.VM.add dbg vm in
         let error = Rpcmarshal.marshal Errors.error.Rpc.Types.ty error in
         Handshake.send vm_fd (Handshake.Error (Jsonrpc.to_string error))
+    | Refuse_after_vgpu _ ->
+        assert false
     ) ;
     drain vm_fd ; observed
   in
@@ -817,6 +843,12 @@ let with_guest_memory guest_memory f =
   let old = !Xenops_server_simulator.guest_memory in
   Xenops_server_simulator.guest_memory := guest_memory ;
   finally f (fun () -> Xenops_server_simulator.guest_memory := old)
+
+(* Run [f] with migration-balloon-down-first set to [value] *)
+let with_balloon_down_first value f =
+  let old = !Xenops_server.migration_balloon_down_first in
+  Xenops_server.migration_balloon_down_first := value ;
+  finally f (fun () -> Xenops_server.migration_balloon_down_first := old)
 
 type migration_outcome =
   | Fails of (Errors.error -> bool)
@@ -835,10 +867,21 @@ type migration_outcome =
    [fake_destination], which follows [attempts], then check [outcome]. Return
    what the destination observed. *)
 let migrate_to_fake_destination ?(customise = ballooning)
-    ?(guest_memory = Fun.id) ?(localhost = false) attempts outcome =
+    ?(guest_memory = Fun.id) ?(localhost = false) ?(vgpu = false) attempts
+    outcome =
   with_guest_memory guest_memory @@ fun () ->
   let vm = customise (create_vm example_uuid) in
   let id = Client.VM.add dbg vm in
+  ( if vgpu then
+      match Rpcmarshal.unmarshal Vgpu.t.Rpc.Types.ty Rpc.(Dict []) with
+      | Ok vgpu ->
+          let (_ : Vgpu.id) =
+            Client.VGPU.add dbg {vgpu with Vgpu.id= (id, "0")}
+          in
+          ()
+      | Error (`Msg m) ->
+          failwith m
+  ) ;
   let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   let sock_closed = ref false in
   let close_sock () =
@@ -913,6 +956,7 @@ let migrate_to_fake_destination ?(customise = ballooning)
     )
     (fun () ->
       close_sock () ;
+      if vgpu then Client.VGPU.remove dbg (id, "0") ;
       match Client.VM.stat dbg id with
       | _, {Vm.power_state= Running | Paused; _} ->
           Client.VM.shutdown dbg id None |> wait_for_task |> success_task ;
@@ -968,9 +1012,8 @@ let vm_test_migrate_failure_restores_memory ~cancel _ =
 
 (* Run [f] with the simulator modelling the balloon driver of the Windows PV
    drivers (unless [driver] is false), squeezed giving the domain [target]
-   until it is pinned, the memory-offset that squeezed recorded exceeding the
-   pages the guest does not see by [offset_error], and with
-   migration_settle_balloon_driver set to [settle], true unless said *)
+   until it is pinned, and the memory-offset that squeezed recorded exceeding
+   the pages the guest does not see by [offset_error] *)
 let with_balloon_active_driver ?(settle = true) ?(driver = true) ?target
     ?(offset_error = 0L) f =
   let open Xenops_server_simulator in
@@ -998,8 +1041,9 @@ let stalls_at_96_mib = Int64.max (96L ** mib)
    suspend request of VM_save. The VM is then pinned again 1 MiB above the size
    of its guest, which the guest reaches by giving back memory, and sent at
    that size. *)
-let vm_test_migrate_stalled_balloon ?(driver = true)
-    ?(guest_memory = stalls_at_96_mib) attempts expected _ =
+let vm_test_migrate_stalled_balloon ?(balloon_down_first = true)
+    ?(driver = true) ?(guest_memory = stalls_at_96_mib) attempts expected _ =
+  with_balloon_down_first balloon_down_first @@ fun () ->
   let migrate () =
     migrate_to_fake_destination ~guest_memory attempts Succeeds
   in
@@ -1371,10 +1415,12 @@ let vm_test_migrate_holds_dynamic_max_until_150_s ~offset_error _ =
    memory_actual also counts the pages the guest does not see. With [driver],
    the guest has the balloon driver of the Windows PV drivers; squeezed gives
    the domain [target] (dynamic_max by default), and memory-offset is
-   [offset_error] too high. The destination refuses the VM, after the pin.
-   With [settle] false, migration_settle_balloon_driver keeps its default. *)
-let vm_test_migrate_localhost_pins ?settle ?(driver = false) ?target
-    ?(offset_error = 0L) ~guest_memory expected _ =
+   [offset_error] too high. The destination refuses the VM, after the pin,
+   whatever migration-balloon-down-first is ([balloon_down_first]). With
+   [settle] false, migration_settle_balloon_driver keeps its default. *)
+let vm_test_migrate_localhost_pins ?settle ?(balloon_down_first = true)
+    ?(driver = false) ?target ?(offset_error = 0L) ~guest_memory expected _ =
+  with_balloon_down_first balloon_down_first @@ fun () ->
   with_balloon_active_driver ?settle ~driver ?target ~offset_error @@ fun () ->
   let observed =
     migrate_to_fake_destination ~guest_memory ~localhost:true
@@ -1384,6 +1430,141 @@ let vm_test_migrate_localhost_pins ?settle ?(driver = false) ?target
   match observed with
   | [o] ->
       assert_pinned ~guest_memory ~msg:"pinned at the guest's size" expected o
+  | _ ->
+      Alcotest.fail "one attempt expected"
+
+(* With migration-balloon-down-first false, the VM is sent at its guest's
+   size, which is [guest_memory] of its dynamic_max, here [first]. If the
+   destination cannot reserve that much memory, the VM is ballooned down to
+   dynamic_min and sent again, once. [attempts] are the answers of the
+   destination, the first one a refusal; [outcome] is checked as in
+   [migrate_to_fake_destination]. *)
+let vm_test_migrate_at_current_size ?(guest_memory = Fun.id) ~first attempts
+    outcome _ =
+  with_balloon_down_first false @@ fun () ->
+  let observed = migrate_to_fake_destination ~guest_memory attempts outcome in
+  let vm = ballooning (create_vm example_uuid) in
+  match observed with
+  | [o1; o2] ->
+      assert_pinned ~guest_memory ~msg:"first attempt at the guest's size" first
+        o1 ;
+      assert_pinned ~guest_memory ~msg:"second attempt at dynamic_min"
+        vm.Vm.memory_dynamic_min o2
+  | _ ->
+      Alcotest.fail "two attempts expected"
+
+let refused = Refuse (Cannot_free_this_much_memory (1L, 0L))
+
+let is_refused = function
+  | Errors.Cannot_free_this_much_memory _ ->
+      true
+  | _ ->
+      false
+
+(* No second attempt when it cannot help: the destination failed for another
+   reason, the VM does not balloon, it is already at dynamic_min, it does not
+   balloon down, or it has a vGPU ([vgpu]). The VM is sent once, pinned at
+   [pinned], the destination answers [attempt], and the migration fails with
+   an error that satisfies [reported]; the memory dynamic ranges set are
+   [ranges], if given. *)
+let vm_test_migrate_at_current_size_once ?(customise = ballooning)
+    ?(guest_memory = Fun.id) ?(reported = is_refused) ?(vgpu = false) ?ranges
+    ~pinned attempt _ =
+  with_balloon_down_first false @@ fun () ->
+  Xenops_server_simulator.dynamic_ranges := [] ;
+  let observed =
+    migrate_to_fake_destination ~customise ~guest_memory ~vgpu [attempt]
+      (Fails reported)
+  in
+  (* the memory dynamic ranges set, in order, if given *)
+  Option.iter
+    (fun ranges ->
+      let printer l =
+        String.concat "; "
+          (List.map (fun (a, b) -> Printf.sprintf "(%Ld, %Ld)" a b) l)
+      in
+      assert_equal ~msg:"ranges" ~printer ranges
+        (List.rev !Xenops_server_simulator.dynamic_ranges)
+    )
+    ranges ;
+  match observed with
+  | [o] ->
+      assert_pinned ~guest_memory ~msg:"one attempt" pinned o
+  | _ ->
+      Alcotest.fail "one attempt expected"
+
+(* With migration-balloon-down-first false, a guest whose driver has not taken
+   back its target (dynamic_max) holds 64 MiB and 256 KiB, and cannot shrink
+   below that until 150 s; memory-offset is 256 KiB too high, so its computed
+   size is dynamic_min. The VM is pinned at dynamic_min, then again at 65 MiB
+   after the first wait, and sent at that size; the destination refuses it,
+   and the VM is ballooned down to dynamic_min, which the guest reaches at
+   150 s, and sent again *)
+let vm_test_migrate_repinned_refused_falls_back _ =
+  with_balloon_down_first false @@ fun () ->
+  with_balloon_active_driver ~offset_error:(256L ** 1024L) @@ fun () ->
+  Xenops_server_simulator.dynamic_ranges := [] ;
+  let holds = Int64.add (64L ** mib) (256L ** 1024L) in
+  let guest_memory target =
+    if target > 65L ** mib then
+      holds
+    else if !Xenops_server_simulator.clock < 150. then
+      Int64.max target holds
+    else
+      target
+  in
+  let observed =
+    migrate_to_fake_destination ~guest_memory
+      [Refuse (Cannot_free_this_much_memory (1L, 0L)); Complete]
+      Succeeds
+  in
+  let printer l = String.concat "; " (List.map Int64.to_string l) in
+  assert_equal ~msg:"pins" ~printer
+    [64L ** mib; 65L ** mib; 64L ** mib]
+    (List.rev !Xenops_server_simulator.dynamic_ranges
+    |> List.filter_map (fun (min, max) ->
+        if min = max then
+          Some min
+        else
+          None
+    )
+    ) ;
+  match observed with
+  | [o1; o2] ->
+      assert_pinned ~guest_memory ~msg:"first attempt" (65L ** mib) o1 ;
+      assert_pinned ~guest_memory ~msg:"second attempt" (64L ** mib) o2
+  | _ ->
+      Alcotest.fail "two attempts expected"
+
+(* A guest that cannot give back any memory below 128 MiB, which its balloon
+   driver holds: the driver stays active if its target goes below *)
+let holds_128_mib = Int64.max (128L ** mib)
+
+(* With migration-balloon-down-first false, or for a localhost migration, the
+   VM is pinned at its guest's size, which xenopsd knows from memory_actual
+   and memory-offset; the guest has the balloon driver of the Windows PV
+   drivers, uses [guest_memory] of its target, which is [target], and
+   memory-offset is [offset_error] too high. The VM is sent at [expected]
+   and the migration succeeds: the driver had nothing to do, or reached the
+   pin by taking memory. The localhost migration is refused, after the
+   pin. Without [driver], the guest has no such driver. *)
+let vm_test_migrate_at_driver_size ?(localhost = false) ?driver ?target
+    ?(offset_error = 0L) ~guest_memory expected _ =
+  with_balloon_down_first false @@ fun () ->
+  with_balloon_active_driver ?driver ?target ~offset_error @@ fun () ->
+  let attempt, outcome =
+    if localhost then
+      ( Refuse (Vms_failed_to_cooperate [])
+      , Fails (function Vms_failed_to_cooperate _ -> true | _ -> false)
+      )
+    else
+      (Complete, Succeeds)
+  in
+  match
+    migrate_to_fake_destination ~guest_memory ~localhost [attempt] outcome
+  with
+  | [o] ->
+      assert_pinned ~guest_memory ~msg:"pinned" expected o
   | _ ->
       Alcotest.fail "one attempt expected"
 
@@ -1836,6 +2017,12 @@ let _ =
         , `Quick
         , vm_test_migrate_fails_after_save
         )
+      ; ( "vm_test_migrate_stalled_balloon_falls_back"
+        , `Quick
+        , vm_test_migrate_stalled_balloon ~balloon_down_first:false
+            [refused; Complete]
+            [128L ** mib; 97L ** mib]
+        )
       ; ( "vm_test_migrate_stalled_balloon_without_driver"
         , `Quick
         , vm_test_migrate_stalled_balloon ~driver:false [Complete] [64L ** mib]
@@ -2050,6 +2237,87 @@ let _ =
             ~guest_memory:(Fun.const (160L ** mib))
             (128L ** mib)
         )
+      ; ( "vm_test_migrate_localhost_pins_without_balloon_down_first"
+        , `Quick
+        , vm_test_migrate_localhost_pins ~balloon_down_first:false
+            ~guest_memory:(Int64.min (96L ** mib))
+            (96L ** mib)
+        )
+      ; ( "vm_test_migrate_at_current_size_falls_back"
+        , `Quick
+        , vm_test_migrate_at_current_size ~first:(128L ** mib)
+            [refused; Complete] Succeeds
+        )
+      ; ( "vm_test_migrate_at_current_size_falls_back_after_vms_failed_to_cooperate"
+        , `Quick
+        , vm_test_migrate_at_current_size ~first:(128L ** mib)
+            [Refuse (Vms_failed_to_cooperate []); Complete]
+            Succeeds
+        )
+      ; ( "vm_test_migrate_at_current_size_with_vgpu"
+        , `Quick
+        , vm_test_migrate_at_current_size_once ~vgpu:true ~pinned:(128L ** mib)
+            (Refuse_after_vgpu (Cannot_free_this_much_memory (1L, 0L)))
+        )
+      ; ( "vm_test_migrate_repinned_refused_falls_back"
+        , `Quick
+        , vm_test_migrate_repinned_refused_falls_back
+        )
+      ; ( "vm_test_migrate_at_guest_size_falls_back"
+        , `Quick
+        , vm_test_migrate_at_current_size
+            ~guest_memory:(Int64.min (96L ** mib))
+            ~first:(96L ** mib) [refused; Complete] Succeeds
+        )
+      ; ( "vm_test_migrate_at_current_size_refused_twice"
+        , `Quick
+        , vm_test_migrate_at_current_size ~first:(128L ** mib)
+            [refused; Refuse (Vms_failed_to_cooperate [])]
+            (Fails (function Vms_failed_to_cooperate _ -> true | _ -> false))
+        )
+      ; ( "vm_test_migrate_at_current_size_cancelled"
+        , `Quick
+        , vm_test_migrate_at_current_size ~first:(128L ** mib) [refused; Cancel]
+            (Fails (function Cancelled _ -> true | _ -> false))
+        )
+      ; ( "vm_test_migrate_at_current_size_other_error"
+        , `Quick
+        , vm_test_migrate_at_current_size_once
+            ~reported:(function Internal_error "test" -> true | _ -> false)
+            ~ranges:[(128L ** mib, 128L ** mib); (64L ** mib, 128L ** mib)]
+            ~pinned:(128L ** mib) (Refuse (Internal_error "test"))
+        )
+      ; ( "vm_test_migrate_at_current_size_no_ballooning"
+        , `Quick
+        , vm_test_migrate_at_current_size_once ~customise:Fun.id ~ranges:[]
+            ~pinned:(128L ** mib) refused
+        )
+      ; ( "vm_test_migrate_at_current_size_at_dynamic_min"
+        , `Quick
+        , vm_test_migrate_at_current_size_once
+            ~guest_memory:(Int64.min (32L ** mib))
+            ~ranges:[(64L ** mib, 64L ** mib); (64L ** mib, 128L ** mib)]
+            ~pinned:(64L ** mib) refused
+        )
+      ; ( "vm_test_migrate_at_current_size_does_not_balloon_down"
+        , `Quick
+        , vm_test_migrate_at_current_size_once
+            ~guest_memory:(Fun.const (128L ** mib))
+            ~ranges:
+              [
+                (128L ** mib, 128L ** mib)
+              ; (64L ** mib, 64L ** mib)
+              ; (64L ** mib, 128L ** mib)
+              ]
+            ~pinned:(128L ** mib) refused
+        )
+      ; ( "vm_test_migrate_at_current_size_cancelled_on_refusal"
+        , `Quick
+        , vm_test_migrate_at_current_size_once
+            ~reported:(function Cancelled _ -> true | _ -> false)
+            ~pinned:(128L ** mib)
+            (Cancel_and_refuse (Cannot_free_this_much_memory (1L, 0L)))
+        )
       ; ( "vm_test_migrate_localhost_pins_at_guest_size"
         , `Quick
         , vm_test_migrate_localhost_pins
@@ -2100,6 +2368,46 @@ let _ =
       ; ( "vm_test_migrate_localhost_1_mib_and_a_page_below_target_pins_at_guest"
         , `Quick
         , vm_test_migrate_localhost_pins ~target:(96L ** mib)
+            ~guest_memory:(Fun.const (Int64.sub (95L ** mib) 4096L))
+            (Int64.sub (95L ** mib) 4096L)
+        )
+      ; ( "vm_test_migrate_at_target_with_offset_a_page_high"
+        , `Quick
+        , vm_test_migrate_at_driver_size ~guest_memory:holds_128_mib
+            ~offset_error:4096L (128L ** mib)
+        )
+      ; ( "vm_test_migrate_at_target_with_offset_a_page_low"
+        , `Quick
+        , vm_test_migrate_at_driver_size ~target:(96L ** mib)
+            ~guest_memory:Fun.id ~offset_error:(-4096L) (96L ** mib)
+        )
+      ; ( "vm_test_migrate_above_target_pins_above_guest"
+        , `Quick
+        , vm_test_migrate_at_driver_size ~target:(64L ** mib)
+            ~guest_memory:(Int64.max (96L ** mib))
+            (97L ** mib)
+        )
+      ; ( "vm_test_migrate_1_mib_above_target_pins_at_target"
+        , `Quick
+        , vm_test_migrate_at_driver_size ~driver:false ~target:(96L ** mib)
+            ~guest_memory:(Fun.const (97L ** mib))
+            (96L ** mib)
+        )
+      ; ( "vm_test_migrate_1_mib_and_a_page_above_target_pins_above_guest"
+        , `Quick
+        , vm_test_migrate_at_driver_size ~driver:false ~target:(96L ** mib)
+            ~guest_memory:(Fun.const (Int64.add (97L ** mib) 4096L))
+            (Int64.add (98L ** mib) 4096L)
+        )
+      ; ( "vm_test_migrate_1_mib_below_target_pins_at_target"
+        , `Quick
+        , vm_test_migrate_at_driver_size ~driver:false ~target:(96L ** mib)
+            ~guest_memory:(Fun.const (95L ** mib))
+            (96L ** mib)
+        )
+      ; ( "vm_test_migrate_1_mib_and_a_page_below_target_pins_at_guest"
+        , `Quick
+        , vm_test_migrate_at_driver_size ~driver:false ~target:(96L ** mib)
             ~guest_memory:(Fun.const (Int64.sub (95L ** mib) 4096L))
             (Int64.sub (95L ** mib) 4096L)
         )
