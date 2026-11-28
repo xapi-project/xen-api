@@ -1765,6 +1765,7 @@ module VGPUType : HandlerTools = struct
                  defaults for now: an export does not carry them. They'll be
                  updated if and when xapi comes across the real config file. *)
               Xapi_vgpu_type.create ~__context
+                ~uuid:Uuidx.(to_string (make ()))
                 ~vendor_name:value.API.vGPU_type_vendor_name
                 ~model_name:value.API.vGPU_type_model_name
                 ~framebuffer_size:value.API.vGPU_type_framebuffer_size
