@@ -967,18 +967,22 @@ let vm_test_migrate_failure_restores_memory ~cancel _ =
       Alcotest.fail "one attempt expected"
 
 (* Run [f] with the simulator modelling the balloon driver of the Windows PV
-   drivers, and the memory-offset that squeezed recorded exceeding the pages
-   the guest does not see by [offset_error], and with
+   drivers (unless [driver] is false), squeezed giving the domain [target]
+   until it is pinned, the memory-offset that squeezed recorded exceeding the
+   pages the guest does not see by [offset_error], and with
    migration_settle_balloon_driver set to [settle], true unless said *)
-let with_balloon_active_driver ?(settle = true) ?(offset_error = 0L) f =
+let with_balloon_active_driver ?(settle = true) ?(driver = true) ?target
+    ?(offset_error = 0L) f =
   let open Xenops_server_simulator in
   Xenops_server.migration_settle_balloon_driver := settle ;
-  balloon_active_driver := true ;
+  balloon_active_driver := driver ;
+  squeezed_target := target ;
   memory_offset_error := offset_error ;
   clock := 0. ;
   finally f (fun () ->
       Xenops_server.migration_settle_balloon_driver := false ;
       balloon_active_driver := false ;
+      squeezed_target := None ;
       memory_offset_error := 0L ;
       Hashtbl.reset balloon_active
   )
@@ -1361,6 +1365,27 @@ let vm_test_migrate_holds_dynamic_max_until_150_s ~offset_error _ =
   assert_equal ~msg:"end" ~printer:string_of_float 150.
     !Xenops_server_simulator.clock ;
   match observed with [_] -> () | _ -> Alcotest.fail "one attempt expected"
+
+(* A localhost migration pins the memory of the VM at the size of its guest,
+   which uses [guest_memory] of its target, within the dynamic range:
+   memory_actual also counts the pages the guest does not see. With [driver],
+   the guest has the balloon driver of the Windows PV drivers; squeezed gives
+   the domain [target] (dynamic_max by default), and memory-offset is
+   [offset_error] too high. The destination refuses the VM, after the pin.
+   With [settle] false, migration_settle_balloon_driver keeps its default. *)
+let vm_test_migrate_localhost_pins ?settle ?(driver = false) ?target
+    ?(offset_error = 0L) ~guest_memory expected _ =
+  with_balloon_active_driver ?settle ~driver ?target ~offset_error @@ fun () ->
+  let observed =
+    migrate_to_fake_destination ~guest_memory ~localhost:true
+      [Refuse (Vms_failed_to_cooperate [])]
+      (Fails (function Vms_failed_to_cooperate _ -> true | _ -> false))
+  in
+  match observed with
+  | [o] ->
+      assert_pinned ~guest_memory ~msg:"pinned at the guest's size" expected o
+  | _ ->
+      Alcotest.fail "one attempt expected"
 
 module type DEVICE = sig
   type t
@@ -2009,6 +2034,74 @@ let _ =
       ; ( "vm_test_migrate_stall_timeout_never_hurts"
         , `Quick
         , vm_test_migrate_stall_timeout_never_hurts
+        )
+      ; ( "vm_test_migrate_localhost_pins_memory_actual_by_default"
+        , `Quick
+        , vm_test_migrate_localhost_pins ~settle:false ~guest_memory:Fun.id
+            (Int64.add (128L ** mib) Xenops_server_simulator.memory_offset)
+        )
+      ; ( "vm_test_migrate_localhost_pins_at_dynamic_max"
+        , `Quick
+        , vm_test_migrate_localhost_pins ~guest_memory:Fun.id (128L ** mib)
+        )
+      ; ( "vm_test_migrate_localhost_pins_above_dynamic_max"
+        , `Quick
+        , vm_test_migrate_localhost_pins
+            ~guest_memory:(Fun.const (160L ** mib))
+            (128L ** mib)
+        )
+      ; ( "vm_test_migrate_localhost_pins_at_guest_size"
+        , `Quick
+        , vm_test_migrate_localhost_pins
+            ~guest_memory:(Int64.min (96L ** mib))
+            (96L ** mib)
+        )
+      ; ( "vm_test_migrate_localhost_pins_at_dynamic_min"
+        , `Quick
+        , vm_test_migrate_localhost_pins
+            ~guest_memory:(Int64.min (32L ** mib))
+            (64L ** mib)
+        )
+      ; ( "vm_test_migrate_localhost_at_target_with_offset_a_page_high"
+        , `Quick
+        , vm_test_migrate_localhost_pins ~driver:true
+            ~guest_memory:(Int64.max (128L ** mib))
+            ~offset_error:4096L (128L ** mib)
+        )
+      ; ( "vm_test_migrate_localhost_at_target_with_offset_a_page_low"
+        , `Quick
+        , vm_test_migrate_localhost_pins ~driver:true ~target:(96L ** mib)
+            ~guest_memory:Fun.id ~offset_error:(-4096L) (96L ** mib)
+        )
+      ; ( "vm_test_migrate_localhost_above_target_pins_above_guest"
+        , `Quick
+        , vm_test_migrate_localhost_pins ~driver:true ~target:(64L ** mib)
+            ~guest_memory:(Int64.max (96L ** mib))
+            (97L ** mib)
+        )
+      ; ( "vm_test_migrate_localhost_1_mib_above_target_pins_at_target"
+        , `Quick
+        , vm_test_migrate_localhost_pins ~target:(96L ** mib)
+            ~guest_memory:(Fun.const (97L ** mib))
+            (96L ** mib)
+        )
+      ; ( "vm_test_migrate_localhost_1_mib_and_a_page_above_target_pins_above_guest"
+        , `Quick
+        , vm_test_migrate_localhost_pins ~target:(96L ** mib)
+            ~guest_memory:(Fun.const (Int64.add (97L ** mib) 4096L))
+            (Int64.add (98L ** mib) 4096L)
+        )
+      ; ( "vm_test_migrate_localhost_1_mib_below_target_pins_at_target"
+        , `Quick
+        , vm_test_migrate_localhost_pins ~target:(96L ** mib)
+            ~guest_memory:(Fun.const (95L ** mib))
+            (96L ** mib)
+        )
+      ; ( "vm_test_migrate_localhost_1_mib_and_a_page_below_target_pins_at_guest"
+        , `Quick
+        , vm_test_migrate_localhost_pins ~target:(96L ** mib)
+            ~guest_memory:(Fun.const (Int64.sub (95L ** mib) 4096L))
+            (Int64.sub (95L ** mib) 4096L)
         )
       ; ("ionice_qos_scheduler", `Quick, ionice_qos_scheduler)
       ; ("ionice_output", `Quick, ionice_output)
