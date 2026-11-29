@@ -191,17 +191,22 @@ module type S = sig
 
     val set_internal_state : Vm.t -> string -> unit
 
+    val balloon_driver_active : Vm.t -> bool
+    (** Whether the balloon driver of the VM reports itself active
+        (control/balloon-active), false if it does not report *)
+
     val wait_ballooning :
-         ?stall_timeout:float
+         ?timeout:float
+      -> ?stall_timeout:float
       -> ?may_end_early:(unit -> bool)
       -> Xenops_task.task_handle
       -> Vm.t
       -> unit
     (** Wait while the balloon driver of the VM reports itself active, for at
-        most additional-ballooning-timeout. With [stall_timeout], also end the
-        wait once the memory of the domain has not changed for that many
-        seconds, if [may_end_early ()], true by default, called only then,
-        returns true.
+        most [timeout] seconds, by default additional-ballooning-timeout.
+        With [stall_timeout], also end the wait once the memory of the domain
+        has not changed for that many seconds, if [may_end_early ()], true by
+        default, called only then, returns true.
         Raise Ballooning_timeout_before_migration if it is still active. *)
 
     val minimum_reboot_delay : float

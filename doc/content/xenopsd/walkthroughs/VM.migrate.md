@@ -108,6 +108,23 @@ computes from memory-actual and memory-offset can be a few pages off); 1 MiB
 above what the guest holds if it holds more than its target, so that the
 driver reaches the value by taking memory; otherwise what it holds.
 
+A balloon driver of the Windows PV drivers that reports itself active
+(`control/balloon-active` is 1) while its balloon is at its target, as after a
+migration that failed while its guest could not move, stays active until its
+target changes, and the guest would then ignore the suspend request. So, with
+`migration-settle-balloon-driver=true`, if the value would leave the target of the VM unchanged, the driver is active, the
+size of the guest is within 256 KiB of that target (as far as the sender can
+tell: a driver with nothing to do), and the memory of the domain does not
+change for 2 seconds, the sender moves the target: 1 MiB above what the guest
+holds, or to dynamic-max if that is more than 256 KiB higher, which the driver
+reaches by taking memory; otherwise 1 MiB below the target for up to 3 seconds,
+then back to the target. The VM is then sent at the target it was left at, up
+to 2 MiB above its size. A guest that could not give back any memory then still
+fails to suspend, as before. A guest further from its target, or still moving,
+as when squeezed has already set it to dynamic-min, is pinned and waited for as
+before. VMs whose dynamic-min and dynamic-max are equal are never pinned, so
+never moved.
+
 With `migration-balloon-down-first=false` in `xenopsd.conf`, which is read on
 the sending host only, a migration to another host also keeps the VM at its
 current size, with the rule above for a migration on the same host. The

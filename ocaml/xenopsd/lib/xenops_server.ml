@@ -78,9 +78,9 @@ let migration_balloon_down_first = ref true
 
 (* Let the balloon driver of a VM finish before it is suspended for a
    migration: pin a localhost migration at the size of the guest, not at
-   memory_actual, and pin the VM again above its guest when the driver is
-   still active after the first wait. False (the default) to pin and wait as
-   before. *)
+   memory_actual, move the target of a driver left active at it, and pin the
+   VM again above its guest when the driver is still active after the first
+   wait. False (the default) to pin and wait as before. *)
 let migration_settle_balloon_driver = ref false
 
 (* Once a VM is pinned for a migration, stop waiting for its balloon driver
@@ -2569,6 +2569,88 @@ and perform_exn ?result (op : operation) (t : Xenops_task.task_handle) : unit =
               size
         )
       in
+      (* Pin the VM at [size], and return the size it is pinned at in the end.
+         The balloon driver of the Windows PV drivers sets
+         control/balloon-active when it starts to move its balloon, clears it
+         once the balloon has reached its target, and does nothing while the
+         balloon is at its target: a driver left active at its target, as
+         after a migration failed while its guest could not move, and the
+         dynamic range was restored, stays active until its target changes,
+         and the guest then ignores the suspend request of VM_save, which
+         fails (CA-259579). A pin at that target would not change it.
+
+         So when the pin would leave the target unchanged, the driver is
+         active, the guest's size computed here is within 256 KiB of the
+         target (the most it can be off for the 64 grant table frames of most
+         domains: a driver with nothing to do), and the driver is seen stuck
+         (the memory of its domain does not change for 2 s, and it is still
+         active), give the driver something to do, which ends with the key
+         cleared. A guest further from its target, or still moving, is pinned
+         and waited for as before. Move the target up, which the driver
+         reaches by taking memory: 1 MiB above what the guest holds, or as far
+         as dynamic_max allows if that is more than 256 KiB, and send the VM at
+         that size. Otherwise pin the VM 1 MiB below its target, which the
+         driver reaches by giving back memory, wait up to 3 s for it (it acts
+         on a new target at once, and retries every second), then pin it at
+         its target again, which it reaches by taking back what it gave. A
+         guest that could not give back any memory has nothing to do at its
+         target again, and its driver stays active, as it would have. *)
+      let pin_memory_or_nudge size =
+        let state = B.VM.get_state vm in
+        let target = state.Vm.memory_target
+        and guest =
+          Int64.sub state.Vm.memory_actual (B.VM.get_memory_offset vm)
+        in
+        let mib = 1048576L
+        and error =
+          262144L
+          (* 256 KiB *)
+        in
+        let stuck () =
+          let unchanged = ref false in
+          ( try
+              B.VM.wait_ballooning ~timeout:2.5 ~stall_timeout:2.
+                ~may_end_early:(fun () ->
+                  unchanged := true ;
+                  true
+                )
+                t vm
+            with Xenopsd_error Ballooning_timeout_before_migration -> ()
+          ) ;
+          !unchanged && B.VM.balloon_driver_active vm
+        in
+        if
+          (not !migration_settle_balloon_driver)
+          || size <> target
+          || Int64.abs (Int64.sub guest target) > error
+          || (not (B.VM.balloon_driver_active vm))
+          || not (stuck ())
+        then
+          pin_memory size
+        else
+          let held = Int64.max guest target in
+          let above = Int64.min (Int64.add held mib) vm.memory_dynamic_max
+          and below = Int64.sub target mib in
+          if Int64.sub above held > error then (
+            info
+              "VM.migrate %s: the balloon driver is stuck at its target %Ld \
+               with the guest at %Ld bytes: pinning the VM at %Ld bytes"
+              id target guest above ;
+            pin_memory above
+          ) else if below >= vm.memory_dynamic_min then (
+            info
+              "VM.migrate %s: the balloon driver is stuck at its target %Ld \
+               with the guest at %Ld bytes: pinning the VM at %Ld bytes, then \
+               at its target"
+              id target guest below ;
+            set_pin below ;
+            ( try B.VM.wait_ballooning ~timeout:3. t vm
+              with Xenopsd_error Ballooning_timeout_before_migration -> ()
+            ) ;
+            pin_memory size
+          ) else
+            pin_memory size
+      in
       (* Find out the VM's current memory_limit: this will be used to allocate
          memory on the receiver *)
       let memory_state () =
@@ -2662,7 +2744,7 @@ and perform_exn ?result (op : operation) (t : Xenops_task.task_handle) : unit =
         if vm.memory_dynamic_min = vm.memory_dynamic_max then
           send_vm (memory_state ())
         else
-          let size = pin_memory (pinned_size ()) in
+          let size = pin_memory_or_nudge (pinned_size ()) in
           retry_on_refusal :=
             balloon_down_on_refusal
             && size > vm.memory_dynamic_min

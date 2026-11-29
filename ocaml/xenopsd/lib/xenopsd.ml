@@ -366,10 +366,11 @@ let options =
   ; ( "migration-settle-balloon-driver"
     , Arg.Bool (fun x -> Xenops_server.migration_settle_balloon_driver := x)
     , (fun () -> string_of_bool !Xenops_server.migration_settle_balloon_driver)
-    , "True to pin a VM migrated on the same host at the size of its guest, \
-       and to pin a VM again above its guest when its balloon driver is still \
-       active after the first wait of a migration, so that the driver can \
-       finish; false (the default) to pin and wait as before"
+    , "True to pin a VM migrated on the same host at the size of its guest, to \
+       move the target of a balloon driver left active at it, and to pin a VM \
+       again above its guest when its balloon driver is still active after the \
+       first wait of a migration, so that the driver can finish; false (the \
+       default) to pin and wait as before"
     )
   ; ( "migration-tls"
     , Arg.String
