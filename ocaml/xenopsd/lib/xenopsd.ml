@@ -351,6 +351,18 @@ let options =
        active after the first wait of a migration, so that the driver can \
        finish; false (the default) to keep the pin"
     )
+  ; ( "migration-ballooning-stall-timeout"
+    , Arg.Set_float Xenops_server.migration_ballooning_stall_timeout
+    , (fun () ->
+        string_of_float !Xenops_server.migration_ballooning_stall_timeout
+      )
+    , "Once a VM is pinned for a migration, stop waiting for its balloon \
+       driver when the memory of its domain has not changed for that many \
+       seconds and the VM can be pinned again above its guest, within its \
+       dynamic range, and send it at that size, with \
+       migration-settle-balloon-driver only; 0 (the default) to wait for all \
+       of additional-ballooning-timeout"
+    )
   ; ( "migration-tls"
     , Arg.String
         (fun s ->

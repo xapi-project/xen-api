@@ -123,7 +123,7 @@ module VM = struct
 
   let set_internal_state _ _ = ()
 
-  let wait_ballooning _ _ = ()
+  let wait_ballooning ?stall_timeout:_ ?may_end_early:_ _ _ = ()
 
   let get_memory_offset _ = 0L
 

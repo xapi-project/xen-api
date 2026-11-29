@@ -111,10 +111,18 @@ nothing to do. So if the first wait times out with the driver still active, and
 sender pins the VM 1 MiB above the size of its guest instead, within
 dynamic-max: the guest takes that memory back, the driver clears the key, and
 the VM is sent at that size. The size the sender computes can be up to 256 KiB
-below what the driver holds, so a guest within 256 KiB of dynamic-max is left
-pinned at dynamic-min, and still migrates if it finishes shrinking before
-`VM_save` gives up; otherwise its migration fails, as before. Guests that do
-not write the key, such as Linux guests, are not waited for.
+below what the driver holds, so a guest nearer to dynamic-max is left pinned at
+dynamic-min, and still migrates if it finishes shrinking before `VM_save` gives
+up; otherwise its migration fails, as before. The first wait also ends, before
+the timeout, once the memory of the domain has not changed for
+`migration-ballooning-stall-timeout` seconds, if that option is set (it is 0 by
+default), but only if the VM can then be pinned again as above, which needs
+`migration-settle-balloon-driver`; the wait before
+the suspend is not shortened. Ending the first wait early never makes the
+migration fail on the balloon driver, but the VM is then sent at the size of
+its guest plus 1 MiB, which can be more than the whole wait would have left it
+at, and a destination with room only for the smaller size refuses it. Guests
+that do not write the key, such as Linux guests, are not waited for.
 
 Once memory has been checked, the daemon will get the state of the VM (running, halted, ...) and
 The backend retrieves the domain's platform data (memory, vCPUs setc) from the Xenstore.
