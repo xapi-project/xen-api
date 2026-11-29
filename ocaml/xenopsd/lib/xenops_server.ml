@@ -72,8 +72,10 @@ let backend = ref None
 let migration_compressor = ref "stream"
 
 (* Let the balloon driver of a VM finish before it is suspended for a
-   migration: pin the VM again above its guest when the driver is still active
-   after the first wait. False (the default) to keep the pin, as before. *)
+   migration: pin a localhost migration at the size of the guest, not at
+   memory_actual, and pin the VM again above its guest when the driver is
+   still active after the first wait. False (the default) to pin and wait as
+   before. *)
 let migration_settle_balloon_driver = ref false
 
 (* Once a VM is pinned for a migration, stop waiting for its balloon driver
@@ -2468,9 +2470,67 @@ and perform_exn ?result (op : operation) (t : Xenops_task.task_handle) : unit =
              likely increase VDI migration time as swap would be engaged.
              Instead change the ballooning target to the current state *)
           let new_balloon_target =
-            if vmm.vmm_localhost_migration then
+            if
+              vmm.vmm_localhost_migration
+              && not !migration_settle_balloon_driver
+            then
               (B.VM.get_state vm).memory_actual
-            else
+            else if vmm.vmm_localhost_migration then (
+              (* memory_actual also counts the pages the guest does not see
+                 (squeezed's memory-offset): a target that includes them is
+                 above the guest's size, above dynamic_max, even above
+                 static_max, for a guest at dynamic_max, and the guest could
+                 never reach it. Use the guest's size, within the dynamic
+                 range.
+
+                 That size is only known within a few pages: squeezed records
+                 memory-offset once per domain, and the Windows PV drivers
+                 later give pages back to Xen, outside their balloon, to map
+                 new grant table frames. Their balloon driver sets
+                 control/balloon-active when its target changes, and clears it
+                 only once it has moved its balloon to the target: an inflate
+                 that fails, or that it finds too slow, as it can for a few
+                 pages, leaves it set, and the guest then ignores the suspend
+                 request of VM_save, which fails (CA-259579). So when the
+                 guest is within 1 MiB of its target, keep that target, which
+                 leaves the balloon driver nothing to do; when it holds more,
+                 which the driver could not or did not yet give back, pin the
+                 VM 1 MiB above what it holds, which the guest reaches by
+                 taking memory; otherwise pin it at what it holds. *)
+              let state = B.VM.get_state vm in
+              let target = state.Vm.memory_target
+              and guest =
+                Int64.sub state.Vm.memory_actual (B.VM.get_memory_offset vm)
+              in
+              (* How far the guest's size computed here may be from what its
+                 balloon driver holds, in either direction: the Windows PV
+                 drivers give Xen one page outside their balloon for each
+                 grant table frame they add, and similar holes for the shared
+                 info page or foreign mappings come and go. Grant frames
+                 dominate: xenopsd gives a domain max(64, 8 * (VIFs + 1) +
+                 VBDs + 1) of them, unless its platform data sets
+                 max_grant_frames: 64 frames (256 KiB) up to 6 VIFs, more
+                 beyond; 1 MiB covers 256 frames. *)
+              let slack =
+                1048576L
+                (* 1 MiB *)
+              in
+              let size =
+                if guest > Int64.add target slack then
+                  Int64.add guest slack
+                else if guest >= Int64.sub target slack then
+                  target
+                else
+                  guest
+              in
+              debug
+                "VM.migrate %s: guest at %Ld bytes, target %Ld: pinning at %Ld \
+                 bytes, within the dynamic range"
+                id guest target size ;
+              size
+              |> Int64.min vm.memory_dynamic_max
+              |> Int64.max vm.memory_dynamic_min
+            ) else
               vm.memory_dynamic_min
           in
           let set_pin size =

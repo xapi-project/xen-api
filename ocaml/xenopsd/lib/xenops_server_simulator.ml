@@ -133,6 +133,19 @@ let memory_offset = Int64.mul 512L 1024L
    of the domain. By default the balloon driver reaches it at once. *)
 let guest_memory = ref Fun.id
 
+(* TESTING: when set, the target squeezed gives a domain whose memory dynamic
+   range is not pinned, within that range, as when it squeezes the domain to
+   make room for others. By default it is dynamic_max. *)
+let squeezed_target = ref None
+
+let target_of d =
+  let open Domain in
+  match !squeezed_target with
+  | Some target when d.memory_dynamic_min < d.memory_dynamic_max ->
+      target |> Int64.min d.memory_dynamic_max |> Int64.max d.memory_dynamic_min
+  | _ ->
+      d.memory_dynamic_max
+
 (* TESTING: how much the memory-offset that squeezed recorded exceeds the
    pages the guest does not see, as after the Windows PV drivers have given
    pages back to Xen to map new grant table frames *)
@@ -186,7 +199,7 @@ let get_state_nolock vm () =
       if d.Domain.suspended then
         halted_vm
       else
-        let target = d.Domain.memory_dynamic_max in
+        let target = target_of d in
         let actual = Int64.add (!guest_memory target) memory_offset in
         {
           halted_vm with
@@ -231,10 +244,7 @@ let build_nolock vm _vbds _vifs _vgpus _vusbs _extras () =
   let d = DB.read_exn vm.Vm.id in
   (* the balloon driver of the guest moves to its target (the domain is never
      reported paused, so it does not wait for VM_unpause) *)
-  if
-    !balloon_active_driver
-    && !guest_memory d.Domain.memory_dynamic_max <> d.Domain.memory_dynamic_max
-  then
+  if !balloon_active_driver && !guest_memory (target_of d) <> target_of d then
     Hashtbl.replace balloon_active vm.Vm.id true ;
   DB.write vm.Vm.id {d with Domain.built= true}
 
@@ -287,7 +297,7 @@ let wait_ballooning_with ~locked ?stall_timeout ?may_end_early vm =
     exclusive (fun () ->
         ( match Hashtbl.find_opt balloon_active id with
         | Some true when DB.exists id ->
-            let target = (DB.read_exn id).Domain.memory_dynamic_max in
+            let target = target_of (DB.read_exn id) in
             if !guest_memory target = target then
               Hashtbl.remove balloon_active id
         | _ ->
@@ -314,7 +324,7 @@ let wait_ballooning_with ~locked ?stall_timeout ?may_end_early vm =
       wait ()
     and memory () =
       exclusive (fun () ->
-          let target = (DB.read_exn id).Domain.memory_dynamic_max in
+          let target = target_of (DB.read_exn id) in
           Int64.div (Int64.add (!guest_memory target) memory_offset) 1024L
       )
     in
@@ -362,8 +372,7 @@ let do_set_memory_dynamic_range_nolock vm min max () =
   fail_next_range := false ;
   let d' = {d with Domain.memory_dynamic_min= min; memory_dynamic_max= max} in
   dynamic_ranges := (min, max) :: !dynamic_ranges ;
-  balloon_driver_nolock vm.Vm.id ~old_target:d.Domain.memory_dynamic_max
-    d'.Domain.memory_dynamic_max ;
+  balloon_driver_nolock vm.Vm.id ~old_target:(target_of d) (target_of d') ;
   DB.write vm.Vm.id d' ;
   if fail then
     raise (Xenopsd_error (Internal_error "simulated failure to rebalance"))
