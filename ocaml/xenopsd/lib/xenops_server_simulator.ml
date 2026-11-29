@@ -124,11 +124,63 @@ let create_nolock _ vm () =
     in
     DB.write vm.Vm.id domain
 
+(* Like Xen, count in memory_actual some pages of a domain that its guest
+   does not see, which squeezed records as memory-offset. Keep it within the
+   1 MiB that xapi tolerates between memory_actual and memory_target. *)
+let memory_offset = Int64.mul 512L 1024L
+
+(* TESTING: the memory the guest of a running domain uses, given the target
+   of the domain. By default the balloon driver reaches it at once. *)
+let guest_memory = ref Fun.id
+
+(* TESTING: how much the memory-offset that squeezed recorded exceeds the
+   pages the guest does not see, as after the Windows PV drivers have given
+   pages back to Xen to map new grant table frames *)
+let memory_offset_error = ref 0L
+
+(* TESTING: when set, the next VM.set_memory_dynamic_range sets the range,
+   then fails, as when squeezed fails to rebalance *)
+let fail_next_range = ref false
+
+(* TESTING: when set, model the balloon driver of the Windows PV drivers,
+   which writes control/balloon-active: it sets it when its target changes,
+   unless the guest already holds that target, and clears it once the guest
+   has reached a target; meanwhile it ignores suspend requests. The ids of
+   the domains whose driver is active are in [balloon_active]. *)
+let balloon_active_driver = ref false
+
+let balloon_active = Hashtbl.create 1
+
+(* The balloon driver of [id] sees its target change from [old_target] to
+   [target] *)
+let balloon_driver_nolock id ~old_target target =
+  if !balloon_active_driver then
+    if !guest_memory old_target = target then
+      ()
+    (* nothing to do: the driver stays as it is *)
+    else if !guest_memory target = target then
+      Hashtbl.remove balloon_active id
+    else
+      Hashtbl.replace balloon_active id ()
+
 let get_state_nolock vm () =
   if DB.exists vm.Vm.id then
     let d = DB.read_exn vm.Vm.id in
+    let memory =
+      if d.Domain.suspended then
+        halted_vm
+      else
+        let target = d.Domain.memory_dynamic_max in
+        let actual = Int64.add (!guest_memory target) memory_offset in
+        {
+          halted_vm with
+          Vm.memory_target= target
+        ; memory_actual= actual
+        ; memory_limit= actual
+        }
+    in
     {
-      halted_vm with
+      memory with
       Vm.power_state=
         ( if d.Domain.suspended then
             Suspended
@@ -160,7 +212,15 @@ let destroy_nolock vm () =
 let build_nolock vm _vbds _vifs _vgpus _vusbs _extras () =
   debug "Domain.build vm=%s" vm.Vm.id ;
   debug "setting built <- true" ;
-  DB.write vm.Vm.id {(DB.read_exn vm.Vm.id) with Domain.built= true}
+  let d = DB.read_exn vm.Vm.id in
+  (* the balloon driver of the guest moves to its target (the domain is never
+     reported paused, so it does not wait for VM_unpause) *)
+  if
+    !balloon_active_driver
+    && !guest_memory d.Domain.memory_dynamic_max <> d.Domain.memory_dynamic_max
+  then
+    Hashtbl.replace balloon_active vm.Vm.id () ;
+  DB.write vm.Vm.id {d with Domain.built= true}
 
 let create_device_model_nolock vm () =
   debug "Domain.create_device_model vm=%s" vm.Vm.id ;
@@ -191,7 +251,14 @@ let request_shutdown_nolock vm reason () =
   Updates.add (Dynamic.Vm vm.Vm.id) updates ;
   true
 
+(* Like xenops_server_xen: wait for the balloon driver, which would ignore
+   the suspend request while it is active *)
+let wait_ballooning_nolock vm () =
+  if Hashtbl.mem balloon_active vm.Vm.id then
+    raise (Xenopsd_error Ballooning_timeout_before_migration)
+
 let save_nolock vm _ _data _vgpu_data () =
+  wait_ballooning_nolock vm () ;
   DB.write vm.Vm.id {(DB.read_exn vm.Vm.id) with Domain.suspended= true}
 
 let restore_nolock vm _vbds _vifs _data _vgpu_data _extras () =
@@ -225,8 +292,14 @@ let do_set_shadow_multiplier_nolock vm m () =
 
 let do_set_memory_dynamic_range_nolock vm min max () =
   let d = DB.read_exn vm.Vm.id in
-  DB.write vm.Vm.id
-    {d with Domain.memory_dynamic_min= min; memory_dynamic_max= max}
+  let fail = !fail_next_range in
+  fail_next_range := false ;
+  let d' = {d with Domain.memory_dynamic_min= min; memory_dynamic_max= max} in
+  balloon_driver_nolock vm.Vm.id ~old_target:d.Domain.memory_dynamic_max
+    d'.Domain.memory_dynamic_max ;
+  DB.write vm.Vm.id d' ;
+  if fail then
+    raise (Xenopsd_error (Internal_error "simulated failure to rebalance"))
 
 let add_vif vm vif () =
   let d = DB.read_exn vm in
@@ -634,6 +707,8 @@ module VM = struct
 
   let get_state vm = with_lock m (get_state_nolock vm)
 
+  let get_memory_offset _vm = Int64.add memory_offset !memory_offset_error
+
   let request_rdp _vm _enabled = ()
 
   let run_script _ _vm _script =
@@ -675,7 +750,7 @@ module VM = struct
              )
           )
 
-  let wait_ballooning _ _ = ()
+  let wait_ballooning _ vm = with_lock m (wait_ballooning_nolock vm)
 
   let minimum_reboot_delay = 0.
 end
