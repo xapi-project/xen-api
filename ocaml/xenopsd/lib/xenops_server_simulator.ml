@@ -173,9 +173,23 @@ let balloon_active : (Vm.id, bool) Hashtbl.t = Hashtbl.create 1
    guest whose balloon driver moves slowly *)
 let clock = ref 0.
 
-(* TESTING: the memory dynamic ranges set by VM.set_memory_dynamic_range, the
-   latest first *)
-let dynamic_ranges : (int64 * int64) list ref = ref []
+(* TESTING: when set, with [balloon_active_driver], the balloon driver is
+   active when the guest starts even if the guest holds its target, as the
+   Windows PV drivers stay after a migration failed while their balloon could
+   not move: they clear control/balloon-active only once they have moved their
+   balloon to a target, and do nothing while it is at their target *)
+let balloon_active_at_start = ref false
+
+(* TESTING: what VM_migrate asked of the domains, the latest first: the memory
+   dynamic ranges set by VM.set_memory_dynamic_range, and the timeout of each
+   VM.wait_ballooning, None for the default *)
+type event = Dynamic_range of int64 * int64 | Wait_ballooning of float option
+
+let events : event list ref = ref []
+
+(* TESTING: when set to [s], a VM.wait_ballooning for at most [s] seconds
+   fails as if the migration task was cancelled during it *)
+let cancel_wait : float option ref = ref None
 
 (* The balloon driver of [id] sees its target change from [old_target] to
    [target] *)
@@ -244,8 +258,11 @@ let build_nolock vm _vbds _vifs _vgpus _vusbs _extras () =
   let d = DB.read_exn vm.Vm.id in
   (* the balloon driver of the guest moves to its target (the domain is never
      reported paused, so it does not wait for VM_unpause) *)
-  if !balloon_active_driver && !guest_memory (target_of d) <> target_of d then
-    Hashtbl.replace balloon_active vm.Vm.id true ;
+  if
+    !balloon_active_driver
+    && (!balloon_active_at_start || !guest_memory (target_of d) <> target_of d)
+  then
+    Hashtbl.replace balloon_active vm.Vm.id (not !balloon_active_at_start) ;
   DB.write vm.Vm.id {d with Domain.built= true}
 
 let create_device_model_nolock vm () =
@@ -284,7 +301,9 @@ let ballooning_waits : float option list ref = ref []
 (* Like xenops_server_xen: wait for the balloon driver, which would ignore the
    suspend request while it is active, on [clock], with the memory of the
    domain in KiB; [locked] if the caller holds the lock of the simulator *)
-let wait_ballooning_with ~locked ?stall_timeout ?may_end_early vm =
+let wait_ballooning_with ~locked
+    ?(timeout = !Xenopsd.additional_ballooning_timeout) ?stall_timeout
+    ?may_end_early vm =
   ballooning_waits := stall_timeout :: !ballooning_waits ;
   let exclusive f =
     if locked then
@@ -328,8 +347,7 @@ let wait_ballooning_with ~locked ?stall_timeout ?may_end_early vm =
           Int64.div (Int64.add (!guest_memory target) memory_offset) 1024L
       )
     in
-    Xenops_utils.wait_balloon_driver ?stall_timeout ?may_end_early
-      ~timeout:!Xenopsd.additional_ballooning_timeout
+    Xenops_utils.wait_balloon_driver ?stall_timeout ?may_end_early ~timeout
       ~now:(fun () -> !clock)
       ~memory ~wait_inactive ()
 
@@ -371,7 +389,7 @@ let do_set_memory_dynamic_range_nolock vm min max () =
   let fail = !fail_next_range in
   fail_next_range := false ;
   let d' = {d with Domain.memory_dynamic_min= min; memory_dynamic_max= max} in
-  dynamic_ranges := (min, max) :: !dynamic_ranges ;
+  events := Dynamic_range (min, max) :: !events ;
   balloon_driver_nolock vm.Vm.id ~old_target:(target_of d) (target_of d') ;
   DB.write vm.Vm.id d' ;
   if fail then
@@ -785,6 +803,9 @@ module VM = struct
 
   let get_memory_offset _vm = Int64.add memory_offset !memory_offset_error
 
+  let balloon_driver_active vm =
+    with_lock m (fun () -> Hashtbl.mem balloon_active vm.Vm.id)
+
   let request_rdp _vm _enabled = ()
 
   let run_script _ _vm _script =
@@ -826,8 +847,11 @@ module VM = struct
              )
           )
 
-  let wait_ballooning ?stall_timeout ?may_end_early _ vm =
-    wait_ballooning_with ~locked:false ?stall_timeout ?may_end_early vm
+  let wait_ballooning ?timeout ?stall_timeout ?may_end_early _ vm =
+    events := Wait_ballooning timeout :: !events ;
+    if timeout <> None && timeout = !cancel_wait then
+      raise (Xenopsd_error (Cancelled "simulated")) ;
+    wait_ballooning_with ~locked:false ?timeout ?stall_timeout ?may_end_early vm
 
   let minimum_reboot_delay = 0.
 end

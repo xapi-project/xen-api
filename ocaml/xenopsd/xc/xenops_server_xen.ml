@@ -2819,12 +2819,30 @@ module VM = struct
             internal_error "can't mount %s (not a file or block dev)" path
       )
 
-  let wait_ballooning ?stall_timeout ?may_end_early task vm =
+  let balloon_active_path xs domid =
+    xs.Xs.getdomainpath domid ^ "/control/balloon-active"
+
+  let balloon_driver_active vm =
+    with_xs (fun xs ->
+        match domid_of_uuid ~xs (uuid_of_vm vm) with
+        | None ->
+            false
+        | Some domid -> (
+          match xs.Xs.read (balloon_active_path xs domid) with
+          | "0" ->
+              false
+          | _ ->
+              true
+          | exception _ ->
+              false
+        )
+    )
+
+  let wait_ballooning ?(timeout = !Xenopsd.additional_ballooning_timeout)
+      ?stall_timeout ?may_end_early task vm =
     on_domain task vm (fun xc xs _ _ di ->
         let domid = di.Xenctrl.domid in
-        let balloon_active_path =
-          xs.Xs.getdomainpath domid ^ "/control/balloon-active"
-        in
+        let balloon_active_path = balloon_active_path xs domid in
         let balloon_active =
           try Some (xs.Xs.read balloon_active_path) with _ -> None
         in
@@ -2857,9 +2875,8 @@ module VM = struct
             let now () =
               Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
             in
-            wait_balloon_driver ?stall_timeout ?may_end_early
-              ~timeout:!Xenopsd.additional_ballooning_timeout
-              ~now ~memory ~wait_inactive ()
+            wait_balloon_driver ?stall_timeout ?may_end_early ~timeout ~now
+              ~memory ~wait_inactive ()
     )
 
   let get_memory_offset vm =
