@@ -146,22 +146,38 @@ let fail_next_range = ref false
    which writes control/balloon-active: it sets it when its target changes,
    unless the guest already holds that target, and clears it once the guest
    has reached a target; meanwhile it ignores suspend requests. The ids of
-   the domains whose driver is active are in [balloon_active]. *)
+   the domains whose driver is active are in [balloon_active], with whether
+   the driver is still moving its balloon towards its target: it then tries
+   again every second, and clears the key once the guest reaches the target;
+   a driver whose balloon is at its target has nothing to do, and stays
+   active until its target changes. *)
 let balloon_active_driver = ref false
 
-let balloon_active = Hashtbl.create 1
+let balloon_active : (Vm.id, bool) Hashtbl.t = Hashtbl.create 1
+
+(* TESTING: a clock, in seconds, that only the waits for a balloon driver
+   advance, by a second at a time: [guest_memory] can read it, to model a
+   guest whose balloon driver moves slowly *)
+let clock = ref 0.
+
+(* TESTING: the memory dynamic ranges set by VM.set_memory_dynamic_range, the
+   latest first *)
+let dynamic_ranges : (int64 * int64) list ref = ref []
 
 (* The balloon driver of [id] sees its target change from [old_target] to
    [target] *)
 let balloon_driver_nolock id ~old_target target =
   if !balloon_active_driver then
-    if !guest_memory old_target = target then
-      ()
-    (* nothing to do: the driver stays as it is *)
-    else if !guest_memory target = target then
+    if !guest_memory old_target = target then (
+      if
+        (* nothing to do: an active driver stays active *)
+        Hashtbl.mem balloon_active id
+      then
+        Hashtbl.replace balloon_active id false
+    ) else if !guest_memory target = target then
       Hashtbl.remove balloon_active id
     else
-      Hashtbl.replace balloon_active id ()
+      Hashtbl.replace balloon_active id true
 
 let get_state_nolock vm () =
   if DB.exists vm.Vm.id then
@@ -219,7 +235,7 @@ let build_nolock vm _vbds _vifs _vgpus _vusbs _extras () =
     !balloon_active_driver
     && !guest_memory d.Domain.memory_dynamic_max <> d.Domain.memory_dynamic_max
   then
-    Hashtbl.replace balloon_active vm.Vm.id () ;
+    Hashtbl.replace balloon_active vm.Vm.id true ;
   DB.write vm.Vm.id {d with Domain.built= true}
 
 let create_device_model_nolock vm () =
@@ -251,14 +267,64 @@ let request_shutdown_nolock vm reason () =
   Updates.add (Dynamic.Vm vm.Vm.id) updates ;
   true
 
-(* Like xenops_server_xen: wait for the balloon driver, which would ignore
-   the suspend request while it is active *)
-let wait_ballooning_nolock vm () =
-  if Hashtbl.mem balloon_active vm.Vm.id then
-    raise (Xenopsd_error Ballooning_timeout_before_migration)
+(* TESTING: the stall_timeout of every wait for a balloon driver, the latest
+   first *)
+let ballooning_waits : float option list ref = ref []
+
+(* Like xenops_server_xen: wait for the balloon driver, which would ignore the
+   suspend request while it is active, on [clock], with the memory of the
+   domain in KiB; [locked] if the caller holds the lock of the simulator *)
+let wait_ballooning_with ~locked ?stall_timeout ?may_end_early vm =
+  ballooning_waits := stall_timeout :: !ballooning_waits ;
+  let exclusive f =
+    if locked then
+      f ()
+    else
+      with_lock m f
+  in
+  let id = vm.Vm.id in
+  let active () =
+    exclusive (fun () ->
+        ( match Hashtbl.find_opt balloon_active id with
+        | Some true when DB.exists id ->
+            let target = (DB.read_exn id).Domain.memory_dynamic_max in
+            if !guest_memory target = target then
+              Hashtbl.remove balloon_active id
+        | _ ->
+            ()
+        ) ;
+        Hashtbl.mem balloon_active id
+    )
+  in
+  if active () then
+    let wait_inactive s =
+      (* a wait of no time would never advance the clock *)
+      if s <= 0. then failwith "wait_ballooning: a wait of no time" ;
+      let until = !clock +. s in
+      let rec wait () =
+        if not (active ()) then
+          true
+        else if !clock >= until then
+          false
+        else (
+          clock := Float.min until (!clock +. 1.) ;
+          wait ()
+        )
+      in
+      wait ()
+    and memory () =
+      exclusive (fun () ->
+          let target = (DB.read_exn id).Domain.memory_dynamic_max in
+          Int64.div (Int64.add (!guest_memory target) memory_offset) 1024L
+      )
+    in
+    Xenops_utils.wait_balloon_driver ?stall_timeout ?may_end_early
+      ~timeout:!Xenopsd.additional_ballooning_timeout
+      ~now:(fun () -> !clock)
+      ~memory ~wait_inactive ()
 
 let save_nolock vm _ _data _vgpu_data () =
-  wait_ballooning_nolock vm () ;
+  wait_ballooning_with ~locked:true vm ;
   DB.write vm.Vm.id {(DB.read_exn vm.Vm.id) with Domain.suspended= true}
 
 let restore_nolock vm _vbds _vifs _data _vgpu_data _extras () =
@@ -295,6 +361,7 @@ let do_set_memory_dynamic_range_nolock vm min max () =
   let fail = !fail_next_range in
   fail_next_range := false ;
   let d' = {d with Domain.memory_dynamic_min= min; memory_dynamic_max= max} in
+  dynamic_ranges := (min, max) :: !dynamic_ranges ;
   balloon_driver_nolock vm.Vm.id ~old_target:d.Domain.memory_dynamic_max
     d'.Domain.memory_dynamic_max ;
   DB.write vm.Vm.id d' ;
@@ -750,7 +817,8 @@ module VM = struct
              )
           )
 
-  let wait_ballooning _ vm = with_lock m (wait_ballooning_nolock vm)
+  let wait_ballooning ?stall_timeout ?may_end_early _ vm =
+    wait_ballooning_with ~locked:false ?stall_timeout ?may_end_early vm
 
   let minimum_reboot_delay = 0.
 end
