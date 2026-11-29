@@ -344,6 +344,13 @@ let options =
     , (fun () -> !Xenops_server.migration_compressor)
     , "Compression method; one of 'stream' (default), 'xenguest'"
     )
+  ; ( "migration-settle-balloon-driver"
+    , Arg.Bool (fun x -> Xenops_server.migration_settle_balloon_driver := x)
+    , (fun () -> string_of_bool !Xenops_server.migration_settle_balloon_driver)
+    , "True to pin a VM again above its guest when its balloon driver is still \
+       active after the first wait of a migration, so that the driver can \
+       finish; false (the default) to keep the pin"
+    )
   ; ( "migration-tls"
     , Arg.String
         (fun s ->
