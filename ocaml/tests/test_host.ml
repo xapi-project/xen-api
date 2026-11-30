@@ -259,15 +259,19 @@ let mark_rolling_upgrade ~__context =
     ~key:Xapi_globs.rolling_upgrade_in_progress ~value:"true"
 
 (* Runs the pool's setter with each host's call answered by [apply]; returns
-   the hosts called, in order, and the setting each saw stored *)
+   the hosts called, as the calls came, and the setting each saw stored *)
 let set_gpu_partitioning ?(apply = fun (_ : API.ref_host) -> ()) ~__context
     value =
   let calls = ref [] in
+  let calls_m = Mutex.create () in
   let rpc call =
     match (call.Rpc.name, call.Rpc.params) with
     | "host.apply_gpu_partitioning", [_session_id; host_rpc] ->
         let host = API.ref_host_of_rpc host_rpc in
-        calls := (host, gpu_partitioning ~__context) :: !calls ;
+        let seen = gpu_partitioning ~__context in
+        Xapi_stdext_threads.Threadext.Mutex.execute calls_m (fun () ->
+            calls := (host, seen) :: !calls
+        ) ;
         apply host ;
         Rpc.{success= true; contents= Rpc.String ""; is_notification= false}
     | _ ->
@@ -291,6 +295,16 @@ let refused name code f =
       Alcotest.failf "%s: accepted" name
   | exception Api_errors.Server_error (actual, _) ->
       Alcotest.(check string) name code actual
+
+(* Whether [ready] holds within about 5 s *)
+let eventually ready =
+  let timer = Clock.Timer.start ~duration:Mtime.Span.(5 * s) in
+  Xapi_stdext_threads.Threadext.retry
+    ~stop:(fun () -> Clock.Timer.has_expired timer)
+    (fun () ->
+      Xapi_stdext_pervasives.Pervasiveext.ok_if_true (ready ()) ~error:()
+    )
+  |> Result.is_ok
 
 let test_set_enabled_stored () =
   let __context = make_test_database () in
@@ -423,6 +437,19 @@ let test_set_host_skipped code () =
   store ~apply ~__context `disabled ;
   Alcotest.(check string) "stored" "disabled" (gpu_partitioning ~__context)
 
+(* Each host's call waits for the other's to start, which it does only if the
+   pool calls its hosts in parallel *)
+let test_set_hosts_in_parallel () =
+  let __context = make_test_database () in
+  let (_ : API.ref_host) = make_host ~__context () in
+  let started = Atomic.make 0 in
+  let apply (_ : API.ref_host) =
+    Atomic.incr started ;
+    if not (eventually (fun () -> Atomic.get started = 2)) then
+      failwith "the other host's call has not started"
+  in
+  store ~apply ~__context `disabled
+
 (* With an NVIDIA GPU, the reason the host's evaluation writes. The evaluation
    releases the GPU lock, so it runs as in the release cases: away from this
    machine's GPU lock and xenopsd *)
@@ -473,26 +500,79 @@ let test_apply_keeps_partition_mode () =
   )
   |> Alcotest.(check (list string)) "kept" ["enabled"]
 
-let test_apply_leg_lock_held () =
-  let __context = make_test_database () in
+(* The busy error of this host's GPU partitioning call *)
+let busy_error ~self =
+  Api_errors.(
+    Server_error
+      ( other_operation_in_progress
+      , ["host"; Ref.string_of self; "apply_gpu_partitioning"; "OpaqueRef:NULL"]
+      )
+  )
+
+(* Calls [f] while another evaluation holds the lock past [f]'s limit: [f]
+   fails as busy and changes nothing, and the evaluation that it asked for
+   runs once the lock is free *)
+let busy_while_held ~__context f =
   let self = Helpers.get_localhost ~__context in
+  let status () =
+    Db.Host.get_gpu_partitioning_status ~__context ~self
+    |> API.host_gpu_partitioning_status_to_string
+  in
   Xapi_stdext_threads.Threadext.Mutex.execute Xapi_host.gpu_partitioning_m
     (fun () ->
-      Alcotest.check_raises "busy"
-        Api_errors.(
-          Server_error
-            (other_operation_in_progress, ["host"; Ref.string_of self])
-        )
-        (fun () ->
-          Xapi_host.apply_gpu_partitioning_within ~__context
-            ~timeout:Mtime.Span.(20 * ms)
-        )
+      Alcotest.check_raises "busy" (busy_error ~self) f ;
+      Alcotest.(check string) "unchanged while held" "not_reported" (status ())
   ) ;
-  Alcotest.(check string)
-    "unchanged" "not_reported"
-    (API.host_gpu_partitioning_status_to_string
-       (Db.Host.get_gpu_partitioning_status ~__context ~self)
-    )
+  let (_ : bool) = eventually (fun () -> status () <> "not_reported") in
+  Alcotest.(check string) "applied after" "inactive" (status ())
+
+let test_apply_leg_lock_held () =
+  let __context = make_test_database () in
+  nvidia_host_reason ~__context (fun () ->
+      busy_while_held ~__context (fun () ->
+          Xapi_host.apply_gpu_partitioning_within ~__context
+            ~timeout:(Some Mtime.Span.(20 * ms))
+      )
+  )
+  |> Alcotest.(check string) "reason" "pool_disabled"
+
+(* An evaluation still waits for xenopsd at the call's limit: the busy error
+   names no task, as that evaluation's task is not in the database *)
+let test_apply_leg_evaluation_still_running () =
+  no_host_gpu_lock () ;
+  let module Delay = Xapi_stdext_threads.Threadext.Delay in
+  let __context = make_test_database () in
+  let self = Helpers.get_localhost ~__context in
+  let release = Delay.make () in
+  let xenopsd (_ : Rpc.call) =
+    let (_ : bool) = Delay.wait release 5. in
+    Rpc.success (Rpc.Bool false)
+  in
+  let raised = ref None in
+  let call () =
+    Fun.protect
+      ~finally:(fun () -> Delay.signal release)
+      (fun () ->
+        try
+          Xapi_host.apply_gpu_partitioning_within ~__context
+            ~timeout:(Some Mtime.Span.(1 * s))
+        with e -> raised := Some e
+      ) ;
+    let status () = Db.Host.get_gpu_partitioning_status ~__context ~self in
+    let (_ : bool) = eventually (fun () -> status () <> `not_reported) in
+    ()
+  in
+  let queues = !Xapi_xenops_queue.queue_override in
+  Xapi_xenops_queue.queue_override :=
+    (!Xapi_globs.default_xenopsd, xenopsd) :: queues ;
+  let (_ : bool) =
+    Fun.protect
+      ~finally:(fun () -> Xapi_xenops_queue.queue_override := queues)
+      (fun () -> with_gpu_lock_engaged ~engaged:true ~exists:true call)
+  in
+  Alcotest.check_raises "busy" (busy_error ~self) (fun () ->
+      Option.iter raise !raised
+  )
 
 (* Runs [f] with the force-off file setting naming a temporary path, where
    [make] creates the file or not; restores the setting *)
@@ -549,28 +629,26 @@ let test_emergency_disable () =
        "applied now, and kept"
        ("forced_off", "forced_off")
 
-(* Another evaluation holds the lock too long: the file is kept, and the call
-   fails as busy, not as an internal error *)
+(* Another evaluation holds the lock past the limit: the file is kept, the
+   call fails as busy, not as an internal error, and the setting is applied
+   once the lock is free *)
 let test_emergency_disable_lock_held () =
   let __context = make_test_database () in
-  let self = Helpers.get_localhost ~__context in
   with_forced_off_file ~make:ignore (fun file ->
-      Xapi_stdext_threads.Threadext.Mutex.execute Xapi_host.gpu_partitioning_m
-        (fun () ->
-          Alcotest.check_raises "busy"
-            Api_errors.(
-              Server_error
-                (other_operation_in_progress, ["host"; Ref.string_of self])
+      let reason =
+        nvidia_host_reason ~__context (fun () ->
+            busy_while_held ~__context (fun () ->
+                Xapi_host.set_gpu_partitioning_forced ~__context
+                  ~timeout:Mtime.Span.(20 * ms)
+                  Gpu.Host_partitioning.Forced
             )
-            (fun () ->
-              Xapi_host.set_gpu_partitioning_forced ~__context
-                ~timeout:Mtime.Span.(20 * ms)
-                Gpu.Host_partitioning.Forced
-            )
-      ) ;
-      Xapi_stdext_unix.Unixext.string_of_file file
+        )
+      in
+      (reason, Xapi_stdext_unix.Unixext.string_of_file file)
   )
-  |> Alcotest.(check string) "kept" "forced_off"
+  |> Alcotest.(check (pair string string))
+       "applied after, and kept"
+       ("forced_off", "forced_off")
 
 let test_emergency_reenable () =
   let __context = make_test_database () in
@@ -682,6 +760,7 @@ let gpu_partitioning_tests =
     , `Quick
     , test_set_host_skipped Api_errors.message_method_unknown
     )
+  ; ("set: the hosts are called in parallel", `Quick, test_set_hosts_in_parallel)
   ; ( "sync: the pool's setting enabled, an NVIDIA GPU still reads pool_disabled"
     , `Quick
     , test_sync_pool_enabled_still_pool_disabled
@@ -691,9 +770,15 @@ let gpu_partitioning_tests =
     , `Quick
     , test_apply_keeps_partition_mode
     )
-  ; ( "apply: the lock held too long, it fails and changes nothing"
+  ; ( "apply: the lock held past the limit, it fails as busy and is applied \
+       after"
     , `Quick
     , test_apply_leg_lock_held
+    )
+  ; ( "apply: an evaluation still running at the limit, it fails as busy and \
+       names no task"
+    , `Quick
+    , test_apply_leg_evaluation_still_running
     )
   ; ( "force-off: the file forces an NVIDIA GPU off"
     , `Quick
@@ -715,8 +800,8 @@ let gpu_partitioning_tests =
     , `Quick
     , test_emergency_reenable
     )
-  ; ( "force-off: the lock held too long, the file is kept and the call fails \
-       as busy"
+  ; ( "force-off: the lock held past the limit, the call fails as busy, and \
+       the file is kept and applied after"
     , `Quick
     , test_emergency_disable_lock_held
     )

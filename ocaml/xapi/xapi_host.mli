@@ -692,11 +692,11 @@ val gpu_partitioning_m : Mutex.t
 (** Held by every evaluation of this host's GPU partitioning *)
 
 val apply_gpu_partitioning_within :
-  __context:Context.t -> timeout:Mtime.Span.t -> unit
-(** Evaluates as {!sync_gpu_partitioning} does, but if another evaluation
-    still holds the lock after [timeout], it fails with
-    OTHER_OPERATION_IN_PROGRESS and changes nothing. Production code calls
-    {!apply_gpu_partitioning} *)
+  __context:Context.t -> timeout:Mtime.Span.t option -> unit
+(** Asks for an evaluation, and waits for one that starts after the call, with
+    no limit if [timeout] is [None]. If none has ended within [timeout], it
+    fails with OTHER_OPERATION_IN_PROGRESS, and that evaluation still applies
+    the setting. Production code calls {!apply_gpu_partitioning} *)
 
 val set_gpu_partitioning_forced :
      __context:Context.t
@@ -705,5 +705,5 @@ val set_gpu_partitioning_forced :
   -> unit
 (** As {!emergency_disable_gpu_partitioning} and
     {!emergency_reenable_gpu_partitioning} do, with [timeout] in place of
-    their limit on the wait for another evaluation. Production code calls
-    those *)
+    their limit on the wait for the evaluation that applies the setting.
+    Production code calls those *)
