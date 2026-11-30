@@ -143,6 +143,7 @@
   alcotest
   fmt
   record_util
+  xapi-idl.storage
   xapi-idl.storage.interface
   xapi-idl.storage.interface.types
   xapi_internal))

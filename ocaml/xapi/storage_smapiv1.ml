@@ -1273,8 +1273,16 @@ module SMAPIv1 : Server_impl = struct
           ()
       )
 
-    let import_activate _context ~dbg:_ ~dp:_ ~sr:_ ~vdi:_ ~vm:_ = assert false
+    (* The SM call for a VDI that no tapdisk serves: [Datapath.import_activate]
+       below decides when to make it. *)
+    let import_activate _context ~dbg ~dp:_ ~sr ~vdi ~vm:_ =
+      call_mirror_function ~f_name:"DATA.import_activate" ~dbg ~sr ~vdi
+        (fun ~dbg device_config _type sr self ->
+          Sm.vdi_import_activate ~dbg device_config _type sr self
+      )
 
+    (* Not called: [Datapath.get_nbd_server] below is the implementation, as it
+       needs the datapath's attach info. *)
     let get_nbd_server _context ~dbg:_ ~dp:_ ~sr:_ ~vdi:_ ~vm:_ = assert false
 
     module MIRROR = struct
@@ -1336,4 +1344,74 @@ module SMAPIv1 : Server_impl = struct
   module UPDATES = struct
     let get _context ~dbg:_ ~from:_ ~timeout:_ = assert false
   end
+end
+
+(** The implementation of DATA.import_activate and DATA.get_nbd_server for
+    SMAPIv1. Both depend on the datapath's attach info, which only the wrapper
+    holds and the calls of [SMAPIv1.DATA] do not receive, so they are kept
+    here and the wrapper passes it in. The SM calls stay in [SMAPIv1.DATA]. *)
+module Datapath (Impl : Server_impl) = struct
+  let no_receiver msg =
+    raise
+      (Storage_interface.Storage_error
+         (Backend_error (Api_errors.internal_error, [msg]))
+      )
+
+  (* Who receives the data written into an attached VDI: its tapdisk, or
+     the SM backend that mirrors it itself. *)
+  type mirror_receiver = Tapdisk of Tapctl.tapdev | Sm_managed
+
+  (* The backend is asked only when no tapdisk serves the VDI. *)
+  let receiver_of context ~dbg ~sr ~vdi attach_info =
+    match Storage_smapiv1_migrate.tapdisk_of_attach_info attach_info with
+    | Some tapdev ->
+        Tapdisk tapdev
+    | None when Impl.DATA.mirror_supported context ~dbg ~sr ~vdi ->
+        Sm_managed
+    | None ->
+        no_receiver "No tapdisk attach info found"
+
+  (* tapdisk supports three kind of nbd servers, the old style nbdserver,
+     the new style nbd server and a real nbd server. The old and new style nbd servers
+     are "special" nbd servers that accept fds passed via SCM_RIGHTS and handle
+     connection based on that fd. The real nbd server is a "normal" nbd server
+     that accepts nbd connections from nbd clients, and it does not support fd
+     passing. *)
+  let tapdisk_socket ~style tapdev =
+    let minor = Tapctl.get_minor tapdev in
+    let pid = Tapctl.get_tapdisk_pid tapdev in
+    let path =
+      match style with
+      | `newstyle ->
+          Printf.sprintf "/var/run/blktap-control/nbdserver-new%d.%d" pid minor
+      | `oldstyle ->
+          Printf.sprintf "/var/run/blktap-control/nbdserver%d.%d" pid minor
+      | `real ->
+          Printf.sprintf "/var/run/blktap-control/nbd%d.%d" pid minor
+    in
+    debug "%s nbd server path is %s" __FUNCTION__ path ;
+    path
+
+  let import_activate context ~dbg ~dp ~sr ~vdi ~vm attach_info =
+    match receiver_of context ~dbg ~sr ~vdi attach_info with
+    | Tapdisk tapdev ->
+        tapdisk_socket ~style:`oldstyle tapdev
+    | Sm_managed ->
+        Impl.DATA.import_activate context ~dbg ~dp ~sr ~vdi ~vm
+
+  let get_nbd_server context ~dbg ~sr ~vdi attach_info =
+    match receiver_of context ~dbg ~sr ~vdi attach_info with
+    | Tapdisk tapdev ->
+        tapdisk_socket ~style:`real tapdev
+    | Sm_managed -> (
+        let _, _, _, nbds =
+          Storage_interface.implementations_of_backend attach_info
+        in
+        match List.find_map Storage_interface.parse_nbd_uri_opt nbds with
+        | Some (path, _export) ->
+            debug "%s nbd server path is %s" __FUNCTION__ path ;
+            path
+        | None ->
+            no_receiver "No NBD server in the attach result"
+      )
 end
