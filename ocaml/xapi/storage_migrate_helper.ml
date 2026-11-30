@@ -27,6 +27,18 @@ open Xmlrpc_client
 let failwith_fmt fmt = Printf.ksprintf failwith fmt
 
 module State = struct
+  (** Who runs a mirror: tapdisk, driven by xapi, for a VDI on a SMAPIv1 SR,
+      or the backend of a SMAPIv3 SR. Recorded on both ends when the mirror
+      starts, so that the calls made later in its life reach the
+      implementation that started it. *)
+  type mirror_kind = Smapiv1_tapdisk | Smapiv3_backend [@@deriving rpcty]
+
+  let string_of_mirror_kind = function
+    | Smapiv1_tapdisk ->
+        "SMAPIv1 tapdisk"
+    | Smapiv3_backend ->
+        "SMAPIv3 backend"
+
   module Receive_state = struct
     type t = {
         sr: Sr.t
@@ -38,6 +50,8 @@ module State = struct
       ; mirror_vm: Vm.t
       ; url: string [@default ""]
       ; verify_dest: bool [@default false]
+      ; mirror_kind: mirror_kind option [@default None]
+            (* None in state persisted by a xapi that did not record it *)
     }
     [@@deriving rpcty]
 
@@ -99,6 +113,8 @@ module State = struct
             [@default Vm.of_string "0"]
             (* vm to which the source vdi is attached *)
       ; mirror_key: Mirror.operation option [@default None]
+      ; mirror_kind: mirror_kind option [@default None]
+            (* None in state persisted by a xapi that did not record it *)
     }
     [@@deriving rpcty]
 
