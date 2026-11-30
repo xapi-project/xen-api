@@ -259,6 +259,21 @@ let gc_PGPUs ~__context =
 let gc_VGPU_partition_refs ~__context =
   Xapi_gpu_partition.clear_destroyed_refs ~__context
 
+(* Destroys the partitions whose card is gone. It runs after
+   gc_VGPU_partition_refs has cleared the VGPU references to them, so that no
+   row is destroyed while a VGPU still references it. *)
+let gc_GPU_partitions ~__context =
+  Db.GPU_partition.get_all ~__context
+  |> List.iter (fun self ->
+      if not (valid_ref __context (Db.GPU_partition.get_PGPU ~__context ~self))
+      then (
+        info "%s: GPU_partition %s: its PGPU is gone; destroying the row"
+          __FUNCTION__
+          (Db.GPU_partition.get_uuid ~__context ~self) ;
+        Db.GPU_partition.destroy ~__context ~self
+      )
+  )
+
 let gc_VGPU_types ~__context =
   (* We delete a VGPU_type iff it does not appear in the supported_VGPU_types
      of any PGPU _and_ there doesn't exist a VGPU with this VGPU_type *)
@@ -719,6 +734,7 @@ let gc_subtask_list =
   ; ("VGPUs", gc_VGPUs)
   ; ("PGPUs", gc_PGPUs)
   ; ("VGPU partition refs", gc_VGPU_partition_refs)
+  ; ("GPU_partitions", gc_GPU_partitions)
   ; ("VGPU_types", gc_VGPU_types)
   ; ("PCIs", gc_PCIs)
   ; ("Features", gc_Features)
