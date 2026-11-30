@@ -4718,7 +4718,8 @@ let call_apply_gpu_partitioning ~rpc ~session_id ~self:host =
 
 (* The value is stored first: a host that does not apply it now applies it at
    its next xapi start, or when the setting is set again, and a busy one also
-   when the evaluation that its call waited for ends *)
+   when the evaluation that its call waited for ends. The hosts are called in
+   parallel, so that hosts that stay busy cost one wait, not one each *)
 let set_gpu_partitioning ~__context ~self ~value =
   with_lock set_gpu_partitioning_m (fun () ->
       if Xapi_pgpu.gpu_partitioning_on value then (
@@ -4729,5 +4730,22 @@ let set_gpu_partitioning ~__context ~self ~value =
       ) ;
       Db.Pool.set_gpu_partitioning ~__context ~self ~value
   ) ;
-  call_on_all_hosts ~__context ~action:call_apply_gpu_partitioning
-    ~error:Api_errors.set_gpu_partitioning_partially_failed
+  let hosts = Db.Host.get_all ~__context in
+  Helpers.call_api_functions ~__context (fun rpc session_id ->
+      let raised =
+        Xapi_stdext_threads.Threadext.thread_iter_all_exns
+          (fun self -> call_apply_gpu_partitioning ~rpc ~session_id ~self)
+          hosts
+      in
+      match List.filter (fun host -> List.mem_assoc host raised) hosts with
+      | [] ->
+          ()
+      | failed ->
+          raise
+            Api_errors.(
+              Server_error
+                ( set_gpu_partitioning_partially_failed
+                , List.map Ref.string_of failed
+                )
+            )
+  )

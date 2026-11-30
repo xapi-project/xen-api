@@ -259,15 +259,19 @@ let mark_rolling_upgrade ~__context =
     ~key:Xapi_globs.rolling_upgrade_in_progress ~value:"true"
 
 (* Runs the pool's setter with each host's call answered by [apply]; returns
-   the hosts called, in order, and the setting each saw stored *)
+   the hosts called, as the calls came, and the setting each saw stored *)
 let set_gpu_partitioning ?(apply = fun (_ : API.ref_host) -> ()) ~__context
     value =
   let calls = ref [] in
+  let calls_m = Mutex.create () in
   let rpc call =
     match (call.Rpc.name, call.Rpc.params) with
     | "host.apply_gpu_partitioning", [_session_id; host_rpc] ->
         let host = API.ref_host_of_rpc host_rpc in
-        calls := (host, gpu_partitioning ~__context) :: !calls ;
+        let seen = gpu_partitioning ~__context in
+        Xapi_stdext_threads.Threadext.Mutex.execute calls_m (fun () ->
+            calls := (host, seen) :: !calls
+        ) ;
         apply host ;
         Rpc.{success= true; contents= Rpc.String ""; is_notification= false}
     | _ ->
@@ -432,6 +436,19 @@ let test_set_host_skipped code () =
   in
   store ~apply ~__context `disabled ;
   Alcotest.(check string) "stored" "disabled" (gpu_partitioning ~__context)
+
+(* Each host's call waits for the other's to start, which it does only if the
+   pool calls its hosts in parallel *)
+let test_set_hosts_in_parallel () =
+  let __context = make_test_database () in
+  let (_ : API.ref_host) = make_host ~__context () in
+  let started = Atomic.make 0 in
+  let apply (_ : API.ref_host) =
+    Atomic.incr started ;
+    if not (eventually (fun () -> Atomic.get started = 2)) then
+      failwith "the other host's call has not started"
+  in
+  store ~apply ~__context `disabled
 
 (* With an NVIDIA GPU, the reason the host's evaluation writes. The evaluation
    releases the GPU lock, so it runs as in the release cases: away from this
@@ -743,6 +760,7 @@ let gpu_partitioning_tests =
     , `Quick
     , test_set_host_skipped Api_errors.message_method_unknown
     )
+  ; ("set: the hosts are called in parallel", `Quick, test_set_hosts_in_parallel)
   ; ( "sync: the pool's setting enabled, an NVIDIA GPU still reads pool_disabled"
     , `Quick
     , test_sync_pool_enabled_still_pool_disabled
