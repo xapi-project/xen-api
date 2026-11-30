@@ -2809,6 +2809,14 @@ let gpu_partitioning_forced () =
             __FUNCTION__ file
          )
 
+(* The helper's version is not checked: a helper that this version cannot use
+   fails its first read *)
+let gpu_partition_helper_available () =
+  try
+    Unix.access !Xapi_globs.gpu_partition_helper [Unix.X_OK] ;
+    true
+  with Unix.Unix_error _ -> false
+
 (* Callers hold gpu_partitioning_m *)
 let evaluate_gpu_partitioning ~__context ~after_boot =
   let self = Helpers.get_localhost ~__context in
@@ -2820,6 +2828,7 @@ let evaluate_gpu_partitioning ~__context ~after_boot =
       )
       ~forced:gpu_partitioning_forced
       ~pool_enabled:(fun () -> false)
+      ~helper_available:gpu_partition_helper_available
   with
   | Error reason ->
       let value = Gpu.Host_partitioning.token reason in

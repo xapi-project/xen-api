@@ -944,12 +944,15 @@ let gpu_partitioning_reason_doc =
          Host.emergency_reenable_gpu_partitioning"
     | Pool_disabled ->
         "it is not enabled for the pool"
+    | Helper_unavailable ->
+        "the host cannot run the program that reads how its GPUs are \
+         partitioned"
   in
   Printf.sprintf
-    "Why GPU partitioning is not active on the host: %s. It is empty until the \
-     host's xapi first sets it. Later versions may add other values: a client \
-     that does not know a value should display it unchanged, rather than treat \
-     it as an error."
+    "Why GPU partitioning is not active on the host: %s. It names the cause \
+     found when the host's status was last written, or is empty if there was \
+     none. Later versions may add other values: a client that does not know a \
+     value should display it unchanged, rather than treat it as an error."
     (all_reasons
     |> List.map (fun r -> Printf.sprintf "%s (%s)" (token r) (describe r))
     |> String.concat " or "
