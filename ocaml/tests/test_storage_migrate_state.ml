@@ -190,7 +190,7 @@ let test_mirror_kind_round_trip () =
       Alcotest.check mirror_kind "receive state" kind
         receive.Receive_state.mirror_kind
     )
-    [None; Some Smapiv1_tapdisk; Some Smapiv3_backend]
+    [None; Some Smapiv1_tapdisk; Some Smapiv1_backend; Some Smapiv3_backend]
 
 let test_unknown_field () =
   let open Storage_migrate_helper.State in

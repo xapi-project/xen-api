@@ -1461,10 +1461,10 @@ let migrate_send' ~__context ~vm ~dest ~live:_ ~vdi_map ~vdi_format_map ~vif_map
   let snapshots_vdis =
     List.filter_map (vdi_filter __context false) snapshots_vbds
   in
-  (* Block SXM when the VM has snapshot VDIs on SMAPIv3 SRs that its own
-     snapshots do not account for: ones taken by VDI.snapshot rather than
-     VM.snapshot, typically by CBT, and ones whose active disk has since been
-     removed from the VM. *)
+  (* Block SXM when the VM has snapshot VDIs migrated by their backend that
+     its own snapshots do not account for: ones taken by VDI.snapshot rather
+     than VM.snapshot, typically by CBT, and ones whose active disk has since
+     been removed from the VM. *)
   Storage_smapiv3_migrate.assert_migratable ~__context ~vm_uuid
     ~active_vdis:(List.map (fun v -> v.vdi) vms_vdis)
     ~snapshot_vdis:(List.map (fun v -> v.vdi) snapshots_vdis) ;
