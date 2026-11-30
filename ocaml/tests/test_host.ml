@@ -86,7 +86,7 @@ let sync_gpu_partitioning (name, steps, reason) =
     steps
     |> List.iter (fun gpus ->
         List.iter add_gpu gpus ;
-        Xapi_host.sync_gpu_partitioning ~__context ~after_boot:false
+        Xapi_host.sync_gpu_partitioning ~__context
     ) ;
     Alcotest.(check (pair string string))
       name ("inactive", reason)
@@ -118,7 +118,8 @@ let partition_modes_at_start (name, after_boot, before, after) =
         )
         before
     in
-    Xapi_host.sync_gpu_partitioning ~__context ~after_boot ;
+    Xapi_host.write_gpu_partitioning_at_start ~__context ~after_boot ;
+    Xapi_host.sync_gpu_partitioning ~__context ;
     let names = List.map API.partition_mode_to_string in
     Alcotest.(check (list string))
       name
@@ -228,7 +229,7 @@ let release_or_leave
         ~finally:(fun () -> Xapi_xenops_queue.queue_override := queues)
         (fun () ->
           with_gpu_lock_engaged ~engaged:before ~exists (fun () ->
-              Xapi_host.sync_gpu_partitioning ~__context ~after_boot:false
+              Xapi_host.sync_gpu_partitioning ~__context
           )
         )
     in
@@ -465,7 +466,7 @@ let nvidia_host_reason ~__context ?partition_mode evaluate =
 
 let sync_reason ~__context () =
   nvidia_host_reason ~__context (fun () ->
-      Xapi_host.sync_gpu_partitioning ~__context ~after_boot:false
+      Xapi_host.sync_gpu_partitioning ~__context
   )
 
 (* Until the evaluation reads the pool's setting, enabled changes nothing *)
@@ -682,16 +683,56 @@ let test_emergency_disable_in_emergency_mode () =
        "written, not evaluated"
        ("forced_off", "not_reported")
 
-(* Before xapi's start has synchronised the database, which sets
-   localhost_ref, the call only writes the file *)
-let test_emergency_disable_before_dbsync () =
+(* The status of a host with an NVIDIA GPU after one evaluation, with the start
+   step run or not *)
+let status_after_sync ~started =
+  let __context = make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pCI = make_pci ~__context ~host ~vendor_id:"10de" () in
+  let (_ : API.ref_PGPU) = make_pgpu ~__context ~pCI ~host () in
+  Atomic.set Xapi_host.gpu_partitioning_started started ;
+  Fun.protect
+    ~finally:(fun () -> Atomic.set Xapi_host.gpu_partitioning_started true)
+    (fun () ->
+      no_host_gpu_lock () ;
+      let (_ : bool) =
+        with_gpu_lock_engaged ~engaged:false ~exists:false (fun () ->
+            Xapi_host.sync_gpu_partitioning ~__context
+        )
+      in
+      API.host_gpu_partitioning_status_to_string
+        (Db.Host.get_gpu_partitioning_status ~__context ~self:host)
+    )
+
+let test_evaluation_before_start_step () =
+  Alcotest.(check string)
+    "an evaluation before the start step changes nothing" "not_reported"
+    (status_after_sync ~started:false)
+
+let test_evaluation_after_start_step () =
+  Alcotest.(check string)
+    "an evaluation after the start step writes the status" "inactive"
+    (status_after_sync ~started:true)
+
+let test_start_step_opens_the_gate () =
+  let __context = make_test_database () in
+  Atomic.set Xapi_host.gpu_partitioning_started false ;
+  Xapi_host.write_gpu_partitioning_at_start ~__context ~after_boot:false ;
+  Alcotest.(check bool)
+    "the step ends with the gate open" true
+    (Atomic.get Xapi_host.gpu_partitioning_started)
+
+let () = Atomic.set Xapi_host.gpu_partitioning_started true
+
+(* Before xapi's start step has run, the call only writes the file *)
+let test_emergency_disable_before_start_step () =
   let __context = make_test_database () in
   let self = !Xapi_globs.localhost_ref in
   with_forced_off_file ~make:ignore (fun file ->
-      Xapi_globs.localhost_ref := Ref.null ;
+      Atomic.set Xapi_host.gpu_partitioning_started false ;
       Xapi_stdext_pervasives.Pervasiveext.finally
         (fun () -> Xapi_host.emergency_disable_gpu_partitioning ~__context)
-        (fun () -> Xapi_globs.localhost_ref := self) ;
+        (fun () -> Atomic.set Xapi_host.gpu_partitioning_started true) ;
       ( Xapi_stdext_unix.Unixext.string_of_file file
       , API.host_gpu_partitioning_status_to_string
           (Db.Host.get_gpu_partitioning_status ~__context ~self)
@@ -810,10 +851,19 @@ let gpu_partitioning_tests =
     , `Quick
     , test_emergency_disable_in_emergency_mode
     )
-  ; ( "force-off: before xapi's start has synchronised the database, the file \
-       is written and nothing else is called"
+  ; ( "start: an evaluation before the start step changes nothing"
     , `Quick
-    , test_emergency_disable_before_dbsync
+    , test_evaluation_before_start_step
+    )
+  ; ( "start: an evaluation after the start step writes the status"
+    , `Quick
+    , test_evaluation_after_start_step
+    )
+  ; ("start: the step opens the gate", `Quick, test_start_step_opens_the_gate)
+  ; ( "force-off: before xapi's start step has run, the file is written and \
+       nothing else is called"
+    , `Quick
+    , test_emergency_disable_before_start_step
     )
   ]
 

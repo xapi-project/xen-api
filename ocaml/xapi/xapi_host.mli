@@ -518,24 +518,29 @@ val gpu_lock_release_steps :
 (** For a host that holds no MIG state, from the key ([None]: no lock object,
     and none is made) and whether xapi or xenopsd takes the lock *)
 
-val sync_gpu_partitioning : __context:Context.t -> after_boot:bool -> unit
+val write_gpu_partitioning_at_start :
+  __context:Context.t -> after_boot:bool -> unit
+(** Xapi's start step, before the host can be enabled: after a boot
+    ([after_boot]) the partition modes read before it no longer hold, so every
+    GPU is marked. It takes no lock and never waits, and when it ends, raise or
+    not, evaluations begin: until then they do nothing *)
+
+val sync_gpu_partitioning : __context:Context.t -> unit
 (** Computes this host's GPU partitioning status and reason and writes both;
     on a host where partitioning is not wanted it first releases the GPU lock,
-    which can wait tens of seconds for the lock's holders and for xenopsd;
-    [after_boot] is true only at the first xapi start after a host boot *)
+    which can wait tens of seconds for the lock's holders and for xenopsd *)
 
 val apply_gpu_partitioning : __context:Context.t -> host:API.ref_host -> unit
 (** The coordinator's call to each host after the pool's setting is stored *)
 
 val emergency_disable_gpu_partitioning : __context:Context.t -> unit
 (** Writes the host's own setting that forces GPU partitioning off, then
-    applies it, except in emergency mode or before xapi's start has
-    synchronised the database *)
+    applies it, except in emergency mode or before xapi's start step has
+    run *)
 
 val emergency_reenable_gpu_partitioning : __context:Context.t -> unit
 (** Writes the host's own setting that ends the force-off, then applies it,
-    except in emergency mode or before xapi's start has synchronised the
-    database *)
+    except in emergency mode or before xapi's start step has run *)
 
 val apply_guest_agent_config : __context:Context.t -> host:API.ref_host -> unit
 
@@ -698,8 +703,10 @@ val apply_gpu_partitioning_within :
     fails with OTHER_OPERATION_IN_PROGRESS, and that evaluation still applies
     the setting. Production code calls {!apply_gpu_partitioning} *)
 
-val sync_gpu_partitioning_on :
-  lock:Gpu_lock.t -> __context:Context.t -> after_boot:bool -> unit
+val gpu_partitioning_started : bool Atomic.t
+(** Set by {!write_gpu_partitioning_at_start}; tests set it themselves *)
+
+val sync_gpu_partitioning_on : lock:Gpu_lock.t -> __context:Context.t -> unit
 (** One evaluation on the given GPU lock, which tests make their own *)
 
 val set_gpu_partitioning_forced :

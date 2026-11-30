@@ -2817,7 +2817,7 @@ let gpu_partition_helper_available () =
   with Unix.Unix_error _ -> false
 
 (* Callers hold gpu_partitioning_m *)
-let evaluate_gpu_partitioning ~__context ~lock ~after_boot =
+let evaluate_gpu_partitioning ~__context ~lock =
   let self = Helpers.get_localhost ~__context in
   let fn = __FUNCTION__ in
   match
@@ -2848,11 +2848,9 @@ let evaluate_gpu_partitioning ~__context ~lock ~after_boot =
                  ) ;
             `inactive
       in
-      debug "%s: %s (%s), after boot: %B" fn
+      debug "%s: %s (%s)" fn
         (API.host_gpu_partitioning_status_to_string status)
-        value after_boot ;
-      (* After a boot, the partition modes read before it may no longer hold *)
-      if after_boot then Xapi_pgpu.partitioning_ended ~__context ~host:self ;
+        value ;
       Db.Host.set_gpu_partitioning_reason ~__context ~self ~value ;
       Db.Host.set_gpu_partitioning_status ~__context ~self ~value:status
   | Ok () ->
@@ -2866,23 +2864,36 @@ let evaluate_gpu_partitioning ~__context ~lock ~after_boot =
           ~read_card:(read_card ~run:run_helper ~lock_args:no_lock_args)
       )
 
-(* Set by xapi's first start after a host boot, and taken by the next
-   evaluation *)
-let after_boot_pending = Atomic.make false
+(* Set once xapi's start step below has run, whether it succeeded or not.
+   Before that, no evaluation begins: a call that comes earlier is left to
+   xapi's start, whose own evaluation runs after the step *)
+let gpu_partitioning_started = Atomic.make false
+
+(* Takes no lock and never waits. After a boot, the partition modes read before
+   it may no longer hold *)
+let write_gpu_partitioning_at_start ~__context ~after_boot =
+  Fun.protect ~finally:(fun () -> Atomic.set gpu_partitioning_started true)
+  @@ fun () ->
+  if after_boot then
+    Xapi_pgpu.partitioning_ended ~__context
+      ~host:(Helpers.get_localhost ~__context)
 
 let gpu_partitioning_evaluation =
   let name = "GPU partitioning evaluation" in
   At_least_once_more.make_waitable ~lock:gpu_partitioning_m name (fun () ->
-      Server_helpers.exec_with_new_task name (fun __context ->
-          evaluate_gpu_partitioning ~__context ~lock:Xapi_pgpu.gpu_lock
-            ~after_boot:(Atomic.exchange after_boot_pending false)
-      )
+      if Atomic.get gpu_partitioning_started then
+        Server_helpers.exec_with_new_task name (fun __context ->
+            evaluate_gpu_partitioning ~__context ~lock:Xapi_pgpu.gpu_lock
+        )
+      else
+        info "%s: xapi is still starting; its start applies GPU partitioning"
+          name
   )
 
 (* A test's own GPU lock can be given; production passes the host's *)
-let sync_gpu_partitioning_on ~lock ~__context ~after_boot =
+let sync_gpu_partitioning_on ~lock ~__context =
   with_lock gpu_partitioning_m @@ fun () ->
-  evaluate_gpu_partitioning ~__context ~lock ~after_boot
+  evaluate_gpu_partitioning ~__context ~lock
 
 let apply_operation_type = "apply_gpu_partitioning"
 
@@ -2906,8 +2917,7 @@ let apply_gpu_partitioning_within ~__context ~timeout =
             )
         )
 
-let sync_gpu_partitioning ~__context ~after_boot =
-  if after_boot then Atomic.set after_boot_pending true ;
+let sync_gpu_partitioning ~__context =
   apply_gpu_partitioning_within ~__context ~timeout:None
 
 (* The pool's setting is stored before the coordinator calls each host, so
@@ -2917,8 +2927,8 @@ let apply_gpu_partitioning ~__context ~host:_ =
     ~timeout:(Some !Xapi_globs.gpu_partitioning_apply_timeout)
 
 (* The file is written first, so that the setting holds even if applying it
-   now fails. In emergency mode, or before xapi's start has synchronised the
-   database, which sets localhost_ref, the evaluation's database calls can
+   now fails. In emergency mode, or before xapi's start step has run, which
+   follows its database synchronisation, the evaluation's database calls can
    wait for an unreachable pool coordinator with no time limit, so it is left
    to xapi's start, whose own evaluation comes later and reads the file. A
    coordinator lost later, outside emergency mode, blocks the evaluation as
@@ -2929,7 +2939,8 @@ let set_gpu_partitioning_forced ~__context ~timeout forced =
   let value = Gpu.Host_partitioning.forced_token forced in
   Unixext.write_string_to_file file value ;
   info "%s: %s now holds %s" __FUNCTION__ file value ;
-  if !Xapi_globs.slave_emergency_mode || !Xapi_globs.localhost_ref = Ref.null
+  if
+    !Xapi_globs.slave_emergency_mode || not (Atomic.get gpu_partitioning_started)
   then
     info
       "%s: xapi is in emergency mode or still starting; it applies when xapi \
