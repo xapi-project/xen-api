@@ -241,11 +241,20 @@ module Make (B : Lock_rw.S) = struct
         )
     | Error why ->
         ("unknown (" ^ why ^ ")", None)
+    | exception ((Unix.Unix_error _ | Sys_error _) as e) ->
+        ("unknown (" ^ Printexc.to_string e ^ ")", None)
 
   let refuse t key reason =
     let names, holders = census t key in
     D.warn "%s; holders: %s" (reason_text reason) names ;
     Error {reason; holders}
+
+  (* A system call that fails, as flock(2) may, gives a refusal, as an
+     unusable lock object does *)
+  let refusing t f =
+    try f ()
+    with Unix.Unix_error (e, call, _) ->
+      refuse t host (Unusable (call ^ ": " ^ Unix.error_message e))
 
   (* The creator; a creation follows every boot, so only an adoption is a
      warning *)
@@ -293,9 +302,15 @@ module Make (B : Lock_rw.S) = struct
       )
 
   let take t key mode waiter ~what =
+    (* a check that raises ends the hold first, as acquire does *)
+    let attested h =
+      try B.state h = Lock_rw.Attested
+      with e ->
+        Unixext.raise_with_preserved_backtrace e (fun () -> B.release h)
+    in
     let attempt on_unusable =
       match B.acquire t.backend key mode waiter with
-      | Ok h when B.state h = Lock_rw.Attested ->
+      | Ok h when attested h ->
           Ok h
       | Ok h ->
           let old = inode_text h in
@@ -344,15 +359,18 @@ module Make (B : Lock_rw.S) = struct
       in
       match run ~lock_args with
       | Error `Lock_unsafe ->
-          repair t host (waiter t timeout) ~reason:"the helper found it unsafe"
+          let reason = "the helper found it unsafe" in
+          refusing t (fun () -> repair t host (waiter t timeout) ~reason)
           |> Fun.flip Result.bind (fun () -> outcome (run ~lock_args))
       | (Ok _ | Error `Lock_timeout) as first ->
           outcome first
 
   module Gate = struct
-    let ensure t ~timeout = repair t host (waiter t timeout) ~reason:"ensure"
+    let ensure t ~timeout =
+      refusing t @@ fun () -> repair t host (waiter t timeout) ~reason:"ensure"
 
     let read_key t ~timeout =
+      refusing t @@ fun () ->
       match B.acquire t.backend host Shared (waiter t timeout) with
       | Error `Absent ->
           Ok None
@@ -362,6 +380,7 @@ module Make (B : Lock_rw.S) = struct
           with_held h (fun h -> Ok (Some (key_of_label (B.label h))))
 
     let set_key t ~timeout key =
+      refusing t @@ fun () ->
       let write h =
         B.set_label h (label_of_key key)
         |> Result.fold ~ok:Result.ok ~error:(fun why ->

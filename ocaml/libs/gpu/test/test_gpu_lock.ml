@@ -340,6 +340,47 @@ let key_written (before, key) () =
   check "written, read back" true
     (set before = Ok () && set key = Ok () && read_key_now lock = Ok (Some key))
 
+(* with one descriptor free, a step's check of the lock it took cannot open a
+   file: refused, the step must hold nothing, so the key reads at once after
+   it. Skipped where the open-file limit is too high to fill *)
+let at_the_file_limit step () =
+  let _, lock = world () in
+  check "pending" true (L.Gate.set_key lock ~timeout:(ms 300) L.Pending = Ok ()) ;
+  let null () = Unix.openfile "/dev/null" [O_RDONLY; O_CLOEXEC] 0 in
+  let spare = null () in
+  let rec fill n fds =
+    match null () with
+    | fd when n > 0 ->
+        fill (n - 1) (fd :: fds)
+    | fd ->
+        List.iter Unix.close (spare :: fd :: fds) ;
+        Alcotest.skip ()
+    | exception Unix.(Unix_error (EMFILE, _, _)) ->
+        fds
+  in
+  let fds = fill 65536 [] in
+  Unix.close spare ;
+  let finally () = List.iter Unix.close fds in
+  let refused = Fun.protect ~finally (fun () -> step lock) in
+  Alcotest.(check (pair bool (result (option pass) string)))
+    "refused, naming the open, then the key read at once"
+    (true, Ok (Some L.Pending))
+    (says "unusable: open: " refused, described (read_key_now lock))
+
+(* the steps that refuse there: the key's write and read, an ensure, and the
+   repair after a helper finds the lock unsafe *)
+let file_limit_rows =
+  let row name step = Alcotest.test_case name `Quick (at_the_file_limit step) in
+  let unsafe ~lock_args:_ = Error `Lock_unsafe in
+  [
+    row "the key's write" (fun l -> L.Gate.set_key l ~timeout:(ms 300) L.On)
+  ; row "the key's read" read_key_now
+  ; row "an ensure" (L.Gate.ensure ~timeout:(ms 300))
+  ; row "a helper's repair" (fun l ->
+        L.delegate l (Read card) ~timeout:(ms 300) unsafe
+    )
+  ]
+
 let pci = Xcp_pci.string_of_address card
 
 (* a sysfs in a new world's directory where the count file of the device named
@@ -400,6 +441,7 @@ let () =
           ; ("key pending written over off", key_written (L.Off, L.Pending))
           ]
       )
+    ; ("refused at the open-file limit", file_limit_rows)
     ; ("delegate", delegation_rows)
     ; ("unbind lock", unbind_lock_rows)
     ; ("num_vfs", num_vfs_rows @ [num_vfs_err])

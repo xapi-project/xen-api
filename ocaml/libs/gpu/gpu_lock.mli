@@ -130,9 +130,10 @@ val delegate :
 (** Runs the function, which runs the helper with [lock_args], so that the
     helper takes the lock while this process holds nothing; each run, and the
     repair between them, waits up to [timeout]. If the helper finds the lock
-    object unsafe, it is repaired once and the function runs again. Returns a
-    refusal without running it when not engaged, as a helper given no lock
-    file would run unlocked; a busy refusal is not logged either. *)
+    object unsafe, it is repaired once and the function runs again; a system
+    call that fails in the repair gives a refusal. Returns a refusal without
+    running it when not engaged, as a helper given no lock file would run
+    unlocked; a busy refusal is not logged either. *)
 
 (** The gate key kept in the lock object: what GPU tools may do. A value this
     version does not know reads as [Pending], the most restrictive; every
@@ -140,7 +141,9 @@ val delegate :
 type key = Pending | On | Off
 
 (** The gate: the lock object and its key, which tells GPU tools what
-    they may do. These work whether or not [engaged]. *)
+    they may do. These work whether or not [engaged]. [ensure] and the key's
+    reads and writes give a refusal, not an exception, when a system call
+    fails. *)
 module Gate : sig
   val ensure : t -> timeout:Mtime.Span.t -> (unit, refusal) result
   (** Makes the lock object usable: creates it, takes over one whose creator

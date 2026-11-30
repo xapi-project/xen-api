@@ -2789,7 +2789,7 @@ let release_gpu_lock ~__context =
     in
     gpu_lock_release_steps ~key ~engaged |> List.fold_left run (Ok ())
   in
-  (* a failure to lock a file raises; the host's status is still written *)
+  (* any exception too: the host's status is still written *)
   try release () with e -> Error (Printexc.to_string e)
 
 (* Every evaluation of the desired state takes this lock and writes the reason
