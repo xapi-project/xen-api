@@ -1209,46 +1209,74 @@ functor
           (s_of_vdi vdi) (s_of_vm vm) ;
         Impl.DATA.cancel context ~dbg ~sr ~vdi ~vm ~key
 
+      let no_receiver msg =
+        raise
+          (Storage_interface.Storage_error
+             (Backend_error (Api_errors.internal_error, [msg]))
+          )
+
+      (* Who receives the data written into an attached VDI: its tapdisk, or
+         the backend that mirrors it itself. The backend is asked only when
+         no tapdisk serves the VDI. *)
+      let receiver_of context ~dbg ~sr ~vdi attach_info =
+        match Storage_smapiv1_migrate.tapdisk_of_attach_info attach_info with
+        | Some tapdev ->
+            `Tapdisk tapdev
+        | None when Impl.DATA.mirror_supported context ~dbg ~sr ~vdi ->
+            `Backend
+        | None ->
+            no_receiver "No tapdisk attach info found"
+
       (* tapdisk supports three kind of nbd servers, the old style nbdserver,
          the new style nbd server and a real nbd server. The old and new style nbd servers
          are "special" nbd servers that accept fds passed via SCM_RIGHTS and handle
          connection based on that fd. The real nbd server is a "normal" nbd server
          that accepts nbd connections from nbd clients, and it does not support fd
          passing. *)
-      let get_nbd_server_common context ~dbg ~dp ~sr ~vdi ~vm ~style =
+      let tapdisk_socket ~style tapdev =
+        let minor = Tapctl.get_minor tapdev in
+        let pid = Tapctl.get_tapdisk_pid tapdev in
+        let path =
+          match style with
+          | `newstyle ->
+              Printf.sprintf "/var/run/blktap-control/nbdserver-new%d.%d" pid
+                minor
+          | `oldstyle ->
+              Printf.sprintf "/var/run/blktap-control/nbdserver%d.%d" pid minor
+          | `real ->
+              Printf.sprintf "/var/run/blktap-control/nbd%d.%d" pid minor
+        in
+        debug "%s nbd server path is %s" __FUNCTION__ path ;
+        path
+
+      let import_activate context ~dbg ~dp ~sr ~vdi ~vm =
+        info "%s DATA.import_activate dbg:%s dp:%s sr:%s vdi:%s vm:%s"
+          __FUNCTION__ dbg dp (s_of_sr sr) (s_of_vdi vdi) (s_of_vm vm) ;
+        let attach_info = DP.attach_info context ~dbg:"nbd" ~sr ~vdi ~dp ~vm in
+        match receiver_of context ~dbg ~sr ~vdi attach_info with
+        | `Tapdisk tapdev ->
+            tapdisk_socket ~style:`oldstyle tapdev
+        | `Backend ->
+            Impl.DATA.import_activate context ~dbg ~dp ~sr ~vdi ~vm
+
+      let get_nbd_server context ~dbg ~dp ~sr ~vdi ~vm =
         info "%s DATA.get_nbd_server dbg:%s dp:%s sr:%s vdi:%s vm:%s"
           __FUNCTION__ dbg dp (s_of_sr sr) (s_of_vdi vdi) (s_of_vm vm) ;
         let attach_info = DP.attach_info context ~dbg:"nbd" ~sr ~vdi ~dp ~vm in
-        match Storage_smapiv1_migrate.tapdisk_of_attach_info attach_info with
-        | Some tapdev ->
-            let minor = Tapctl.get_minor tapdev in
-            let pid = Tapctl.get_tapdisk_pid tapdev in
-            let path =
-              match style with
-              | `newstyle ->
-                  Printf.sprintf "/var/run/blktap-control/nbdserver-new%d.%d"
-                    pid minor
-              | `oldstyle ->
-                  Printf.sprintf "/var/run/blktap-control/nbdserver%d.%d" pid
-                    minor
-              | `real ->
-                  Printf.sprintf "/var/run/blktap-control/nbd%d.%d" pid minor
+        match receiver_of context ~dbg ~sr ~vdi attach_info with
+        | `Tapdisk tapdev ->
+            tapdisk_socket ~style:`real tapdev
+        | `Backend -> (
+            let _, _, _, nbds =
+              Storage_interface.implementations_of_backend attach_info
             in
-            debug "%s nbd server path is %s" __FUNCTION__ path ;
-            path
-        | None ->
-            raise
-              (Storage_interface.Storage_error
-                 (Backend_error
-                    (Api_errors.internal_error, ["No tapdisk attach info found"])
-                 )
-              )
-
-      let import_activate context ~dbg ~dp ~sr ~vdi ~vm =
-        get_nbd_server_common context ~dbg ~dp ~sr ~vdi ~vm ~style:`oldstyle
-
-      let get_nbd_server context ~dbg ~dp ~sr ~vdi ~vm =
-        get_nbd_server_common context ~dbg ~dp ~sr ~vdi ~vm ~style:`real
+            match List.find_map Storage_interface.parse_nbd_uri_opt nbds with
+            | Some (path, _export) ->
+                debug "%s nbd server path is %s" __FUNCTION__ path ;
+                path
+            | None ->
+                no_receiver "No NBD server in the attach result"
+          )
 
       module MIRROR = struct
         type context = unit
