@@ -159,6 +159,16 @@ let detach_snapshot_vdi ~dbg ~dp ~sr ~snapshot_vdi ~copy_vm =
     ~finally:(fun () -> Local.VDI.detach dbg dp sr snapshot_vdi copy_vm)
     (fun () -> Local.VDI.deactivate dbg dp sr snapshot_vdi copy_vm)
 
+(* Run [f] on a VDI just created on the destination, which the caller owns
+   only once it is returned: destroy it if [f] fails. *)
+let destroy_on_failure (module Remote : SMAPIv2) ~dbg ~dest_sr vdi f =
+  try f ()
+  with e ->
+    D.error "%s: destroying destination VDI %s, which could not be prepared: %s"
+      __FUNCTION__ (s_of_vdi vdi) (Printexc.to_string e) ;
+    D.log_and_ignore_exn (fun () -> Remote.VDI.destroy dbg dest_sr vdi) ;
+    raise e
+
 let create_destination_snapshot ~dbg ~dest_sr ~dest_url ~verify_dest
     ~dest_vdi_info ~src_content_id =
   let (module Remote) =
@@ -172,7 +182,12 @@ let create_destination_snapshot ~dbg ~dest_sr ~dest_url ~verify_dest
   D.debug "%s propagating src content_id %s onto dest snapshot %s" __FUNCTION__
     src_content_id
     (s_of_vdi dest_snapshot.vdi) ;
-  Remote.VDI.set_content_id dbg dest_sr dest_snapshot.vdi src_content_id ;
+  destroy_on_failure
+    (module Remote)
+    ~dbg ~dest_sr dest_snapshot.vdi
+    (fun () ->
+      Remote.VDI.set_content_id dbg dest_sr dest_snapshot.vdi src_content_id
+    ) ;
   {dest_snapshot with content_id= src_content_id}
 
 let mirror_snapshot_into_existing_dest ~dbg ~task ~sr ~snapshot_vdi_uuid
@@ -285,6 +300,7 @@ let create_destination_vdi (module Remote : SMAPIv2) ~dbg ~dest_sr ~vdi_info
       in
       D.debug "%s cloned VDI %s from base %s" __FUNCTION__ (s_of_vdi clone.vdi)
         (s_of_vdi base) ;
+      destroy_on_failure (module Remote) ~dbg ~dest_sr clone.vdi @@ fun () ->
       (* A clone inherits the base's identity, not [vdi_info]'s. *)
       Remote.VDI.set_name_label dbg dest_sr clone.vdi vdi_info.name_label ;
       Remote.VDI.set_name_description dbg dest_sr clone.vdi
