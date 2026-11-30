@@ -531,6 +531,7 @@ module MIRROR : SMAPIv2_MIRROR = struct
               ; vdi
               ; live_vm
               ; mirror_key= Some mk
+              ; mirror_kind= Some State.Backend_mirror
               }
           in
           State.add mirror_id (State.Send_op alm) ;
@@ -614,6 +615,7 @@ module MIRROR : SMAPIv2_MIRROR = struct
               ; parent_vdi= Vdi.of_string "dummy"
               ; url
               ; verify_dest
+              ; mirror_kind= Some State.Backend_mirror
               }
         ) ;
       remote_mirror
