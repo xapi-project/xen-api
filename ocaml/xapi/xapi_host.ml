@@ -2859,10 +2859,13 @@ let evaluate_gpu_partitioning ~__context ~lock =
          except that hosts behind the pool's newest version hold back their
          start-up GPU sync. The GPUs are read under gpu_partitioning_m, so no
          other evaluation runs meanwhile *)
-      Gpu_partition_helper.(
-        read_cards_at_start ~__context ~host:self
-          ~read_card:(read_card ~run:run_helper ~lock_args:no_lock_args)
-      )
+      let (_ : API.ref_PGPU list) =
+        Gpu_partition_helper.(
+          read_cards_at_start ~__context ~host:self
+            ~read_card:(read_card ~run:run_helper ~lock_args:no_lock_args)
+        )
+      in
+      ()
 
 (* Set once xapi's start step below has run, whether it succeeded or not.
    Before that, no evaluation begins: a call that comes earlier is left to

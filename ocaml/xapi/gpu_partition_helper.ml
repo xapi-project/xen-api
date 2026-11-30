@@ -83,10 +83,12 @@ let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host
   |> List.filter (fun (_, pci) -> pci.API.pCI_driver_name = "nvidia")
 
+(* A GPU whose read waited for the GPU lock in vain was not read: nothing is
+   written for it, and the other GPUs are still read. After a host-wide
+   failure, the GPUs not yet read get its reason without a read; not its mode,
+   which was read on the GPU that failed. Returns the GPUs not read *)
 let read_cards ~__context ~read_card cards =
-  (* After a host-wide failure, the GPUs not yet read get its reason without a
-     read; not its mode, which was read on the GPU that failed *)
-  let read host_wide (self, pci) =
+  let read (host_wide, unread) (self, pci) =
     let bdf = pci.API.pCI_pci_id in
     let answer =
       match host_wide with
@@ -102,44 +104,47 @@ let read_cards ~__context ~read_card cards =
           Unreadable {mode= None; reason= Xapi Helper_crashed}
       )
     in
-    Xapi_pgpu.update_partition_mode ~__context ~self
-      (Gpu_partition_probe.axes answer) ;
-    ( try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self answer
-      with e ->
-        D.log_backtrace e ;
-        D.warn "%s: GPU %s: recording its partitions failed: %s" __FUNCTION__
-          bdf (Printexc.to_string e)
-    ) ;
-    D.info "%s: GPU %s: partition_mode %s%s" __FUNCTION__ bdf
-      (API.partition_mode_to_string
-         (Db.PGPU.get_partition_mode ~__context ~self)
-      )
-      ( match (answer, host_wide) with
-      | Unreadable {reason; _}, None ->
-          ", unreadable: " ^ Gpu_partition_probe.string_of_reason reason
-      | Unreadable {reason; _}, Some _ ->
-          ", not read: " ^ Gpu_partition_probe.string_of_reason reason
-      | (Partitions _ | None_carved _ | Not_applicable), (None | Some _) ->
-          ""
-      ) ;
-    match answer with
-    | Unreadable {reason; _} when Gpu_partition_probe.host_wide reason ->
-        Some reason
-    | Unreadable _ | Partitions _ | None_carved _ | Not_applicable ->
-        host_wide
+    match (answer, host_wide) with
+    | Unreadable {reason= Helper (Known Lock_timeout); _}, None ->
+        D.info "%s: GPU %s: not read, the GPU lock stayed busy" __FUNCTION__ bdf ;
+        (host_wide, self :: unread)
+    | _ ->
+        Xapi_pgpu.update_partition_mode ~__context ~self
+          (Gpu_partition_probe.axes answer) ;
+        ( try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self answer
+          with e ->
+            D.log_backtrace e ;
+            D.warn "%s: GPU %s: recording its partitions failed: %s"
+              __FUNCTION__ bdf (Printexc.to_string e)
+        ) ;
+        D.info "%s: GPU %s: partition_mode %s%s" __FUNCTION__ bdf
+          (API.partition_mode_to_string
+             (Db.PGPU.get_partition_mode ~__context ~self)
+          )
+          ( match (answer, host_wide) with
+          | Unreadable {reason; _}, None ->
+              ", unreadable: " ^ Gpu_partition_probe.string_of_reason reason
+          | Unreadable {reason; _}, Some _ ->
+              ", not read: " ^ Gpu_partition_probe.string_of_reason reason
+          | (Partitions _ | None_carved _ | Not_applicable), (None | Some _) ->
+              ""
+          ) ;
+        let host_wide =
+          match answer with
+          | Unreadable {reason; _} when Gpu_partition_probe.host_wide reason ->
+              Some reason
+          | Unreadable _ | Partitions _ | None_carved _ | Not_applicable ->
+              host_wide
+        in
+        (host_wide, unread)
   in
-  let (_ : Gpu_partition_probe.reason option) =
-    List.fold_left read None cards
-  in
-  ()
+  List.fold_left read (None, []) cards |> snd |> List.rev
 
 let read_cards_at_start ~__context ~host ~read_card =
   let cards = cards_bound_to_nvidia ~__context ~host in
   Db.Host.get_PGPUs ~__context ~self:host
   |> List.iter (fun self ->
-      if List.mem_assoc self cards then
-        Xapi_pgpu.update_partition_mode ~__context ~self [None]
-      else
+      if not (List.mem_assoc self cards) then
         Xapi_pgpu.set_not_checked ~__context ~self
   ) ;
   read_cards ~__context ~read_card cards
