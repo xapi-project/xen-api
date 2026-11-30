@@ -273,6 +273,26 @@ module type SMAPIv2 = sig
 
 module Local : SMAPIv2
 
+val mirror_kind_of_vdi : dbg:string -> sr:sr -> vdi:vdi -> State.mirror_kind
+(** [mirror_kind_of_vdi ~dbg ~sr ~vdi] is the mirror that migrates [vdi]: the
+    backend that serves it, or tapdisk. A SMAPIv3 backend mirrors every VDI it
+    serves, so it is not asked. A SMAPIv1 SR is asked through
+    [DATA.mirror_supported], which answers false without running the SM unless
+    the SR declares VDI_MIRROR_NBD. The answer is the same for every VDI in one
+    disk's snapshot tree: the backend mirror rebuilds a snapshot on the
+    destination copy of its parent, so a tree cannot mix the two. *)
+
+module For_tests : sig
+  val mirror_kind_of_vdi :
+       mirror_supported:(string -> sr -> vdi -> bool)
+    -> dbg:string
+    -> sr:sr
+    -> vdi:vdi
+    -> State.mirror_kind
+  (** [mirror_kind_of_vdi] with the SMAPIv1 answer given by
+      [mirror_supported] instead of [Local.DATA.mirror_supported]. *)
+end
+
 val get_remote_backend : string -> bool -> (module SMAPIv2)
 
 val forget_orphan_dest_vdi :
