@@ -2858,36 +2858,50 @@ let evaluate_gpu_partitioning ~__context ~after_boot =
           ~read_card:(read_card ~run:run_helper ~lock_args:no_lock_args)
       )
 
-let sync_gpu_partitioning ~__context ~after_boot =
-  with_lock gpu_partitioning_m @@ fun () ->
-  evaluate_gpu_partitioning ~__context ~after_boot
+(* Set by xapi's first start after a host boot, and taken by the next
+   evaluation *)
+let after_boot_pending = Atomic.make false
 
-(* An evaluation can wait tens of seconds for the GPU lock's holders; a call
-   that finds one still running changes nothing, and the next start or a
-   repeated call applies the setting *)
-let gpu_partitioning_apply_timeout = Mtime.Span.(5 * s)
+let gpu_partitioning_evaluation =
+  let name = "GPU partitioning evaluation" in
+  At_least_once_more.make_waitable ~lock:gpu_partitioning_m name (fun () ->
+      Server_helpers.exec_with_new_task name (fun __context ->
+          evaluate_gpu_partitioning ~__context
+            ~after_boot:(Atomic.exchange after_boot_pending false)
+      )
+  )
+
+let apply_operation_type = "apply_gpu_partitioning"
 
 let apply_gpu_partitioning_within ~__context ~timeout =
-  let evaluate () = evaluate_gpu_partitioning ~__context ~after_boot:false in
-  match
-    Xapi_stdext_threads.Threadext.mutex_execute_within ~timeout
-      gpu_partitioning_m evaluate
-  with
-  | Some () ->
+  let evaluation = gpu_partitioning_evaluation in
+  let n = At_least_once_more.request evaluation in
+  debug "%s: waits for the evaluation that covers request %d" __FUNCTION__ n ;
+  match At_least_once_more.await ~timeout evaluation n with
+  | At_least_once_more.Finished (Ok ()) ->
       ()
-  | None ->
+  | Finished (Error (e, bt)) ->
+      Printexc.raise_with_backtrace e bt
+  | Not_finished ->
       let self = Helpers.get_localhost ~__context in
+      let task = Ref.string_of Ref.null in
       raise
         Api_errors.(
           Server_error
-            (other_operation_in_progress, ["host"; Ref.string_of self])
+            ( other_operation_in_progress
+            , ["host"; Ref.string_of self; apply_operation_type; task]
+            )
         )
+
+let sync_gpu_partitioning ~__context ~after_boot =
+  if after_boot then Atomic.set after_boot_pending true ;
+  apply_gpu_partitioning_within ~__context ~timeout:None
 
 (* The pool's setting is stored before the coordinator calls each host, so
    the call carries no value: the host re-evaluates from the stored state *)
 let apply_gpu_partitioning ~__context ~host:_ =
   apply_gpu_partitioning_within ~__context
-    ~timeout:gpu_partitioning_apply_timeout
+    ~timeout:(Some !Xapi_globs.gpu_partitioning_apply_timeout)
 
 (* The file is written first, so that the setting holds even if applying it
    now fails. In emergency mode, or before xapi's start has synchronised the
@@ -2895,7 +2909,8 @@ let apply_gpu_partitioning ~__context ~host:_ =
    wait for an unreachable pool coordinator with no time limit, so it is left
    to xapi's start, whose own evaluation comes later and reads the file. A
    coordinator lost later, outside emergency mode, blocks the evaluation as
-   it does every database call of a member *)
+   it does every database call of a member: the call stops waiting at its
+   limit, and the change applies when the evaluation ends *)
 let set_gpu_partitioning_forced ~__context ~timeout forced =
   let file = !Xapi_globs.gpu_partitioning_forced_off_file in
   let value = Gpu.Host_partitioning.forced_token forced in
@@ -2908,14 +2923,14 @@ let set_gpu_partitioning_forced ~__context ~timeout forced =
        has finished its start"
       __FUNCTION__
   else
-    try apply_gpu_partitioning_within ~__context ~timeout with
+    try apply_gpu_partitioning_within ~__context ~timeout:(Some timeout) with
     | Api_errors.Server_error (code, _) as e
       when code = Api_errors.other_operation_in_progress ->
         let fn = __FUNCTION__ in
         Unixext.raise_with_preserved_backtrace e (fun () ->
             info
-              "%s: %s holds %s; it applies at the next xapi start, or when \
-               this command is run again"
+              "%s: %s holds %s; it applies when the evaluation that this call \
+               waited for ends, or at the next xapi start"
               fn file value
         )
     | e ->
@@ -2926,11 +2941,13 @@ let set_gpu_partitioning_forced ~__context ~timeout forced =
           file value (Printexc.to_string e)
 
 let emergency_disable_gpu_partitioning ~__context =
-  set_gpu_partitioning_forced ~__context ~timeout:gpu_partitioning_apply_timeout
+  set_gpu_partitioning_forced ~__context
+    ~timeout:!Xapi_globs.gpu_partitioning_apply_timeout
     Gpu.Host_partitioning.Forced
 
 let emergency_reenable_gpu_partitioning ~__context =
-  set_gpu_partitioning_forced ~__context ~timeout:gpu_partitioning_apply_timeout
+  set_gpu_partitioning_forced ~__context
+    ~timeout:!Xapi_globs.gpu_partitioning_apply_timeout
     Gpu.Host_partitioning.Not_forced
 
 let apply_guest_agent_config ~__context ~host:_ =

@@ -4716,9 +4716,9 @@ let call_apply_gpu_partitioning ~rpc ~session_id ~self:host =
           warn "%s: host %s: %s" fn (Ref.string_of host) (Printexc.to_string e)
       )
 
-(* The value is stored first: a host that does not apply it now, being
-   unreachable or busy, applies it at its next xapi start, or when the setting
-   is set again *)
+(* The value is stored first: a host that does not apply it now applies it at
+   its next xapi start, or when the setting is set again, and a busy one also
+   when the evaluation that its call waited for ends *)
 let set_gpu_partitioning ~__context ~self ~value =
   with_lock set_gpu_partitioning_m (fun () ->
       if Xapi_pgpu.gpu_partitioning_on value then (
