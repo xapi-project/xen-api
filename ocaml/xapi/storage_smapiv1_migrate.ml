@@ -496,6 +496,7 @@ let mirror_pass_fds ~dbg ~dp ~sr ~vdi ~mirror_vm ~live_vm ~mirror_id ~url
       ; vdi
       ; live_vm
       ; mirror_key= None
+      ; mirror_kind= Some State.Tapdisk_mirror
       }
   in
   State.add mirror_id (State.Send_op alm) ;
@@ -748,6 +749,7 @@ module MIRROR : SMAPIv2_MIRROR = struct
               ; mirror_vm= vm
               ; url
               ; verify_dest
+              ; mirror_kind= Some State.Tapdisk_mirror
               }
         ) ;
       let nearest_content_id = Option.map (fun x -> x.content_id) nearest in
