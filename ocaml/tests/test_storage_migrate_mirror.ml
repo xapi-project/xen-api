@@ -22,6 +22,8 @@ let v1_sr = Sr.of_string "smapiv1-sr"
 
 let v3_sr = Sr.of_string "smapiv3-sr"
 
+let v2_sr = Sr.of_string "smapiv2-sr"
+
 let unknown_sr = Sr.of_string "unregistered-sr"
 
 (* The SRs are only asked for their SMAPI version: no call reaches them. *)
@@ -47,12 +49,13 @@ let with_srs f =
   in
   register v1_sr SMAPIv1 ;
   register v3_sr SMAPIv3 ;
+  register v2_sr SMAPIv2 ;
   State.persist_root := Test_common.working_area ;
   State.clear () ;
   Fun.protect
     ~finally:(fun () ->
       State.clear () ;
-      List.iter Storage_mux_reg.unregister [v1_sr; v3_sr]
+      List.iter Storage_mux_reg.unregister [v1_sr; v3_sr; v2_sr]
     )
     f
 
@@ -132,6 +135,96 @@ let test_unregistered_source () =
         )
     )
 
+(* The SMAPIv1 answer comes from [mirror_supported], which records what it
+   was asked. *)
+let test_mirror_kind_of_vdi () =
+  with_srs @@ fun () ->
+  let asked = ref [] in
+  let takes ~answer sr =
+    Storage_migrate_helper.For_tests.mirror_kind_of_vdi
+      ~mirror_supported:(fun dbg sr vdi ->
+        asked := (dbg, Sr.string_of sr, Vdi.string_of vdi) :: !asked ;
+        answer
+      )
+      ~dbg:"dbg" ~sr ~vdi:(Vdi.of_string "vdi")
+    = Storage_migrate_helper.State.Backend_mirror
+  in
+  Alcotest.(check bool) "SMAPIv3 SR" true (takes ~answer:false v3_sr) ;
+  Alcotest.(check (list (triple string string string)))
+    "a SMAPIv3 backend is not asked" [] !asked ;
+  Alcotest.(check bool)
+    "SMAPIv1 SR whose backend mirrors the VDI" true (takes ~answer:true v1_sr) ;
+  Alcotest.(check bool)
+    "SMAPIv1 SR whose backend does not" false
+    (takes ~answer:false v1_sr) ;
+  Alcotest.(check (list (triple string string string)))
+    "a SMAPIv1 backend is asked about the VDI"
+    [("dbg", Sr.string_of v1_sr, "vdi"); ("dbg", Sr.string_of v1_sr, "vdi")]
+    !asked ;
+  Alcotest.check_raises "SMAPIv2 SR"
+    (Failure "unsupported SMAPI version smapiv2") (fun () ->
+      ignore (takes ~answer:true v2_sr)
+  ) ;
+  Alcotest.check_raises "unregistered SR"
+    (Storage_error (No_storage_plugin_for_sr (Sr.string_of unknown_sr)))
+    (fun () -> ignore (takes ~answer:true unknown_sr))
+
+(* assert_migratable on VDIs that take the backend mirror. SMAPIv3 backends
+   are not asked, so no SMAPI call is made. *)
+let refused name f =
+  match f () with
+  | () ->
+      Alcotest.failf "%s: allowed" name
+  | exception Api_errors.Server_error (code, _) ->
+      Alcotest.(check string) name Api_errors.operation_not_allowed code
+
+let test_assert_migratable () =
+  with_srs @@ fun () ->
+  let __context = Test_common.make_test_database () in
+  let sR = Test_common.make_sr ~__context ~uuid:(Sr.string_of v3_sr) () in
+  let vdi ?snapshot_of () =
+    Test_common.make_vdi ~__context ~sR ~location:(Test_common.make_uuid ())
+      ?snapshot_of
+      ~is_a_snapshot:(Option.is_some snapshot_of)
+      ()
+  in
+  let assert_migratable ~active_vdis ~snapshot_vdis () =
+    Storage_smapiv3_migrate.assert_migratable ~__context ~vm_uuid:"vm"
+      ~active_vdis ~snapshot_vdis
+  in
+  let disk = vdi () in
+  let snapshot = vdi ~snapshot_of:disk () in
+  assert_migratable ~active_vdis:[disk] ~snapshot_vdis:[snapshot] () ;
+  let hidden = vdi ~snapshot_of:snapshot () in
+  refused "a VDI-level snapshot of a snapshot"
+    (assert_migratable ~active_vdis:[disk] ~snapshot_vdis:[snapshot]) ;
+  Db.VDI.destroy ~__context ~self:hidden ;
+  let other = vdi () in
+  let other_snapshot = vdi ~snapshot_of:other () in
+  refused "a snapshot whose disk is not migrating"
+    (assert_migratable ~active_vdis:[disk]
+       ~snapshot_vdis:[snapshot; other_snapshot]
+    ) ;
+  Db.VDI.destroy ~__context ~self:other ;
+  refused "a snapshot whose disk is deleted"
+    (assert_migratable ~active_vdis:[disk]
+       ~snapshot_vdis:[snapshot; other_snapshot]
+    )
+
+let test_assert_migratable_unattached () =
+  with_srs @@ fun () ->
+  let __context = Test_common.make_test_database () in
+  let sR = Test_common.make_sr ~__context ~uuid:(Sr.string_of unknown_sr) () in
+  let disk = Test_common.make_vdi ~__context ~sR ~location:"disk" () in
+  match
+    Storage_smapiv3_migrate.assert_migratable ~__context ~vm_uuid:"vm"
+      ~active_vdis:[disk] ~snapshot_vdis:[]
+  with
+  | () ->
+      Alcotest.fail "allowed"
+  | exception Api_errors.Server_error (code, _) ->
+      Alcotest.(check string) "error" Api_errors.sr_not_attached code
+
 let test =
   [
     ("recorded mirror kind", `Quick, test_recorded_mirror_kind)
@@ -139,5 +232,11 @@ let test =
   ; ( "mirror kind of an unregistered source SR"
     , `Quick
     , test_unregistered_source
+    )
+  ; ("mirror kind of a VDI", `Quick, test_mirror_kind_of_vdi)
+  ; ("assert_migratable", `Quick, test_assert_migratable)
+  ; ( "assert_migratable on an SR not attached here"
+    , `Quick
+    , test_assert_migratable_unattached
     )
   ]
