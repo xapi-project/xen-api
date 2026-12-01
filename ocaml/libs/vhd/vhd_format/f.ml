@@ -3127,36 +3127,28 @@ functor
         assert (Footer.sizeof = 512) ;
         assert (Header.sizeof = 1024) ;
 
-        let buf =
-          Memory.alloc (max Footer.sizeof (max Header.sizeof sizeof_bat))
-        in
-        let (_ : Footer.t) = Footer.marshal buf footer in
+        let footer_buf = Memory.alloc Footer.sizeof in
+        let header_buf = Memory.alloc Header.sizeof in
+        let bat_buf = Memory.alloc sizeof_bat in
+        let (_ : Footer.t) = Footer.marshal footer_buf footer in
         coalesce_request None
           (return
              (Cons
-                ( `Sectors (Cstruct.sub buf 0 Footer.sizeof, None)
+                ( `Sectors (footer_buf, None)
                 , fun () ->
-                    let (_ : Header.t) = Header.marshal buf header in
-                    write_sectors (Cstruct.sub buf 0 Header.sizeof) (fun () ->
+                    let (_ : Header.t) = Header.marshal header_buf header in
+                    write_sectors header_buf (fun () ->
                         return
                           (Cons
                              ( `Empty 1L
                              , fun () ->
-                                 BAT.marshal buf bat ;
-                                 write_sectors (Cstruct.sub buf 0 sizeof_bat)
-                                   (fun () ->
-                                     let (_ : Footer.t) =
-                                       Footer.marshal buf footer
-                                     in
+                                 BAT.marshal bat_buf bat ;
+                                 write_sectors bat_buf (fun () ->
                                      batmap (fun () ->
                                          block 0 (fun () ->
                                              return
                                                (Cons
-                                                  ( `Sectors
-                                                      ( Cstruct.sub buf 0
-                                                          Footer.sizeof
-                                                      , None
-                                                      )
+                                                  ( `Sectors (footer_buf, None)
                                                   , fun () -> return End
                                                   )
                                                )
@@ -3315,35 +3307,28 @@ functor
       assert (Footer.sizeof = 512) ;
       assert (Header.sizeof = 1024) ;
 
-      let buf =
-        Memory.alloc (max Footer.sizeof (max Header.sizeof sizeof_bat))
-      in
-      let (_ : Footer.t) = Footer.marshal buf footer in
+      let footer_buf = Memory.alloc Footer.sizeof in
+      let header_buf = Memory.alloc Header.sizeof in
+      let bat_buf = Memory.alloc sizeof_bat in
+      let (_ : Footer.t) = Footer.marshal footer_buf footer in
       coalesce_request None
         (return
            (Cons
-              ( `Sectors (Cstruct.sub buf 0 Footer.sizeof, None)
+              ( `Sectors (footer_buf, None)
               , fun () ->
-                  let (_ : Header.t) = Header.marshal buf header in
-                  write_sectors (Cstruct.sub buf 0 Header.sizeof) (fun () ->
+                  let (_ : Header.t) = Header.marshal header_buf header in
+                  write_sectors header_buf (fun () ->
                       return
                         (Cons
                            ( `Empty 1L
                            , fun () ->
-                               BAT.marshal buf bat ;
-                               write_sectors (Cstruct.sub buf 0 sizeof_bat)
-                                 (fun () ->
-                                   let (_ : Footer.t) =
-                                     Footer.marshal buf footer
-                                   in
+                               BAT.marshal bat_buf bat ;
+                               write_sectors bat_buf (fun () ->
                                    block
                                      (fun () ->
                                        return
                                          (Cons
-                                            ( `Sectors
-                                                ( Cstruct.sub buf 0 Footer.sizeof
-                                                , None
-                                                )
+                                            ( `Sectors (footer_buf, None)
                                             , fun () -> return End
                                             )
                                          )
