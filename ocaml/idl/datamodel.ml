@@ -7762,12 +7762,6 @@ module PGPU = struct
             "The partition profiles that still fit in what is left of this \
              GPU, given how it is currently divided. This is a function of the \
              current division, not of the model of GPU"
-        ; field ~qualifier:DynamicRO ~ty:Int ~lifecycle:[]
-            ~default_value:(Some (VInt 0L)) "partition_layout_generation"
-            "A counter bumped every time the division of this GPU changes. A \
-             reader that recorded the value alongside a reference to a \
-             partition can compare the two to detect that its view of the GPU \
-             is stale"
         ; field ~qualifier:DynamicRO ~ty:Bool ~lifecycle:[]
             ~default_value:(Some (VBool false)) "requires_reset"
             "This GPU has stopped serving work and needs to be reset before it \
@@ -8045,12 +8039,6 @@ module VGPU = struct
             "scheduled_to_be_resident_on_partition"
             "The GPU partition reserved for this VGPU, which becomes its \
              resident_on_partition once the VM is running"
-        ; field ~qualifier:DynamicRO ~ty:Int ~lifecycle:[]
-            ~default_value:(Some (VInt 0L)) "partition_layout_generation"
-            "The partition_layout_generation of the PGPU as it stood when this \
-             VGPU was bound to a partition. A binding whose generation no \
-             longer matches the PGPU's names a piece of silicon that has since \
-             been replaced"
         ]
       ()
 end

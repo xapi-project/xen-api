@@ -68,36 +68,28 @@ let resolution () =
 
 let both = [P.Resident; P.Scheduled]
 
-(* A host with a card divided into one partition, the card at layout
-   generation [generation]. *)
+(* A host with a card divided into one partition. *)
 type card = {
     host: API.ref_host
   ; pgpu: API.ref_PGPU
   ; partition: API.ref_GPU_partition
 }
 
-let make_card ~__context ?(host = Test_common.make_host ~__context ())
-    ?(generation = 3L) () =
-  let pgpu =
-    Test_common.make_pgpu ~__context ~host
-      ~partition_layout_generation:generation ()
-  in
+let make_card ~__context ?(host = Test_common.make_host ~__context ()) () =
+  let pgpu = Test_common.make_pgpu ~__context ~host () in
   let partition = Test_common.make_gpu_partition ~__context ~pGPU:pgpu () in
   {host; pgpu; partition}
 
-(* A VGPU bound to [card]'s partition through [binding] alone, at the card's
-   current generation. *)
-let make_bound ~__context ?(generation = 3L) card binding =
+(* A VGPU bound to [card]'s partition through [binding] alone. *)
+let make_bound ~__context card binding =
   let partition = card.partition in
   match binding with
   | P.Resident ->
       Test_common.make_vgpu ~__context ~resident_on:card.pgpu
-        ~resident_on_partition:partition ~partition_layout_generation:generation
-        ()
+        ~resident_on_partition:partition ()
   | P.Scheduled ->
       Test_common.make_vgpu ~__context ~scheduled_to_be_resident_on:card.pgpu
-        ~scheduled_to_be_resident_on_partition:partition
-        ~partition_layout_generation:generation ()
+        ~scheduled_to_be_resident_on_partition:partition ()
 
 let check_resolves ~__context msg expected ~self binding ~on_host =
   Alcotest.check (resolution ())
@@ -111,8 +103,7 @@ let test_live () =
   List.iter
     (fun binding ->
       let self = make_bound ~__context card binding in
-      check_resolves ~__context
-        "exists, on this host, same generation: the reference holds"
+      check_resolves ~__context "exists, on this host: the reference holds"
         (P.Live card.partition) ~self binding ~on_host:card.host
     )
     both
@@ -182,21 +173,6 @@ let test_wrong_host () =
     )
     both
 
-let test_stale_generation () =
-  let __context = Test_common.make_test_database () in
-  let card = make_card ~__context ~generation:3L () in
-  List.iter
-    (fun binding ->
-      let self = make_bound ~__context ~generation:3L card binding in
-      Db.PGPU.set_partition_layout_generation ~__context ~self:card.pgpu
-        ~value:4L ;
-      check_resolves ~__context "the card was re-divided after binding"
-        P.Stale_generation ~self binding ~on_host:card.host ;
-      Db.PGPU.set_partition_layout_generation ~__context ~self:card.pgpu
-        ~value:3L
-    )
-    both
-
 (* -- clearing destroyed references -------------------------------------- *)
 
 let test_clear_is_scheduled () =
@@ -211,8 +187,7 @@ let test_clear_keeps_the_vgpu () =
   let self =
     Test_common.make_vgpu ~__context ~vM:vm ~resident_on:card.pgpu
       ~resident_on_partition:card.partition
-      ~scheduled_to_be_resident_on_partition:card.partition
-      ~partition_layout_generation:3L ()
+      ~scheduled_to_be_resident_on_partition:card.partition ()
   in
   Db.GPU_partition.destroy ~__context ~self:card.partition ;
   Db_gc_util.gc_VGPU_partition_refs ~__context ;
@@ -235,7 +210,6 @@ let test_clear_leaves_the_rest_alone () =
   let card = make_card ~__context () in
   let elsewhere = Test_common.make_host ~__context () in
   let live = make_bound ~__context card P.Resident in
-  let stale = make_bound ~__context ~generation:2L card P.Resident in
   let unbound = Test_common.make_vgpu ~__context () in
   Db_gc_util.gc_VGPU_partition_refs ~__context ;
   check_resolves ~__context "a live reference is kept" (P.Live card.partition)
@@ -243,13 +217,8 @@ let test_clear_leaves_the_rest_alone () =
   check_resolves ~__context
     "a reference on another host survives, so resume can say why" P.Wrong_host
     ~self:live P.Resident ~on_host:elsewhere ;
-  check_resolves ~__context "a stale reference survives, so resume can say why"
-    P.Stale_generation ~self:stale P.Resident ~on_host:card.host ;
   check_resolves ~__context "an unbound VGPU stays unbound" P.Unbound
-    ~self:unbound P.Resident ~on_host:card.host ;
-  Alcotest.(check int64)
-    "clearing does not touch the recorded generation" 2L
-    (Db.VGPU.get_partition_layout_generation ~__context ~self:stale)
+    ~self:unbound P.Resident ~on_host:card.host
 
 (* One re-division strands every reference on the card, so clearing runs
    over many at once. It must clear exactly the destroyed ones and lose no
@@ -400,15 +369,12 @@ let test_reserve_refuses_another_card () =
   let other = make_card ~__context ~host:reserved.host () in
   let self =
     Test_common.make_vgpu ~__context ~scheduled_to_be_resident_on:reserved.pgpu
-      ~partition_layout_generation:7L ()
+      ()
   in
   P.apply ~__context ~self ~choose:(pick other.partition) Lifecycle.Reserve ;
   check_resolves ~__context
     "a partition on another card than the reservation is not written" P.Unbound
     ~self P.Scheduled ~on_host:reserved.host ;
-  Alcotest.(check int64)
-    "a refused pick records no generation" 7L
-    (Db.VGPU.get_partition_layout_generation ~__context ~self) ;
   (* positive control: the same transition, on the right card *)
   P.apply ~__context ~self ~choose:(pick reserved.partition) Lifecycle.Reserve ;
   check_resolves ~__context "a partition on the reserved card is written"
@@ -425,63 +391,19 @@ let test_reserve_refuses_destroyed () =
   check_resolves ~__context "a destroyed partition is not written" P.Unbound
     ~self P.Scheduled ~on_host:card.host
 
-let test_reserve_records_generation () =
-  let __context = Test_common.make_test_database () in
-  let card = make_card ~__context ~generation:5L () in
-  let self =
-    Test_common.make_vgpu ~__context ~scheduled_to_be_resident_on:card.pgpu ()
-  in
-  P.apply ~__context ~self ~choose:(pick card.partition) Lifecycle.Reserve ;
-  Alcotest.(check int64)
-    "binding records the card's generation" 5L
-    (Db.VGPU.get_partition_layout_generation ~__context ~self) ;
-  check_resolves ~__context "a fresh reservation is live"
-    (P.Live card.partition) ~self P.Scheduled ~on_host:card.host
-
-(* A reservation made stale before it is confirmed must stay stale: Confirm
-   carries the binding over, it does not make a new one. *)
-let test_confirm_keeps_generation () =
-  let __context = Test_common.make_test_database () in
-  let card = make_card ~__context ~generation:5L () in
-  let self =
-    Test_common.make_vgpu ~__context ~scheduled_to_be_resident_on:card.pgpu ()
-  in
-  P.apply ~__context ~self ~choose:(pick card.partition) Lifecycle.Reserve ;
-  Db.PGPU.set_partition_layout_generation ~__context ~self:card.pgpu ~value:6L ;
-  Db.VGPU.set_resident_on ~__context ~self ~value:card.pgpu ;
-  Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self ~value:Ref.null ;
-  P.apply ~__context ~self ~choose:(pick card.partition) Lifecycle.Confirm ;
-  Alcotest.(check int64)
-    "Confirm keeps the generation recorded at Reserve" 5L
-    (Db.VGPU.get_partition_layout_generation ~__context ~self) ;
-  check_resolves ~__context "the promoted reservation is still stale"
-    P.Stale_generation ~self P.Resident ~on_host:card.host
-
-let test_confirm_of_a_new_partition_records_generation () =
-  let __context = Test_common.make_test_database () in
-  let card = make_card ~__context ~generation:9L () in
-  let self = Test_common.make_vgpu ~__context ~resident_on:card.pgpu () in
-  P.apply ~__context ~self ~choose:(pick card.partition) Lifecycle.Confirm ;
-  check_resolves ~__context
-    "confirming a partition that was not reserved is a new binding"
-    (P.Live card.partition) ~self P.Resident ~on_host:card.host
-
 (* -- occupancy ---------------------------------------------------------- *)
 
 let test_occupants () =
   let __context = Test_common.make_test_database () in
-  let card = make_card ~__context ~generation:3L () in
+  let card = make_card ~__context () in
   let running = make_bound ~__context card P.Resident in
   let reserved = make_bound ~__context card P.Scheduled in
-  let _stale = make_bound ~__context ~generation:2L card P.Resident in
   let both_refs =
     Test_common.make_vgpu ~__context ~resident_on_partition:card.partition
-      ~scheduled_to_be_resident_on_partition:card.partition
-      ~partition_layout_generation:3L ()
+      ~scheduled_to_be_resident_on_partition:card.partition ()
   in
   let sorted l = List.sort compare l in
-  Alcotest.check (refs ())
-    "live bindings occupy the partition, once each; a stale one does not"
+  Alcotest.check (refs ()) "live bindings occupy the partition, once each"
     (sorted [running; reserved; both_refs])
     (sorted (P.occupants ~__context ~self:card.partition)) ;
   Db.GPU_partition.destroy ~__context ~self:card.partition ;
@@ -498,7 +420,6 @@ let test =
   ; ("resolve_ref: destroyed partition", `Quick, test_destroyed_partition)
   ; ("resolve_ref: destroyed card", `Quick, test_destroyed_card)
   ; ("resolve_ref: wrong host", `Quick, test_wrong_host)
-  ; ("resolve_ref: stale generation", `Quick, test_stale_generation)
   ; ("clear_destroyed_refs: run by the GC", `Quick, test_clear_is_scheduled)
   ; ( "clear_destroyed_refs: clears the reference, keeps the VGPU"
     , `Quick
@@ -525,12 +446,6 @@ let test =
   ; ( "Reserve: refuses a destroyed partition"
     , `Quick
     , test_reserve_refuses_destroyed
-    )
-  ; ("Reserve: records the generation", `Quick, test_reserve_records_generation)
-  ; ("Confirm: keeps the generation", `Quick, test_confirm_keeps_generation)
-  ; ( "Confirm: a new partition records the generation"
-    , `Quick
-    , test_confirm_of_a_new_partition_records_generation
     )
   ; ("occupants", `Quick, test_occupants)
   ]
