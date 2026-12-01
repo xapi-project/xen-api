@@ -530,7 +530,9 @@ let clone ?snapshot_info_record ?(ignore_vdis = []) disk_op ~__context ~vm
             List.map
               (fun vgpu ->
                 Xapi_vgpu.copy ~__context
-                  ~preserve_compatibility_metadata:is_a_snapshot ~vm:ref vgpu
+                  ~preserve_compatibility_metadata:
+                    (is_a_snapshot || new_power_state = `Suspended)
+                  ~vm:ref vgpu
               )
               vgpus
           in
