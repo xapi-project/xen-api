@@ -418,6 +418,30 @@ let test_sync_gpus_one_version_synced () =
   |> sync_result
   |> Alcotest.(check string) "synced" "synced"
 
+(* What the start's sync leaves in Xapi_pgpu.start_sync, read as text; the
+   value is cleared before and after *)
+let start_sync_after f =
+  let stored () = Atomic.get Xapi_pgpu.start_sync |> Option.map sync_result in
+  Atomic.set Xapi_pgpu.start_sync None ;
+  Fun.protect
+    ~finally:(fun () -> Atomic.set Xapi_pgpu.start_sync None)
+    (fun () ->
+      let (_ : Xapi_pgpu.sync_result) = f () in
+      stored ()
+    )
+
+let test_sync_gpus_start_stores_held_back () =
+  let __context, _, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  start_sync_after (fun () -> Xapi_pgpu.sync_gpus ~__context ())
+  |> Alcotest.(check (option string)) "stored" (Some "held back")
+
+let test_sync_gpus_start_stores_synced () =
+  let __context, _, _ = pool_of_two ~gpu_partitioning:`enabled in
+  Context.set_test_rpc __context (Mock_rpc.rpc __context) ;
+  start_sync_after (fun () -> Xapi_pgpu.sync_gpus ~__context ())
+  |> Alcotest.(check (option string)) "stored" (Some "synced")
+
 (*--- Xapi_pgpu.scan ---*)
 
 (* Gives each sync of the scan [rpc] while [f] runs *)
@@ -685,6 +709,14 @@ let test_sync_held_back =
   ; ( "sync_gpus: hosts at one version, the sync runs"
     , `Quick
     , test_sync_gpus_one_version_synced
+    )
+  ; ( "sync_gpus: a held-back start stores that it was held back"
+    , `Quick
+    , test_sync_gpus_start_stores_held_back
+    )
+  ; ( "sync_gpus: a synced start stores that it synced"
+    , `Quick
+    , test_sync_gpus_start_stores_synced
     )
   ; ( "sync_gpus: held back after a boot, dom0 access is read"
     , `Quick
