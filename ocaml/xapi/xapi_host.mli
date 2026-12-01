@@ -691,23 +691,37 @@ val get_ntp_synchronized : __context:Context.t -> self:API.ref_host -> bool
 val set_servertime :
   __context:Context.t -> self:API.ref_host -> value:Clock.Date.t -> unit
 
+(** How an evaluation of the host ended *)
+type gpu_partitioning_outcome =
+  | Done  (** the host is as wanted, or its GPUs are not read now *)
+  | Held of API.ref_PGPU list
+      (** a leave waits for these GPUs, which may still be divided; empty when
+          no GPU was read *)
+  | Retried of string
+      (** the evaluation failed and is retried in a minute; the cause is made
+          of fixed texts and GPU uuids, never of an exception's text *)
+
+val apply_gpu_partitioning_within :
+  __context:Context.t -> timeout:Mtime.Span.t option -> gpu_partitioning_outcome
+(** Asks for an evaluation, and returns how the latest one that covers the
+    request ended, waiting with no limit if [timeout] is [None]. If none has
+    ended within [timeout], it fails with OTHER_OPERATION_IN_PROGRESS, and that
+    evaluation still applies the setting. [Held] and [Retried] are not raised:
+    each caller words its own answer *)
+
 (* Below exposed only for ease of testing *)
 
 val gpu_partitioning_m : Mutex.t
 (** Held by every evaluation of this host's GPU partitioning *)
 
-val apply_gpu_partitioning_within :
-  __context:Context.t -> timeout:Mtime.Span.t option -> unit
-(** Asks for an evaluation, and waits for one that starts after the call, with
-    no limit if [timeout] is [None]. If none has ended within [timeout], it
-    fails with OTHER_OPERATION_IN_PROGRESS, and that evaluation still applies
-    the setting. Production code calls {!apply_gpu_partitioning} *)
-
 val gpu_partitioning_started : bool Atomic.t
 (** Set by {!write_gpu_partitioning_at_start}; tests set it themselves *)
 
 val sync_gpu_partitioning_on :
-  lock:Gpu_lock.t -> retry:(unit -> unit) -> __context:Context.t -> unit
+     lock:Gpu_lock.t
+  -> retry:(unit -> unit)
+  -> __context:Context.t
+  -> gpu_partitioning_outcome
 (** One evaluation on the given GPU lock, which tests make their own *)
 
 val set_gpu_partitioning_forced :

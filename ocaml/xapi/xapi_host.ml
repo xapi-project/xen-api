@@ -2726,7 +2726,9 @@ let set_gpu_lock_engaged_in_both_daemons ~__context ~timeout engaged =
           ~error:"xenopsd's PCI binds or unbinds did not end in time"
     | exception e ->
         (* any failure to reach xenopsd, too: xapi's change must be undone *)
-        Error (Printexc.to_string e)
+        debug "%s: xenopsd's change raised %s" __FUNCTION__
+          (Printexc.to_string e) ;
+        Error "xenopsd could not be reached"
   in
   let restore why =
     Xapi_pgpu.set_gpu_lock_engaged ~timeout previous
@@ -2789,7 +2791,10 @@ let release_gpu_lock ~__context ~lock =
     gpu_lock_release_steps ~key ~engaged |> List.fold_left run (Ok ())
   in
   (* any exception too: the host's status is still written *)
-  try release () with e -> Error (Printexc.to_string e)
+  try release ()
+  with e ->
+    debug "%s: raised %s" fn (Printexc.to_string e) ;
+    Error "it raised an exception, which the host's log names"
 
 (* Every evaluation of the desired state takes this lock and writes the reason
    before the status, so a client that sees a new status sees its reason. *)
@@ -2816,9 +2821,13 @@ let gpu_partition_helper_available () =
     true
   with Unix.Unix_error _ -> false
 
+(* A value is written only when it differs from the stored one, so that a
+   retry each minute does not write the database or raise events *)
 let write_gpu_partitioning ~__context ~self status reason =
-  Db.Host.set_gpu_partitioning_reason ~__context ~self ~value:reason ;
-  Db.Host.set_gpu_partitioning_status ~__context ~self ~value:status
+  if Db.Host.get_gpu_partitioning_reason ~__context ~self <> reason then
+    Db.Host.set_gpu_partitioning_reason ~__context ~self ~value:reason ;
+  if Db.Host.get_gpu_partitioning_status ~__context ~self <> status then
+    Db.Host.set_gpu_partitioning_status ~__context ~self ~value:status
 
 let gpu_partitioning_wanted ~__context ~self =
   Gpu.Host_partitioning.desired
@@ -2922,11 +2931,15 @@ let evaluation_retried = Log_backoff.create ()
 
 let leave_retried = Log_backoff.create ()
 
-type leave_outcome =
-  | Left
+(** How an evaluation of the host ended *)
+type gpu_partitioning_outcome =
+  | Done  (** the host is as wanted, or its GPUs are not read now *)
   | Held of API.ref_PGPU list
-      (** the GPUs that may still be divided; empty when no GPU was read *)
-  | Retried
+      (** a leave waits for these GPUs, which may still be divided; empty when
+          no GPU was read *)
+  | Retried of string
+      (** the evaluation failed and is retried in a minute; the cause is made
+          of fixed texts and GPU uuids, never of an exception's text *)
 
 (* A host that may hold MIG state leaves only once reads under the GPU lock
    prove every GPU clean and none may still be divided; until then it shows
@@ -2948,7 +2961,7 @@ let leave ~__context ~lock ~retry ~self ~reason ~status
       "%s: the host shows %s: %s; it is retried in a minute" fn
       (API.host_gpu_partitioning_status_to_string status)
       why ;
-    Retried
+    Retried why
   in
   let release () =
     match release_gpu_lock ~__context ~lock with
@@ -2960,7 +2973,7 @@ let leave ~__context ~lock ~retry ~self ~reason ~status
         | `inactive | `entering | `active | `not_reported ->
             ()
         ) ;
-        Left
+        Done
     | Error why ->
         retried ("the GPU lock's release stopped: " ^ why)
   in
@@ -3006,10 +3019,11 @@ let leave ~__context ~lock ~retry ~self ~reason ~status
    exception, which ends the evaluation like any failure *)
 let evaluate_gpu_partitioning ~__context ~lock ~retry =
   let fn = __FUNCTION__ in
-  let retried why =
+  let retried ?(detail = "") why =
     retry () ;
     Log_backoff.log evaluation_retried ~write:(warn "%s")
-      "%s: %s; it is retried in a minute" fn why
+      "%s: %s%s; it is retried in a minute" fn why detail ;
+    Retried why
   in
   try
     let self = Helpers.get_localhost ~__context in
@@ -3040,25 +3054,24 @@ let evaluate_gpu_partitioning ~__context ~lock ~retry =
                 ~read:Gpu_partition_helper.read_cards_at_start
             with
             | Ok [] ->
-                ()
+                Done
             | Ok (_ :: _ as gpus) ->
                 retried
                   ("GPUs not read, the GPU lock stayed busy: "
                   ^ gpu_uuids ~__context gpus
                   )
             | Error why ->
-                info "%s: the GPUs are not read: %s" fn why
+                info "%s: the GPUs are not read: %s" fn why ;
+                Done
           )
       )
     | Error reason ->
         (* first, before the key is read, which can wait or be refused *)
         let status = write_not_wanted ~__context ~self reason in
-        let (_ : leave_outcome) =
-          leave ~__context ~lock ~retry ~self ~reason ~status
-            (read_gpu_lock_state ~lock)
-        in
-        ()
-  with e -> retried ("an unexpected error: " ^ Printexc.to_string e)
+        leave ~__context ~lock ~retry ~self ~reason ~status
+          (read_gpu_lock_state ~lock)
+  with e ->
+    retried ~detail:(": " ^ Printexc.to_string e) "an unexpected error"
 
 (* Set once xapi's start step below has run, whether it succeeded or not.
    Before that, no evaluation begins: a call that comes earlier is left to
@@ -3111,6 +3124,12 @@ let write_gpu_partitioning_at_start ~__context ~after_boot =
    enough that the host reaches its wanted state with no one acting *)
 let gpu_lock_switch_retry_delay = Mtime.Span.(1 * min)
 
+(* How the latest evaluation ended. It is written under the evaluation's run
+   lock, before the waitable publishes the end, and every run that can
+   overwrite it later also covers a caller that reads it, so a caller reads
+   the outcome of a run that covers its request *)
+let gpu_partitioning_outcome = Atomic.make Done
+
 let rec retry_gpu_lock_switch () =
   At_least_once_more.again_after
     (Lazy.force gpu_partitioning_evaluation)
@@ -3124,6 +3143,7 @@ and gpu_partitioning_evaluation =
            Server_helpers.exec_with_new_task name (fun __context ->
                evaluate_gpu_partitioning ~__context ~lock:Xapi_pgpu.gpu_lock
                  ~retry:retry_gpu_lock_switch
+               |> Atomic.set gpu_partitioning_outcome
            )
          else
            info "%s: xapi is still starting; its start applies GPU partitioning"
@@ -3138,13 +3158,34 @@ let sync_gpu_partitioning_on ~lock ~retry ~__context =
 
 let apply_operation_type = "apply_gpu_partitioning"
 
+(* OTHER_OPERATION_IN_PROGRESS, as at the limit, but its operation says that the
+   evaluation failed, and why: no operation is running, and it is retried *)
+let raise_not_applied ~self cause =
+  raise
+    Api_errors.(
+      Server_error
+        ( other_operation_in_progress
+        , [
+            "host"
+          ; Ref.string_of self
+          ; Printf.sprintf "%s, failed: %s" apply_operation_type cause
+          ; Ref.string_of Ref.null
+          ]
+        )
+    )
+
 let apply_gpu_partitioning_within ~__context ~timeout =
   let evaluation = Lazy.force gpu_partitioning_evaluation in
-  let n = At_least_once_more.request evaluation in
+  (* a request that cannot start a thread is served with the next one, which
+     the retry brings *)
+  let n =
+    try At_least_once_more.request evaluation
+    with e -> Unixext.raise_with_preserved_backtrace e retry_gpu_lock_switch
+  in
   debug "%s: waits for the evaluation that covers request %d" __FUNCTION__ n ;
   match At_least_once_more.await ~timeout evaluation n with
   | At_least_once_more.Finished (Ok ()) ->
-      ()
+      Atomic.get gpu_partitioning_outcome
   | Finished (Error (e, bt)) ->
       Printexc.raise_with_backtrace e bt
   | Not_finished ->
@@ -3159,13 +3200,22 @@ let apply_gpu_partitioning_within ~__context ~timeout =
         )
 
 let sync_gpu_partitioning ~__context =
-  apply_gpu_partitioning_within ~__context ~timeout:None
+  let (_ : gpu_partitioning_outcome) =
+    apply_gpu_partitioning_within ~__context ~timeout:None
+  in
+  ()
 
 (* The pool's setting is stored before the coordinator calls each host, so
    the call carries no value: the host re-evaluates from the stored state *)
-let apply_gpu_partitioning ~__context ~host:_ =
-  apply_gpu_partitioning_within ~__context
-    ~timeout:(Some !Xapi_globs.gpu_partitioning_apply_timeout)
+let apply_gpu_partitioning ~__context ~host =
+  match
+    apply_gpu_partitioning_within ~__context
+      ~timeout:(Some !Xapi_globs.gpu_partitioning_apply_timeout)
+  with
+  | Done | Held (_ : API.ref_PGPU list) ->
+      ()
+  | Retried cause ->
+      raise_not_applied ~self:host cause
 
 (* The file is written first, so that the setting holds even if applying it
    now fails. In emergency mode, or before xapi's start step has run, which
@@ -3188,8 +3238,16 @@ let set_gpu_partitioning_forced ~__context ~timeout forced =
        has finished its start"
       __FUNCTION__
   else
-    try apply_gpu_partitioning_within ~__context ~timeout:(Some timeout) with
-    | Api_errors.Server_error (code, _) as e
+    match apply_gpu_partitioning_within ~__context ~timeout:(Some timeout) with
+    | Done | Held (_ : API.ref_PGPU list) ->
+        ()
+    | Retried cause ->
+        info
+          "%s: %s holds %s, but applying it now failed: %s; it is retried in a \
+           minute"
+          __FUNCTION__ file value cause ;
+        raise_not_applied ~self:(Helpers.get_localhost ~__context) cause
+    | exception (Api_errors.Server_error (code, _) as e)
       when code = Api_errors.other_operation_in_progress ->
         let fn = __FUNCTION__ in
         Unixext.raise_with_preserved_backtrace e (fun () ->
@@ -3198,7 +3256,7 @@ let set_gpu_partitioning_forced ~__context ~timeout forced =
                waited for ends, or at the next xapi start"
               fn file value
         )
-    | e ->
+    | exception e ->
         Helpers.internal_error ~log_err:true
           "%s holds %s, but applying it now failed: %s. It applies at the next \
            xapi start, or when this command is run again or the pool's GPU \

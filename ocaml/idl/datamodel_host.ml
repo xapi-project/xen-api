@@ -2127,31 +2127,42 @@ let emergency_reenable_tls_verification =
 let emergency_disable_gpu_partitioning =
   call ~flags:[`Session] ~name:"emergency_disable_gpu_partitioning"
     ~lifecycle:[] ~in_oss_since:None ~params:[]
+    ~errs:Api_errors.[other_operation_in_progress; internal_error]
     ~doc:
       "Force GPU partitioning off on this host only, whatever the pool's \
-       setting, and apply it now. It is kept across restarts, and also if \
-       applying it now fails. In emergency mode, or before xapi's start has \
-       synchronised the pool database, the call only stores the change, which \
-       applies when xapi has finished its start. Otherwise the call waits up \
-       to 120 seconds for the change to be applied; if it is not applied by \
-       then, for example while the pool coordinator cannot be reached, the \
-       call fails with OTHER_OPERATION_IN_PROGRESS, and the change is still \
-       applied later without a new call."
+       setting, and apply it now; a host whose GPUs may still be divided stays \
+       leaving until reads show that none is, or until it reboots, after which \
+       it shows inactive and does not read them. The call then still succeeds, \
+       with gpu_partitioning_status leaving. It is kept across restarts, and \
+       also if applying it now fails. In emergency mode, or while xapi is \
+       still starting, the call only stores the change, which applies when \
+       xapi has finished its start. Otherwise the call waits up to 120 seconds \
+       for the change to be applied; if it is not applied by then, for example \
+       while the pool coordinator cannot be reached, the call fails with \
+       OTHER_OPERATION_IN_PROGRESS, and the change is still applied later \
+       without a new call. If applying it fails, the call fails with \
+       OTHER_OPERATION_IN_PROGRESS and the cause, and the change is retried in \
+       a minute."
     ~allowed_roles:_R_LOCAL_ROOT_ONLY ()
 
 let emergency_reenable_gpu_partitioning =
   call ~flags:[`Session] ~name:"emergency_reenable_gpu_partitioning"
     ~lifecycle:[] ~in_oss_since:None ~params:[]
+    ~errs:Api_errors.[other_operation_in_progress; internal_error]
     ~doc:
       "End a force-off of GPU partitioning on this host only, so that it \
        follows the pool's setting again, and apply it now. It is kept, also if \
-       applying it now fails. In emergency mode, or before xapi's start has \
-       synchronised the pool database, the call only stores the change, which \
-       applies when xapi has finished its start. Otherwise the call waits up \
-       to 120 seconds for the change to be applied; if it is not applied by \
-       then, for example while the pool coordinator cannot be reached, the \
-       call fails with OTHER_OPERATION_IN_PROGRESS, and the change is still \
-       applied later without a new call."
+       applying it now fails. In emergency mode, or while xapi is still \
+       starting, the call only stores the change, which applies when xapi has \
+       finished its start. Otherwise the call waits up to 120 seconds for the \
+       change to be applied; if it is not applied by then, for example while \
+       the pool coordinator cannot be reached, the call fails with \
+       OTHER_OPERATION_IN_PROGRESS, and the change is still applied later \
+       without a new call. If applying it fails, the call fails with \
+       OTHER_OPERATION_IN_PROGRESS and the cause, and the change is retried in \
+       a minute. The call can also succeed before every GPU is read again, for \
+       example when a GPU's read fails: each GPU's partition_mode then shows \
+       what is known of it."
     ~allowed_roles:_R_LOCAL_ROOT_ONLY ()
 
 let apply_updates =

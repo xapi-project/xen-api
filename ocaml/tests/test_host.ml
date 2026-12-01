@@ -426,7 +426,7 @@ let sync_reason ~__context () =
    "" with no GPU. [retry] is what the evaluation calls to ask for a retry *)
 let evaluate_host ?(start_sync = `Synced) ?(wanted = true)
     ?(mode = Some `disabled) ?key ?(engaged = false) ?(exists = false)
-    ?(retry = ignore) ~answer () =
+    ?(retry = ignore) ?(outcome = ref Xapi_host.Done) ~answer () =
   let __context = make_test_database () in
   let self = Helpers.get_localhost ~__context in
   if wanted then
@@ -482,7 +482,8 @@ let evaluate_host ?(start_sync = `Synced) ?(wanted = true)
                 )
               )
               key ;
-            Xapi_host.sync_gpu_partitioning_on ~lock ~retry ~__context
+            outcome :=
+              Xapi_host.sync_gpu_partitioning_on ~lock ~retry ~__context
         )
       )
   in
@@ -521,6 +522,16 @@ let wanted_host_case name expected evaluate =
         (let status, after, calls, key, mode = evaluate () in
          ((status, after), (calls, (key, mode)))
         )
+  )
+
+(* How an evaluation ends: [evaluate] gets the cell that receives the outcome *)
+let outcome_case name expected evaluate =
+  ( name
+  , `Quick
+  , fun () ->
+      let outcome = ref Xapi_host.Done in
+      let (_ : _) = evaluate outcome in
+      Alcotest.(check bool) name true (expected !outcome)
   )
 
 (* How many times [evaluate] asked for a retry, given the function to ask *)
@@ -607,11 +618,34 @@ let test_apply_leg_lock_held () =
   let __context = make_test_database () in
   nvidia_host_reason ~__context (fun () ->
       busy_while_held ~__context (fun () ->
-          Xapi_host.apply_gpu_partitioning_within ~__context
-            ~timeout:(Some Mtime.Span.(20 * ms))
+          let (_ : Xapi_host.gpu_partitioning_outcome) =
+            Xapi_host.apply_gpu_partitioning_within ~__context
+              ~timeout:(Some Mtime.Span.(20 * ms))
+          in
+          ()
       )
   )
   |> Alcotest.(check string) "reason" "pool_disabled"
+
+(* The evaluation fails (its host is gone from the database) and is retried:
+   the call answers the busy error, whose operation says that it failed *)
+let test_apply_leg_evaluation_failed () =
+  let __context = make_test_database () in
+  let self = Helpers.get_localhost ~__context in
+  Db.Host.destroy ~__context ~self ;
+  Alcotest.check_raises "failed"
+    Api_errors.(
+      Server_error
+        ( other_operation_in_progress
+        , [
+            "host"
+          ; Ref.string_of self
+          ; "apply_gpu_partitioning, failed: an unexpected error"
+          ; "OpaqueRef:NULL"
+          ]
+        )
+    )
+    (fun () -> Xapi_host.apply_gpu_partitioning ~__context ~host:self)
 
 (* An evaluation still waits for xenopsd at the call's limit: the busy error
    names no task, as that evaluation's task is not in the database. The
@@ -639,7 +673,10 @@ let test_apply_leg_evaluation_still_running () =
     let running =
       Thread.create
         (fun () ->
-          Xapi_host.sync_gpu_partitioning_on ~lock ~retry:ignore ~__context
+          let (_ : Xapi_host.gpu_partitioning_outcome) =
+            Xapi_host.sync_gpu_partitioning_on ~lock ~retry:ignore ~__context
+          in
+          ()
         )
         ()
     in
@@ -648,8 +685,11 @@ let test_apply_leg_evaluation_still_running () =
       (fun () ->
         let (_ : bool) = eventually (fun () -> status () = `leaving) in
         try
-          Xapi_host.apply_gpu_partitioning_within ~__context
-            ~timeout:(Some Mtime.Span.(1 * s))
+          let (_ : Xapi_host.gpu_partitioning_outcome) =
+            Xapi_host.apply_gpu_partitioning_within ~__context
+              ~timeout:(Some Mtime.Span.(1 * s))
+          in
+          ()
         with e -> raised := Some e
       )
   in
@@ -935,10 +975,54 @@ let gpu_partitioning_tests =
             ~engaged:Xapi_pgpu.gpu_lock_engaged ()
         in
         let retries = ref 0 in
-        Xapi_host.sync_gpu_partitioning_on ~lock
-          ~retry:(fun () -> incr retries)
-          ~__context ;
+        let (_ : Xapi_host.gpu_partitioning_outcome) =
+          Xapi_host.sync_gpu_partitioning_on ~lock
+            ~retry:(fun () -> incr retries)
+            ~__context
+        in
         Alcotest.(check int) "retries" 1 !retries
+    )
+  ; outcome_case "outcome: an entry that reads every GPU is done"
+      (( = ) Xapi_host.Done) (fun outcome ->
+        evaluate_host ~outcome ~answer:(Some true) ()
+    )
+  ; outcome_case
+      "outcome: a failed climb is retried, with a cause that holds no \
+       exception text"
+      (function
+        | Xapi_host.Retried cause ->
+            Astring.String.is_prefix ~affix:"the GPU lock was not engaged" cause
+            && not (Astring.String.is_infix ~affix:"Failure" cause)
+        | Done | Held _ ->
+            false
+        )
+      (fun outcome -> evaluate_host ~outcome ~answer:None ())
+  ; outcome_case "outcome: a leave held by a divided GPU carries the GPU"
+      (function
+        | Xapi_host.Held [_] -> true | Done | Held _ | Retried _ -> false
+        )
+      (fun outcome ->
+        evaluate_host ~wanted:false ~mode:(Some `enabled) ~key:Gpu_lock.On
+          ~engaged:true ~exists:true ~outcome ~answer:(Some false) ()
+      )
+  ; outcome_case
+      "outcome: an evaluation that raises is retried, with a cause that holds \
+       no exception text" (( = ) (Xapi_host.Retried "an unexpected error"))
+      (fun outcome ->
+        let __context = make_test_database () in
+        Db.Host.destroy ~__context ~self:(Helpers.get_localhost ~__context) ;
+        let lock =
+          Gpu_lock.create
+            ~dir:(Test_common.unused_path ())
+            ~engaged:Xapi_pgpu.gpu_lock_engaged ()
+        in
+        outcome :=
+          Xapi_host.sync_gpu_partitioning_on ~lock ~retry:ignore ~__context
+    )
+  ; ( "apply: a failed evaluation answers OTHER_OPERATION_IN_PROGRESS, naming \
+       the failure"
+    , `Quick
+    , test_apply_leg_evaluation_failed
     )
   ; ("apply: the host's evaluation runs", `Quick, test_apply_leg_evaluates)
   ; ( "apply: the GPU keeps its partition_mode, as at a xapi restart"
