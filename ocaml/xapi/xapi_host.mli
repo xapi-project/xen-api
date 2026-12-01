@@ -706,7 +706,8 @@ val apply_gpu_partitioning_within :
 val gpu_partitioning_started : bool Atomic.t
 (** Set by {!write_gpu_partitioning_at_start}; tests set it themselves *)
 
-val sync_gpu_partitioning_on : lock:Gpu_lock.t -> __context:Context.t -> unit
+val sync_gpu_partitioning_on :
+  lock:Gpu_lock.t -> retry:(unit -> unit) -> __context:Context.t -> unit
 (** One evaluation on the given GPU lock, which tests make their own *)
 
 val set_gpu_partitioning_forced :

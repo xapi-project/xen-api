@@ -423,10 +423,10 @@ let sync_reason ~__context () =
    is false. The helper is a program that fails, so a GPU that is read comes
    out unknown. Returns the status, whether xapi takes the lock after,
    xenopsd's calls (xapi's setting at each), the key, and the GPU's mode, or
-   "" with no GPU *)
+   "" with no GPU. [retry] is what the evaluation calls to ask for a retry *)
 let evaluate_host ?(start_sync = `Synced) ?(wanted = true)
-    ?(mode = Some `disabled) ?key ?(engaged = false) ?(exists = false) ~answer
-    () =
+    ?(mode = Some `disabled) ?key ?(engaged = false) ?(exists = false)
+    ?(retry = ignore) ~answer () =
   let __context = make_test_database () in
   let self = Helpers.get_localhost ~__context in
   if wanted then
@@ -482,7 +482,7 @@ let evaluate_host ?(start_sync = `Synced) ?(wanted = true)
                 )
               )
               key ;
-            Xapi_host.sync_gpu_partitioning_on ~lock ~__context
+            Xapi_host.sync_gpu_partitioning_on ~lock ~retry ~__context
         )
       )
   in
@@ -521,6 +521,16 @@ let wanted_host_case name expected evaluate =
         (let status, after, calls, key, mode = evaluate () in
          ((status, after), (calls, (key, mode)))
         )
+  )
+
+(* How many times [evaluate] asked for a retry, given the function to ask *)
+let retry_case name expected evaluate =
+  ( name
+  , `Quick
+  , fun () ->
+      let retries = ref 0 in
+      let (_ : _) = evaluate (fun () -> incr retries) in
+      Alcotest.(check int) name expected !retries
   )
 
 (* Each row: the stored mode of the host's GPU (None: no GPU), the lock's key,
@@ -628,7 +638,9 @@ let test_apply_leg_evaluation_still_running () =
     |> Result.iter_error (fun r -> Alcotest.fail (Gpu_lock.describe r)) ;
     let running =
       Thread.create
-        (fun () -> Xapi_host.sync_gpu_partitioning_on ~lock ~__context)
+        (fun () ->
+          Xapi_host.sync_gpu_partitioning_on ~lock ~retry:ignore ~__context
+        )
         ()
     in
     Fun.protect
@@ -897,6 +909,37 @@ let gpu_partitioning_tests =
       "enter: a GPU is not read while the start's GPU sync was held back"
       (("active", true), ([true], (Some "on", "disabled")))
       (evaluate_host ~start_sync:`Held_back ~answer:(Some true))
+  ; retry_case "enter: a climb that fails asks for a retry" 1 (fun retry ->
+        evaluate_host ~retry ~answer:None ()
+    )
+  ; retry_case "enter: a climb that succeeds asks for no retry" 0 (fun retry ->
+        evaluate_host ~retry ~answer:(Some true) ()
+    )
+  ; retry_case "leave: a release that stops asks for a retry" 1 (fun retry ->
+        evaluate_host ~wanted:false ~mode:None ~key:Gpu_lock.On ~engaged:true
+          ~exists:true ~retry ~answer:(Some true) ()
+    )
+  ; retry_case "leave: a host whose GPU may be divided asks for no retry" 0
+      (fun retry ->
+        evaluate_host ~wanted:false ~mode:(Some `enabled) ~key:Gpu_lock.On
+          ~engaged:true ~exists:true ~retry ~answer:(Some false) ()
+    )
+  ; ( "an evaluation that raises asks for a retry and ends"
+    , `Quick
+    , fun () ->
+        let __context = make_test_database () in
+        Db.Host.destroy ~__context ~self:(Helpers.get_localhost ~__context) ;
+        let lock =
+          Gpu_lock.create
+            ~dir:(Test_common.unused_path ())
+            ~engaged:Xapi_pgpu.gpu_lock_engaged ()
+        in
+        let retries = ref 0 in
+        Xapi_host.sync_gpu_partitioning_on ~lock
+          ~retry:(fun () -> incr retries)
+          ~__context ;
+        Alcotest.(check int) "retries" 1 !retries
+    )
   ; ("apply: the host's evaluation runs", `Quick, test_apply_leg_evaluates)
   ; ( "apply: the GPU keeps its partition_mode, as at a xapi restart"
     , `Quick
