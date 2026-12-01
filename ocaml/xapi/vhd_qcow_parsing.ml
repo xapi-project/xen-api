@@ -66,7 +66,7 @@ let run_tool tool ?(replace_fds = []) ?input_fd ?output_fd ~progress_cb
           | End_of_file ->
               ()
           | e ->
-              warn "unexpected error reading progress from vhd-tool: %s"
+              warn "unexpected error reading progress from %s: %s" log_name
                 (Printexc.to_string e)
         )
         | None ->
@@ -74,7 +74,7 @@ let run_tool tool ?(replace_fds = []) ?input_fd ?output_fd ~progress_cb
         ) ;
         let _, status = waitpid pid in
         if status <> Unix.WEXITED 0 then (
-          error "qcow-tool failed, returning VDI_IO_ERROR" ;
+          error "%s failed, returning VDI_IO_ERROR" log_name ;
           raise
             (Api_errors.Server_error
                (Api_errors.vdi_io_error, ["Device I/O errors"])
@@ -83,10 +83,10 @@ let run_tool tool ?(replace_fds = []) ?input_fd ?output_fd ~progress_cb
     )
   with
   | Success (out, _) ->
-      debug "%s successful export (%s)" tool out
-  | Failure (out, _e) ->
+      debug "%s succeeded (%s)" log_name out
+  | Failure (out, e) ->
       error "%s output: %s" tool out ;
-      raise (Api_errors.Server_error (Api_errors.vdi_io_error, [out]))
+      raise e
 
 let read_json pipe_reader =
   let ic = Unix.in_channel_of_descr pipe_reader in
