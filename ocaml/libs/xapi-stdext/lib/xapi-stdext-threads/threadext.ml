@@ -159,3 +159,51 @@ module ThreadRuntimeContext = struct
   let remove () =
     Ambient_context_thread_local.Thread_local.remove thread_local_storage
 end
+
+module Log_backoff = struct
+  type t = {
+      now: unit -> Mtime.t
+    ; m: M.t
+    ; mutable next: Mtime.t option
+    ; mutable skipped: int
+  }
+
+  let create_with_clock now = {now; m= M.create (); next= None; skipped= 0}
+
+  let create () = create_with_clock Mtime_clock.now
+
+  let interval = Mtime.Span.(1 * hour)
+
+  (* The count of lines skipped since the last one written, or None if this
+     line is to be skipped. The mutex is held only to read the clock and change
+     the two values *)
+  let claim t =
+    Mutex.execute t.m @@ fun () ->
+    let now = t.now () in
+    match t.next with
+    | Some next when Mtime.is_earlier now ~than:next ->
+        t.skipped <- t.skipped + 1 ;
+        None
+    | Some _ | None ->
+        let skipped = t.skipped in
+        t.skipped <- 0 ;
+        t.next <- Mtime.add_span now interval ;
+        Some skipped
+
+  let log t ~write fmt =
+    match claim t with
+    | None ->
+        Printf.ikfprintf (fun () -> ()) () fmt
+    | Some 0 ->
+        Printf.ksprintf write fmt
+    | Some skipped ->
+        Printf.ksprintf
+          (fun line ->
+            write
+              (Printf.sprintf
+                 "%s (similar lines not written since the last one: %d)" line
+                 skipped
+              )
+          )
+          fmt
+end
