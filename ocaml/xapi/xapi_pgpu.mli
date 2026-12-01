@@ -21,8 +21,17 @@ val sync_gpus : __context:Context.t -> unit -> sync_result
 (** Synchronise the PGPU objects in the database with the actual devices
  *  in the local host, unless {!sync_held_back} holds for it. *)
 
+val start_sync : sync_result option Atomic.t
+(** What {!sync_gpus} last returned; [None] before it first runs, as while
+    xapi's start-up GPU sync is switched off *)
+
 val gpu_partitioning_on : API.pool_gpu_partitioning -> bool
 (** Whether a value of the pool's GPU partitioning setting means enabled *)
+
+val gpu_partitioning_enabled : __context:Context.t -> bool
+(** Whether the pool's GPU partitioning setting is enabled. No pool record, a
+    coordinator whose version has no setting, and a value this version does
+    not know, all read as not enabled *)
 
 val assert_gpu_partitioning_can_be_enabled : __context:Context.t -> unit
 (** Raises NOT_SUPPORTED_DURING_UPGRADE while a rolling pool upgrade is marked

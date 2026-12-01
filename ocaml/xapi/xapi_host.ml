@@ -2816,19 +2816,111 @@ let gpu_partition_helper_available () =
     true
   with Unix.Unix_error _ -> false
 
+let write_gpu_partitioning ~__context ~self status reason =
+  Db.Host.set_gpu_partitioning_reason ~__context ~self ~value:reason ;
+  Db.Host.set_gpu_partitioning_status ~__context ~self ~value:status
+
+let gpu_partitioning_wanted ~__context ~self =
+  Gpu.Host_partitioning.desired
+    ~partitionable_gpu:(fun () -> Xapi_pgpu.has_nvidia_gpu ~__context ~host:self)
+    ~forced:gpu_partitioning_forced
+    ~pool_enabled:(fun () -> Xapi_pgpu.gpu_partitioning_enabled ~__context)
+    ~helper_available:gpu_partition_helper_available
+
+(* What the daemons' flags and the lock's key say together; the key is read
+   only when a daemon takes the lock. [Part_way] carries it, as a half release
+   (key off) differs from a half climb (key pending or on) *)
+type gpu_lock_state =
+  | Fully_off  (** neither xapi nor xenopsd takes the lock, whatever the key *)
+  | Part_way of Gpu_lock.key option
+      (** a daemon takes the lock, but not with the key on in both; [None]: no
+          lock object *)
+  | Fully_on  (** the key is on, and both daemons take the lock *)
+
+let read_gpu_lock_state ~lock =
+  let xapi = Xapi_pgpu.gpu_lock_engaged () in
+  let xenopsd = Sys.file_exists !Xapi_globs.gpu_lock_engaged_file in
+  if not (xapi || xenopsd) then
+    Ok Fully_off
+  else
+    Gpu_lock.Gate.read_key lock ~timeout:gpu_lock_engage_timeout
+    |> Result.map (function
+      | Some Gpu_lock.On when xapi && xenopsd ->
+          Fully_on
+      | (None | Some (Gpu_lock.Pending | On | Off)) as key ->
+          Part_way key
+      )
+
+(* The key pending, then [key_pending], then xapi and xenopsd take the lock,
+   then the key on. Callers hold gpu_partitioning_m *)
+let engage_gpu_lock ~__context ~lock ~key_pending =
+  let timeout = gpu_lock_engage_timeout in
+  let ( let* ) = Result.bind in
+  let refused what r = what ^ ": " ^ Gpu_lock.describe r in
+  let* () =
+    Gpu_lock.Gate.set_key lock ~timeout Gpu_lock.Pending
+    |> Result.map_error (refused "the key was not set to pending")
+  in
+  key_pending () ;
+  let* () = set_gpu_lock_engaged_in_both_daemons ~__context ~timeout true in
+  Gpu_lock.Gate.set_key lock ~timeout Gpu_lock.On
+  |> Result.map_error (refused "the key stays pending")
+
+(* Reads the GPUs, each through a helper that takes the GPU lock itself, once
+   this start's GPU sync has refreshed their records, and returns the GPUs not
+   read. Callers hold gpu_partitioning_m, so no other evaluation runs
+   meanwhile *)
+let read_gpus ~__context ~lock ~self ~read =
+  match Atomic.get Xapi_pgpu.start_sync with
+  | Some `Synced ->
+      Ok
+        (read ~__context ~host:self
+           ~read_card:
+             Gpu_partition_helper.(read_card_locked ~lock ~run:run_helper)
+        )
+  | Some `Held_back | None ->
+      Error "this start's GPU sync was held back, or has not run"
+
 (* Callers hold gpu_partitioning_m *)
 let evaluate_gpu_partitioning ~__context ~lock =
   let self = Helpers.get_localhost ~__context in
   let fn = __FUNCTION__ in
-  match
-    Gpu.Host_partitioning.desired
-      ~partitionable_gpu:(fun () ->
-        Xapi_pgpu.has_nvidia_gpu ~__context ~host:self
-      )
-      ~forced:gpu_partitioning_forced
-      ~pool_enabled:(fun () -> false)
-      ~helper_available:gpu_partition_helper_available
-  with
+  match gpu_partitioning_wanted ~__context ~self with
+  | Ok () -> (
+      let entered =
+        match read_gpu_lock_state ~lock with
+        | Ok Fully_on ->
+            Ok ()
+        | Ok (Fully_off | Part_way (_ : Gpu_lock.key option)) ->
+            engage_gpu_lock ~__context ~lock ~key_pending:(fun () ->
+                write_gpu_partitioning ~__context ~self `entering ""
+            )
+            |> Result.map_error (( ^ ) "the GPU lock was not engaged: ")
+        | Error r ->
+            Error
+              ("the GPU lock's key could not be read, so nothing changes: "
+              ^ Gpu_lock.describe r
+              )
+      in
+      match entered with
+      | Error why ->
+          warn "%s: %s" fn why
+      | Ok () -> (
+          write_gpu_partitioning ~__context ~self `active "" ;
+          match
+            read_gpus ~__context ~lock ~self
+              ~read:Gpu_partition_helper.read_cards_at_start
+          with
+          | Ok [] ->
+              ()
+          | Ok (_ :: _ as gpus) ->
+              let uuid self = Db.PGPU.get_uuid ~__context ~self in
+              warn "%s: GPUs not read, the GPU lock stayed busy: %s" fn
+                (String.concat ", " (List.map uuid gpus))
+          | Error why ->
+              info "%s: the GPUs are not read: %s" fn why
+        )
+    )
   | Error reason ->
       let value = Gpu.Host_partitioning.token reason in
       (* A host that may hold MIG state keeps the GPU lock until it has left
@@ -2851,21 +2943,7 @@ let evaluate_gpu_partitioning ~__context ~lock =
       debug "%s: %s (%s)" fn
         (API.host_gpu_partitioning_status_to_string status)
         value ;
-      Db.Host.set_gpu_partitioning_reason ~__context ~self ~value ;
-      Db.Host.set_gpu_partitioning_status ~__context ~self ~value:status
-  | Ok () ->
-      (* Unreachable for now: the pool's GPU partitioning setting is not read
-         here yet, so a pool with it enabled behaves as one with it disabled,
-         except that hosts behind the pool's newest version hold back their
-         start-up GPU sync. The GPUs are read under gpu_partitioning_m, so no
-         other evaluation runs meanwhile *)
-      let (_ : API.ref_PGPU list) =
-        Gpu_partition_helper.(
-          read_cards_at_start ~__context ~host:self
-            ~read_card:(read_card ~run:run_helper ~lock_args:no_lock_args)
-        )
-      in
-      ()
+      write_gpu_partitioning ~__context ~self status value
 
 (* Set once xapi's start step below has run, whether it succeeded or not.
    Before that, no evaluation begins: a call that comes earlier is left to

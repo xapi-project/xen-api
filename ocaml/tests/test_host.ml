@@ -469,13 +469,99 @@ let sync_reason ~__context () =
       Xapi_host.sync_gpu_partitioning ~__context
   )
 
-(* Until the evaluation reads the pool's setting, enabled changes nothing *)
-let test_sync_pool_enabled_still_pool_disabled () =
+(* One evaluation of a host that the pool wants partitioning on, with an NVIDIA
+   GPU stored as not divided, on the test's own GPU lock whose key is [key]
+   before, with xenopsd answering [answer] (None: the call fails). The helper
+   is a program that fails, so a GPU that is read comes out unknown. Returns
+   the status, whether xapi takes the lock after, xenopsd's calls (xapi's
+   setting at each), the key, and the GPU's mode *)
+let evaluate_wanted_host ?(start_sync = `Synced) ?key ?(engaged = false)
+    ?(exists = false) ~answer () =
   let __context = make_test_database () in
+  let self = Helpers.get_localhost ~__context in
   Db.Pool.set_gpu_partitioning ~__context
     ~self:(Helpers.get_pool ~__context)
     ~value:`enabled ;
-  sync_reason ~__context () |> Alcotest.(check string) "reason" "pool_disabled"
+  let pCI =
+    make_pci ~__context ~host:self ~vendor_id:"10de" ~driver_name:"nvidia" ()
+  in
+  let pgpu =
+    make_pgpu ~__context ~pCI ~host:self ~partition_mode:`disabled ()
+  in
+  let lock =
+    Gpu_lock.create
+      ~dir:(Test_common.unused_path ())
+      ~engaged:Xapi_pgpu.gpu_lock_engaged ()
+  in
+  let timeout = Mtime.Span.zero in
+  let calls = ref [] in
+  let xenopsd (_ : Rpc.call) =
+    calls := Xapi_pgpu.gpu_lock_engaged () :: !calls ;
+    match answer with
+    | Some now ->
+        Rpc.success (Rpc.Bool now)
+    | None ->
+        failwith "xenopsd unreachable"
+  in
+  let queues = !Xapi_xenops_queue.queue_override in
+  let helper = !Xapi_globs.gpu_partition_helper in
+  Xapi_xenops_queue.queue_override :=
+    (!Xapi_globs.default_xenopsd, xenopsd) :: queues ;
+  Xapi_globs.gpu_partition_helper := "/bin/false" ;
+  Atomic.set Xapi_pgpu.start_sync (Some start_sync) ;
+  let after =
+    Fun.protect
+      ~finally:(fun () ->
+        Xapi_xenops_queue.queue_override := queues ;
+        Xapi_globs.gpu_partition_helper := helper ;
+        Atomic.set Xapi_pgpu.start_sync None
+      )
+      (fun () ->
+        with_gpu_lock_engaged ~engaged ~exists (fun () ->
+            Option.iter
+              (fun key ->
+                Gpu_lock.Gate.set_key lock ~timeout:Mtime.Span.(5 * s) key
+                |> Result.iter_error (fun r ->
+                    Alcotest.fail (Gpu_lock.describe r)
+                )
+              )
+              key ;
+            Xapi_host.sync_gpu_partitioning_on ~lock ~__context
+        )
+      )
+  in
+  ( API.host_gpu_partitioning_status_to_string
+      (Db.Host.get_gpu_partitioning_status ~__context ~self)
+  , after
+  , List.rev !calls
+  , Result.get_ok (Gpu_lock.Gate.read_key lock ~timeout)
+    |> Option.map (function
+      | Gpu_lock.Pending ->
+          "pending"
+      | On ->
+          "on"
+      | Off ->
+          "off"
+      )
+  , API.partition_mode_to_string
+      (Db.PGPU.get_partition_mode ~__context ~self:pgpu)
+  )
+
+let wanted_host_case name expected evaluate =
+  ( name
+  , `Quick
+  , fun () ->
+      Alcotest.(
+        check
+          (pair (pair string bool)
+             (pair (list bool) (pair (option string) string))
+          )
+      )
+        name expected
+        (let status, after, calls, key, mode = evaluate () in
+         ((status, after), (calls, (key, mode)))
+        )
+  )
 
 let test_apply_leg_evaluates () =
   let __context = make_test_database () in
@@ -802,10 +888,25 @@ let gpu_partitioning_tests =
     , test_set_host_skipped Api_errors.message_method_unknown
     )
   ; ("set: the hosts are called in parallel", `Quick, test_set_hosts_in_parallel)
-  ; ( "sync: the pool's setting enabled, an NVIDIA GPU still reads pool_disabled"
-    , `Quick
-    , test_sync_pool_enabled_still_pool_disabled
-    )
+  ; wanted_host_case
+      "enter: a wanted host takes the lock in both daemons, its key goes on, \
+       it shows active and its GPUs are read"
+      (("active", true), ([true], (Some "on", "unknown")))
+      (evaluate_wanted_host ~answer:(Some true))
+  ; wanted_host_case
+      "enter: xenopsd unreachable leaves the host entering, with the key \
+       pending and xapi's setting as before"
+      (("entering", false), ([true], (Some "pending", "disabled")))
+      (evaluate_wanted_host ~answer:None)
+  ; wanted_host_case "enter: a host whose lock is fully on only reads its GPUs"
+      (("active", true), ([], (Some "on", "unknown")))
+      (evaluate_wanted_host ~key:Gpu_lock.On ~engaged:true ~exists:true
+         ~answer:None
+      )
+  ; wanted_host_case
+      "enter: a GPU is not read while the start's GPU sync was held back"
+      (("active", true), ([true], (Some "on", "disabled")))
+      (evaluate_wanted_host ~start_sync:`Held_back ~answer:(Some true))
   ; ("apply: the host's evaluation runs", `Quick, test_apply_leg_evaluates)
   ; ( "apply: the GPU keeps its partition_mode, as at a xapi restart"
     , `Quick

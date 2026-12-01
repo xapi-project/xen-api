@@ -341,25 +341,31 @@ let update_gpus_m = Mutex.create ()
 
 type sync_result = [`Synced | `Held_back]
 
+let start_sync : sync_result option Atomic.t = Atomic.make None
+
 let sync_gpus ~__context () : sync_result =
   let host = Helpers.get_localhost ~__context in
   let fn = __FUNCTION__ in
   with_lock update_gpus_m @@ fun () ->
+  (* stored under the lock, so that an older sync's result never replaces a
+     newer one's *)
+  let stored result =
+    Atomic.set start_sync (Some result) ;
+    result
+  in
   if sync_held_back ~__context ~host then (
     info
       "%s: held back: this host's versions (%s) are behind the pool's newest \
-       (%s). Its GPU records are not refreshed until a start at the newest \
-       version. If it is not being upgraded: set the pool's gpu-partitioning \
-       to disabled, restart this host's toolstack, then that of a host with \
-       the newest GPU driver"
+       (%s). Its GPU records are not refreshed, nor its GPUs read, until a \
+       start at the newest version: finish this host's upgrade"
       fn
       (versions_of ~__context host)
       (Helpers.Checks.RPU.max_version_in_pool ~__context
       |> Helpers.Checks.versions_string_of
       ) ;
-    `Held_back
+    stored `Held_back
   ) else (
-    update_gpus ~__context ; `Synced
+    update_gpus ~__context ; stored `Synced
   )
 
 let update_group_enabled_VGPU_types ~__context ~self =
