@@ -620,6 +620,19 @@ let test_sync_gpus_held_back_not_after_boot () =
     "held back, the devices read" ("held back", [])
     (sync_result result, !pcis_read)
 
+(* Not held back, the first start after a boot stores the dom0 access that the
+   boot applied: here a change that waited for it *)
+let test_sync_gpus_synced_after_boot_reads () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  Context.set_test_rpc __context (sync_rpc ~during:ignore __context) ;
+  let self = make_gpu ~__context ~host:master ~dom0_access:`disable_on_reboot in
+  let result =
+    at_start ~__context ~after_boot:true ~read:(fun ~__context:_ _ -> true)
+  in
+  Alcotest.(check (pair string string))
+    "synced, the stored value" ("synced", "disabled")
+    (sync_result result, dom0_access ~__context self)
+
 let test_sync_gpus_held_back_after_boot_other_host () =
   let __context, _, other = pool_of_two ~gpu_partitioning:`enabled in
   ahead ~__context other ;
@@ -696,6 +709,10 @@ let test_sync_held_back =
   ; ( "sync_gpus: held back, not after a boot, dom0 access is not read"
     , `Quick
     , test_sync_gpus_held_back_not_after_boot
+    )
+  ; ( "sync_gpus: synced at the first start after a boot, dom0 access is read"
+    , `Quick
+    , test_sync_gpus_synced_after_boot_reads
     )
   ; ( "sync_gpus: held back after a boot, another host's GPU is not read"
     , `Quick
