@@ -7608,10 +7608,16 @@ module PGPU = struct
          so a GPU without a PCI record, such as one added since the toolstack \
          started, is not found until a toolstack restart. Run it on one host \
          at a time: where the hosts' GPU drivers differ, the VGPU type records \
-         they share follow the host synchronised last. A change to the enabled \
-         VGPU types of one of the host's PGPUs made while it runs can be lost. \
-         Calls that arrive while a synchronisation of the host runs share the \
-         next one; a call whose synchronisation has not ended within 2 minutes \
+         they share follow the host synchronised last. If hosts that \
+         synchronise at the same time create one VGPU type twice, the pool \
+         coordinator merges the two records within a few minutes, and running \
+         VMs keep running; a scan that fails meanwhile can be run again. If a \
+         PGPU then supports that VGPU type without enabling it, and no \
+         administrator disabled it on that PGPU, enable it with \
+         PGPU.add_enabled_VGPU_types. A change to the enabled VGPU types of \
+         one of the host's PGPUs made while a scan runs can be lost. Calls \
+         that arrive while a synchronisation of the host runs share the next \
+         one; a call whose synchronisation has not ended within 2 minutes \
          fails, and that synchronisation still runs. While the pool's GPU \
          partitioning is enabled, a host behind the pool's newest version \
          refuses it and changes nothing."
