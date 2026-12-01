@@ -155,8 +155,6 @@ let prototyped_of_field = function
       Some "26.24.0-next"
   | "VGPU_type", "partition_slices" ->
       Some "26.24.0-next"
-  | "VGPU", "partition_layout_generation" ->
-      Some "26.18.0-next"
   | "VGPU", "scheduled_to_be_resident_on_partition" ->
       Some "26.18.0-next"
   | "VGPU", "resident_on_partition" ->
@@ -164,8 +162,6 @@ let prototyped_of_field = function
   | "GPU_group", "is_default_for_model" ->
       Some "26.24.0-next"
   | "PGPU", "requires_reset" ->
-      Some "26.18.0-next"
-  | "PGPU", "partition_layout_generation" ->
       Some "26.18.0-next"
   | "PGPU", "remaining_partition_profiles" ->
       Some "26.18.0-next"

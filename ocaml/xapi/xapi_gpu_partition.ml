@@ -64,11 +64,7 @@ let card_of_binding ~__context ~self = function
   | Scheduled ->
       Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self
 
-type location = {
-    card: API.ref_PGPU
-  ; host: API.ref_host
-  ; generation: int64  (** the card's partition_layout_generation *)
-}
+type location = {card: API.ref_PGPU; host: API.ref_host}
 
 (* Where a partition is. [None] once the partition or its card has been
    destroyed: either can go between two reads, so this does not test validity
@@ -77,16 +73,12 @@ let locate ~__context partition =
   try
     let card = Db.GPU_partition.get_PGPU ~__context ~self:partition in
     let host = Db.PGPU.get_host ~__context ~self:card in
-    let generation =
-      Db.PGPU.get_partition_layout_generation ~__context ~self:card
-    in
-    Some {card; host; generation}
+    Some {card; host}
   with Db_exn.DBCache_NotFound _ -> None
 
 type resolution =
   | Unbound
   | Live of API.ref_GPU_partition
-  | Stale_generation
   | Wrong_host
   | Destroyed
 
@@ -95,8 +87,6 @@ let string_of_resolution = function
       "Unbound"
   | Live partition ->
       Printf.sprintf "Live %s" (Ref.string_of partition)
-  | Stale_generation ->
-      "Stale_generation"
   | Wrong_host ->
       "Wrong_host"
   | Destroyed ->
@@ -112,10 +102,6 @@ let resolve_ref ~__context ~self binding ~on_host =
         Destroyed
     | Some {host; _} when host <> on_host ->
         Wrong_host
-    | Some {generation; _}
-      when generation
-           <> Db.VGPU.get_partition_layout_generation ~__context ~self ->
-        Stale_generation
     | Some _ ->
         Live partition
 
@@ -959,8 +945,7 @@ let assert_partition_present ~__context ~card partition =
 
 (* A pick is admitted when the partition still exists and is on the card the
    VGPU holds at the card level for every reference the transition would set
-   with it. Returns the partition's location so its generation can be
-   recorded. A transition that sets nothing with the pick ignores it. *)
+   with it. A transition that sets nothing with the pick ignores it. *)
 let admit ~__context ~self transition partition =
   let eff = Lifecycle.outcome_of transition ~chosen:(Some partition) in
   if bindings_set eff = [] then
@@ -1002,31 +987,17 @@ let apply_nolock ~__context ~self ?(choose = choose_none) transition =
   let chosen =
     Option.bind (choose ~__context ~self) (fun partition ->
         admit ~__context ~self transition partition
-        |> Option.map (fun location -> (partition, location))
+        |> Option.map (fun _ -> partition)
     )
   in
-  let eff = outcome_of transition ~chosen:(Option.map fst chosen) in
+  let eff = outcome_of transition ~chosen in
   debug "%s: VGPU %s %s -> resident:%s scheduled:%s" __FUNCTION__
     (Ref.string_of self)
     (string_of_transition transition)
     (string_of_action eff.resident)
     (string_of_action eff.scheduled) ;
-  (* Read before writing: whether this is a new binding depends on what the
-     VGPU held before the transition. *)
-  let held =
-    [
-      get_binding ~__context ~self Resident
-    ; get_binding ~__context ~self Scheduled
-    ]
-  in
   apply_ref_action ~__context ~self Resident eff.resident ;
-  apply_ref_action ~__context ~self Scheduled eff.scheduled ;
-  match chosen with
-  | Some (partition, {generation; _})
-    when bindings_set eff <> [] && not (List.mem partition held) ->
-      Db.VGPU.set_partition_layout_generation ~__context ~self ~value:generation
-  | Some _ | None ->
-      ()
+  apply_ref_action ~__context ~self Scheduled eff.scheduled
 
 let apply ~__context ~self ?choose transition =
   Helpers.with_global_lock (fun () ->

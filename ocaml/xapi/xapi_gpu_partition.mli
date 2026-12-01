@@ -56,12 +56,7 @@ val apply :
     on the card the VGPU holds at the card level for the reference being set:
     [scheduled_to_be_resident_on] for a reservation, [resident_on] for a
     confirmation. Any other pick is logged and the transition then behaves as
-    if nothing had been chosen.
-
-    Binding a VGPU to a partition it was not already bound to records the
-    card's [partition_layout_generation] on the VGPU. Promoting a reservation
-    to resident is not a new binding, so the recorded generation is kept and a
-    reservation made stale before it was confirmed stays stale. *)
+    if nothing had been chosen. *)
 
 val set_evaluation_waker : (unit -> unit) -> unit
 (** Registers what {!wake_evaluation_if_leaving} and
@@ -111,31 +106,22 @@ type binding =
   | Resident  (** [resident_on_partition] *)
   | Scheduled  (** [scheduled_to_be_resident_on_partition] *)
 
-type location = {
-    card: API.ref_PGPU
-  ; host: API.ref_host
-  ; generation: int64  (** the card's partition_layout_generation *)
-}
+type location = {card: API.ref_PGPU; host: API.ref_host}
 
 val locate : __context:Context.t -> API.ref_GPU_partition -> location option
-(** The card, host and layout generation of a partition. [None] once the
-    partition or its card has been destroyed: either can go between two reads,
-    so this does not test validity first and then read. *)
+(** The card and host of a partition. [None] once the partition or its card has
+    been destroyed: either can go between two reads, so this does not test
+    validity first and then read. *)
 
 (** What a VGPU's partition reference means now.
 
-    Re-dividing a card destroys partitions, and a host reboot loses the
-    division altogether. The database does not clear a VGPU's reference when
-    the partition it names is destroyed, so a reference can be non-null and
-    still name nothing. A reference is only honoured when the partition still
-    exists, is on the host being asked about, and the card has not been
-    re-divided since the VGPU was bound to it. *)
+    The database does not clear a VGPU's reference when the partition row it
+    names is destroyed, so a reference can be non-null and still name nothing.
+    A reference is only honoured when the partition still exists and is on the
+    host being asked about. *)
 type resolution =
   | Unbound  (** the reference is null: the VGPU holds no partition *)
-  | Live of API.ref_GPU_partition  (** all three conditions hold *)
-  | Stale_generation
-      (** the partition exists on this host, but its card has been re-divided
-          since the VGPU was bound to it, so it may be different hardware *)
+  | Live of API.ref_GPU_partition  (** both conditions hold *)
   | Wrong_host
       (** the partition exists, but on another host than the one asked about,
           as after a VM is resumed or migrated elsewhere *)
@@ -148,15 +134,10 @@ val resolve_ref :
   -> on_host:API.ref_host
   -> resolution
 (** [resolve_ref ~__context ~self binding ~on_host] is what [self]'s [binding]
-    reference means for a VM on [on_host]. The three failure cases are kept
-    apart because each wants a different response: placing a VM treats all of
-    them as no partition and chooses again, resuming one refuses and says
-    which, and counting capacity does not count them as occupied.
-
-    The VGPU stores one layout generation for both references. While a
-    reservation is held on another card than the resident partition, as during
-    a migration, the generation describes the reservation, so the resident
-    reference's generation check compares against the wrong card. *)
+    reference means for a VM on [on_host]. The two failure cases are kept
+    apart because each wants a different response: placing a VM treats both
+    as no partition and chooses again, resuming one refuses and says which,
+    and counting capacity does not count them as occupied. *)
 
 val string_of_binding : binding -> string
 
@@ -166,8 +147,7 @@ val occupants :
   __context:Context.t -> self:API.ref_GPU_partition -> API.ref_VGPU list
 (** [occupants ~__context ~self] is the VGPUs running on or reserved on the
     partition [self] whose reference to it resolves as {!Live} on its host.
-    A VGPU whose binding is stale does not occupy the partition, so counting
-    it would refuse VMs that fit. Empty if [self] no longer exists. *)
+    Empty if [self] no longer exists. *)
 
 (** {2 Destroying a row} *)
 
@@ -451,11 +431,10 @@ val create :
 val clear_destroyed_refs : __context:Context.t -> unit
 (** [clear_destroyed_refs ~__context] sets to null every VGPU reference that
     {!resolve_ref} would call {!Destroyed}, and nothing else. It destroys no
-    VGPU: the VGPU belongs to its VM, and the partition it ran on is gone
-    because the card was re-divided or the host rebooted, not because the VM
-    went away. References that are {!Stale_generation} or {!Wrong_host} are
-    left alone, since resuming a VM must still be able to refuse on them and
-    say why.
+    VGPU: the VGPU belongs to its VM, and the partition it ran on is gone,
+    for example with its card, not because the VM went away. References that
+    are {!Wrong_host} are left alone, since resuming a VM must still be able to
+    refuse on them and say why.
 
     Run by the database garbage collector, which holds the database lock, so
     this takes no other lock. *)
