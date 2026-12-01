@@ -90,6 +90,7 @@ type waitable = {
   ; mutable outcome: (unit, exn * Printexc.raw_backtrace) result
         (** the outcome of that run *)
   ; mutable runner: int option  (** the thread serving the requests, if any *)
+  ; delayed: bool Atomic.t  (** a delayed request is queued *)
 }
 
 let make_waitable ~lock name f =
@@ -102,6 +103,7 @@ let make_waitable ~lock name f =
   ; finished= 0
   ; outcome= Ok ()
   ; runner= None
+  ; delayed= Atomic.make false
   }
 
 (* A run reads the newest request's number once it holds [x.lock], before the
@@ -170,3 +172,20 @@ let await ~timeout x n =
       Finished outcome
   | Error () ->
       Not_finished
+
+let rec again_after x delay =
+  let module Scheduler = Xapi_stdext_threads_scheduler.Scheduler in
+  if Atomic.compare_and_set x.delayed false true then
+    Scheduler.add_to_queue_span (x.name ^ ", delayed") Scheduler.OneShot delay
+      (fun () ->
+        (* first: a request made from now on queues the next one *)
+        Atomic.set x.delayed false ;
+        match request x with
+        | (_ : int) ->
+            ()
+        | exception e ->
+            warn
+              "%s: its delayed run did not start, so it is asked for again: %s"
+              x.name (Printexc.to_string e) ;
+            again_after x delay
+    )
