@@ -1746,6 +1746,8 @@ module VM = struct
     ; has_vendor_device= vm.has_vendor_device
     ; is_uefi
     ; pci_passthrough
+    ; pxe_dhcp_ipv4_allowed= vm.pxe_dhcp_ipv4_allowed
+    ; pxe_dhcp_ipv6_allowed= vm.pxe_dhcp_ipv6_allowed
     }
 
   let xen_platform_of ~vm ~vmextra =
@@ -2793,7 +2795,7 @@ module VM = struct
         false
 
   let fsync fd =
-    try Unixext.fsync fd
+    try Unix.fsync fd
     with Unix.Unix_error (Unix.EIO, _, _) ->
       error "Caught EIO in fsync after suspend; suspend image may be corrupt" ;
       raise (Xenopsd_error IO_error)

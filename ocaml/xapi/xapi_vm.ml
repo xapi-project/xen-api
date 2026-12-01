@@ -582,7 +582,7 @@ let create ~__context ~name_label ~name_description ~power_state ~user_version
     ~snapshot_schedule:_ ~is_vmss_snapshot:_ ~appliance ~start_delay
     ~shutdown_delay ~order ~suspend_SR ~version ~generation_id
     ~hardware_platform_version ~has_vendor_device ~reference_label ~domain_type
-    ~nVRAM : API.ref_VM =
+    ~nVRAM ~pxe_dhcp_ipv4_allowed ~pxe_dhcp_ipv6_allowed : API.ref_VM =
   (* Add random mac_seed if there isn't one specified already *)
   let other_config =
     let gen_mac_seed () = Uuidx.to_string (Uuidx.make ()) in
@@ -591,6 +591,14 @@ let create ~__context ~name_label ~name_description ~power_state ~user_version
     else
       other_config
   in
+  Xapi_vm_helpers.assert_protected_map_keys_allowed ~__context
+    ~field_name:"other_config" ~value:other_config ;
+  Xapi_vm_helpers.assert_protected_map_keys_allowed ~__context
+    ~field_name:"platform" ~value:platform ;
+  Xapi_vm_helpers.assert_protected_field_allowed ~__context
+    ~field_name:"ha_restart_priority" ~is_default:(ha_restart_priority = "") ;
+  Xapi_vm_helpers.assert_protected_field_allowed ~__context
+    ~field_name:"appliance" ~is_default:(appliance = Ref.null) ;
   (* NB apart from the above, parameter validation is delayed until VM.start *)
   let uuid = Uuidx.make () in
   let vm_ref = Ref.make () in
@@ -689,7 +697,8 @@ let create ~__context ~name_label ~name_description ~power_state ~user_version
     ~has_vendor_device ~requires_reboot:false ~reference_label ~domain_type
     ~pending_guidances:[] ~recommended_guidances:[]
     ~pending_guidances_recommended:[] ~pending_guidances_full:[]
-    ~secureboot_certificates_state:`ok ;
+    ~secureboot_certificates_state:`ok ~pxe_dhcp_ipv4_allowed
+    ~pxe_dhcp_ipv6_allowed ;
   (* Inspect the NVRAM supplied at creation time and record whether its Secure
      Boot certificates are due to expire. If the pool has opted in to automatic
      Secure Boot certificate updates and an update is available, schedule it on
