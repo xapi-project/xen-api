@@ -2881,6 +2881,116 @@ let read_gpus ~__context ~lock ~self ~read =
   | Some `Held_back | None ->
       Error "this start's GPU sync was held back, or has not run"
 
+let gpu_uuids ~__context gpus =
+  String.concat ", "
+    (List.map (fun self -> Db.PGPU.get_uuid ~__context ~self) gpus)
+
+(* The GPUs that may still be divided, or whose state is not known *)
+let gpus_that_may_be_divided ~__context ~self =
+  let may_be_divided gpu =
+    match Db.PGPU.get_partition_mode ~__context ~self:gpu with
+    | #Gpu.Partition_mode.division_evidence | `unknown ->
+        true
+    | `not_supported | `disabled | `not_checked | `not_in_use ->
+        false
+  in
+  List.filter may_be_divided (Db.Host.get_PGPUs ~__context ~self)
+
+(* leaving while either daemon takes the GPU lock, which a host that may hold
+   MIG state keeps until reads prove its GPUs clean; otherwise inactive *)
+let not_wanted_status () =
+  if gpu_lock_engaged_in_either_daemon () then
+    `leaving
+  else
+    `inactive
+
+(* Writes the status and the reason, and returns the status *)
+let write_not_wanted ~__context ~self reason =
+  let status = not_wanted_status () in
+  let value = Gpu.Host_partitioning.token reason in
+  debug "%s: %s (%s)" __FUNCTION__
+    (API.host_gpu_partitioning_status_to_string status)
+    value ;
+  write_gpu_partitioning ~__context ~self status value ;
+  status
+
+type leave_outcome =
+  | Left
+  | Held of API.ref_PGPU list
+      (** the GPUs that may still be divided; empty when no GPU was read *)
+  | Retried
+
+(* A host that may hold MIG state leaves only once reads under the GPU lock
+   prove every GPU clean and none may still be divided; until then it shows
+   leaving and keeps the lock. A key off was turned off by a leave whose reads
+   proved this, so only the rest of its release is left. A key still pending or
+   on is first brought on, as an entry does. [status] is what the evaluation
+   wrote before: inactive is written only after leaving. Callers hold
+   gpu_partitioning_m *)
+let leave ~__context ~lock ~self ~reason ~status
+    (state : (gpu_lock_state, Gpu_lock.refusal) Stdlib.result) =
+  let fn = __FUNCTION__ in
+  let held why gpus =
+    info "%s: the host shows leaving: %s" fn why ;
+    Held gpus
+  in
+  let retried why =
+    warn "%s: the host shows %s: %s" fn
+      (API.host_gpu_partitioning_status_to_string status)
+      why ;
+    Retried
+  in
+  let release () =
+    match release_gpu_lock ~__context ~lock with
+    | Ok () ->
+        ( match status with
+        | `leaving ->
+            write_gpu_partitioning ~__context ~self `inactive
+              (Gpu.Host_partitioning.token reason)
+        | `inactive | `entering | `active | `not_reported ->
+            ()
+        ) ;
+        Left
+    | Error why ->
+        retried ("the GPU lock's release stopped: " ^ why)
+  in
+  let read_then_release () =
+    match
+      read_gpus ~__context ~lock ~self
+        ~read:Gpu_partition_helper.read_cards_of_host
+    with
+    | Error why ->
+        held ("the GPUs are not read: " ^ why) []
+    | Ok not_read -> (
+      match (not_read, gpus_that_may_be_divided ~__context ~self) with
+      | (_ :: _ as gpus), (_ : API.ref_PGPU list) ->
+          retried
+            ("GPUs not read, the GPU lock stayed busy: "
+            ^ gpu_uuids ~__context gpus
+            )
+      | [], [] ->
+          release ()
+      | [], (_ :: _ as gpus) ->
+          held
+            ("GPUs that may still be divided: " ^ gpu_uuids ~__context gpus)
+            gpus
+    )
+  in
+  match state with
+  | Error r ->
+      retried ("the GPU lock's key could not be read: " ^ Gpu_lock.describe r)
+  | Ok (Fully_off | Part_way (Some Gpu_lock.Off)) ->
+      release ()
+  | Ok Fully_on ->
+      read_then_release ()
+  | Ok (Part_way (None | Some (Pending | On))) -> (
+    match engage_gpu_lock ~__context ~lock ~key_pending:Fun.id with
+    | Ok () ->
+        read_then_release ()
+    | Error why ->
+        retried why
+  )
+
 (* Callers hold gpu_partitioning_m *)
 let evaluate_gpu_partitioning ~__context ~lock =
   let self = Helpers.get_localhost ~__context in
@@ -2914,50 +3024,65 @@ let evaluate_gpu_partitioning ~__context ~lock =
           | Ok [] ->
               ()
           | Ok (_ :: _ as gpus) ->
-              let uuid self = Db.PGPU.get_uuid ~__context ~self in
               warn "%s: GPUs not read, the GPU lock stayed busy: %s" fn
-                (String.concat ", " (List.map uuid gpus))
+                (gpu_uuids ~__context gpus)
           | Error why ->
               info "%s: the GPUs are not read: %s" fn why
         )
     )
   | Error reason ->
-      let value = Gpu.Host_partitioning.token reason in
-      (* A host that may hold MIG state keeps the GPU lock until it has left
-         partitioning; any other host releases it. *)
-      let status =
-        match Db.Host.get_gpu_partitioning_status ~__context ~self with
-        | `entering | `active | `leaving ->
-            `leaving
-        | `not_reported | `inactive ->
-            release_gpu_lock ~__context ~lock
-            |> Result.iter_error
-                 (warn
-                    "%s: the GPU lock's release stopped: %s; setting the \
-                     pool's GPU partitioning again, or a toolstack restart, \
-                     retries it"
-                    fn
-                 ) ;
-            `inactive
+      (* first, before the key is read, which can wait or be refused *)
+      let status = write_not_wanted ~__context ~self reason in
+      let (_ : leave_outcome) =
+        leave ~__context ~lock ~self ~reason ~status (read_gpu_lock_state ~lock)
       in
-      debug "%s: %s (%s)" fn
-        (API.host_gpu_partitioning_status_to_string status)
-        value ;
-      write_gpu_partitioning ~__context ~self status value
+      ()
 
 (* Set once xapi's start step below has run, whether it succeeded or not.
    Before that, no evaluation begins: a call that comes earlier is left to
    xapi's start, whose own evaluation runs after the step *)
 let gpu_partitioning_started = Atomic.make false
 
-(* Takes no lock and never waits. After a boot, the partition modes read before
-   it may no longer hold *)
+(* Writes what needs no GPU lock; takes no lock and never waits. After a boot,
+   the partition modes read before it may no longer hold, and a host that is
+   not wanted rests inactive, unless a daemon still takes the GPU lock *)
 let write_gpu_partitioning_at_start ~__context ~after_boot =
   Fun.protect ~finally:(fun () -> Atomic.set gpu_partitioning_started true)
   @@ fun () ->
-  if after_boot then
-    Xapi_pgpu.partitioning_ended ~__context
-      ~host:(Helpers.get_localhost ~__context)
+  let self = Helpers.get_localhost ~__context in
+  let mark () =
+    if after_boot then Xapi_pgpu.partitioning_ended ~__context ~host:self
+  in
+  match gpu_partitioning_wanted ~__context ~self with
+  | Ok () ->
+      mark ()
+  | Error reason -> (
+      (* taken before the mark changes them *)
+      let may_be_divided =
+        if after_boot then
+          gpus_that_may_be_divided ~__context ~self
+        else
+          []
+      in
+      mark () ;
+      match (after_boot, write_not_wanted ~__context ~self reason) with
+      | true, `inactive -> (
+        match may_be_divided with
+        | [] ->
+            ()
+        | _ :: _ as gpus ->
+            info
+              "%s: GPU partitioning is not wanted on this host (%s), and after \
+               its boot no daemon takes its GPU lock, so its GPUs are not \
+               read; these may still be divided: %s"
+              __FUNCTION__
+              (Gpu.Host_partitioning.token reason)
+              (gpu_uuids ~__context gpus)
+      )
+      | true, (`leaving | `entering | `active | `not_reported)
+      | false, (`inactive | `leaving | `entering | `active | `not_reported) ->
+          ()
+    )
 
 let gpu_partitioning_evaluation =
   let name = "GPU partitioning evaluation" in

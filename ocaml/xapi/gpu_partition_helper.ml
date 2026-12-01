@@ -140,6 +140,11 @@ let read_cards ~__context ~read_card cards =
   in
   List.fold_left read (None, []) cards |> snd |> List.rev
 
+(* Writes nothing before the reads, so that a leaving host's GPUs that reads
+   proved clean stay so *)
+let read_cards_of_host ~__context ~host ~read_card =
+  read_cards ~__context ~read_card (cards_bound_to_nvidia ~__context ~host)
+
 let read_cards_at_start ~__context ~host ~read_card =
   let cards = cards_bound_to_nvidia ~__context ~host in
   Db.Host.get_PGPUs ~__context ~self:host

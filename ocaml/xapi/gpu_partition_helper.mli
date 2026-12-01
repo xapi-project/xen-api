@@ -40,6 +40,13 @@ val read_card_locked :
     through {!read_cards_at_start} then finds the GPU unreadable, as when the
     helper crashes. *)
 
+val read_cards_of_host :
+     __context:Context.t
+  -> host:API.ref_host
+  -> read_card:(string -> Gpu_partition_probe.reply)
+  -> API.ref_PGPU list
+(** As {!read_cards_at_start}, with no write before the reads *)
+
 val read_cards_at_start :
      __context:Context.t
   -> host:API.ref_host

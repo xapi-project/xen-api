@@ -191,58 +191,6 @@ let no_host_gpu_lock () =
   | Ok (Some (Gpu_lock.Pending | On | Off)) | Error (_ : Gpu_lock.refusal) ->
       Alcotest.fail "needs a machine without a host GPU lock object"
 
-(* Each row: the stored status, whether xapi takes the GPU lock before and
-   xenopsd's engaged file exists, and xenopsd's answer to "stop taking it"
-   (None: the call fails); then whether xapi takes the lock, whether xapi
-   took it at each call to xenopsd, and the status written. *)
-let release_or_leave
-    (name, status, before, exists, answer, engaged, asked, written) =
-  let test () =
-    no_host_gpu_lock () ;
-    let __context = make_test_database () in
-    let self = Helpers.get_localhost ~__context in
-    (* a host stored as partitioning may hold MIG state: its NVIDIA GPU is
-       divided into partitions *)
-    ( match status with
-    | `entering | `active | `leaving ->
-        let pCI = make_pci ~__context ~host:self ~vendor_id:"10de" () in
-        let pgpu = make_pgpu ~__context ~pCI ~host:self () in
-        Db.PGPU.set_partition_mode ~__context ~self:pgpu ~value:`enabled
-    | `not_reported | `inactive ->
-        ()
-    ) ;
-    let calls = ref [] in
-    let xenopsd (_ : Rpc.call) =
-      calls := Xapi_pgpu.gpu_lock_engaged () :: !calls ;
-      match answer with
-      | Some now ->
-          Rpc.success (Rpc.Bool now)
-      | None ->
-          failwith "xenopsd unreachable"
-    in
-    let queues = !Xapi_xenops_queue.queue_override in
-    Db.Host.set_gpu_partitioning_status ~__context ~self ~value:status ;
-    Xapi_xenops_queue.queue_override :=
-      (!Xapi_globs.default_xenopsd, xenopsd) :: queues ;
-    let after =
-      Fun.protect
-        ~finally:(fun () -> Xapi_xenops_queue.queue_override := queues)
-        (fun () ->
-          with_gpu_lock_engaged ~engaged:before ~exists (fun () ->
-              Xapi_host.sync_gpu_partitioning ~__context
-          )
-        )
-    in
-    Alcotest.(check (triple bool (list bool) string))
-      name (engaged, asked, written)
-      ( after
-      , List.rev !calls
-      , API.host_gpu_partitioning_status_to_string
-          (Db.Host.get_gpu_partitioning_status ~__context ~self)
-      )
-  in
-  (name, `Quick, test)
-
 (* The pool's GPU partitioning setting and each host's call to apply it *)
 
 let gpu_partitioning ~__context =
@@ -469,24 +417,32 @@ let sync_reason ~__context () =
       Xapi_host.sync_gpu_partitioning ~__context
   )
 
-(* One evaluation of a host that the pool wants partitioning on, with an NVIDIA
-   GPU stored as not divided, on the test's own GPU lock whose key is [key]
-   before, with xenopsd answering [answer] (None: the call fails). The helper
-   is a program that fails, so a GPU that is read comes out unknown. Returns
-   the status, whether xapi takes the lock after, xenopsd's calls (xapi's
-   setting at each), the key, and the GPU's mode *)
-let evaluate_wanted_host ?(start_sync = `Synced) ?key ?(engaged = false)
-    ?(exists = false) ~answer () =
+(* One evaluation of a host with an NVIDIA GPU stored as [mode] (None: no GPU),
+   on the test's own GPU lock whose key is [key] before, with xenopsd answering
+   [answer] (None: the call fails). The pool wants partitioning unless [wanted]
+   is false. The helper is a program that fails, so a GPU that is read comes
+   out unknown. Returns the status, whether xapi takes the lock after,
+   xenopsd's calls (xapi's setting at each), the key, and the GPU's mode, or
+   "" with no GPU *)
+let evaluate_host ?(start_sync = `Synced) ?(wanted = true)
+    ?(mode = Some `disabled) ?key ?(engaged = false) ?(exists = false) ~answer
+    () =
   let __context = make_test_database () in
   let self = Helpers.get_localhost ~__context in
-  Db.Pool.set_gpu_partitioning ~__context
-    ~self:(Helpers.get_pool ~__context)
-    ~value:`enabled ;
-  let pCI =
-    make_pci ~__context ~host:self ~vendor_id:"10de" ~driver_name:"nvidia" ()
-  in
+  if wanted then
+    Db.Pool.set_gpu_partitioning ~__context
+      ~self:(Helpers.get_pool ~__context)
+      ~value:`enabled ;
   let pgpu =
-    make_pgpu ~__context ~pCI ~host:self ~partition_mode:`disabled ()
+    Option.map
+      (fun partition_mode ->
+        let pCI =
+          make_pci ~__context ~host:self ~vendor_id:"10de" ~driver_name:"nvidia"
+            ()
+        in
+        make_pgpu ~__context ~pCI ~host:self ~partition_mode ()
+      )
+      mode
   in
   let lock =
     Gpu_lock.create
@@ -543,8 +499,12 @@ let evaluate_wanted_host ?(start_sync = `Synced) ?key ?(engaged = false)
       | Off ->
           "off"
       )
-  , API.partition_mode_to_string
-      (Db.PGPU.get_partition_mode ~__context ~self:pgpu)
+  , Option.fold ~none:""
+      ~some:(fun self ->
+        API.partition_mode_to_string
+          (Db.PGPU.get_partition_mode ~__context ~self)
+      )
+      pgpu
   )
 
 let wanted_host_case name expected evaluate =
@@ -561,6 +521,26 @@ let wanted_host_case name expected evaluate =
         (let status, after, calls, key, mode = evaluate () in
          ((status, after), (calls, (key, mode)))
         )
+  )
+
+(* Each row: the stored mode of the host's GPU (None: no GPU), the lock's key,
+   whether xapi takes the GPU lock before and xenopsd's engaged file exists,
+   and xenopsd's answer to "stop taking it" (None: the call fails); then
+   whether xapi takes the lock, whether xapi took it at each call to xenopsd,
+   and the status written, for a host that the pool does not want
+   partitioning on. *)
+let release_or_leave
+    (name, mode, key, before, exists, answer, engaged, asked, written) =
+  evaluate_host ~wanted:false ~mode ?key ~engaged:before ~exists ~answer
+  |> fun evaluate ->
+  ( name
+  , `Quick
+  , fun () ->
+      let status, after, calls, (_ : string option), (_ : string) =
+        evaluate ()
+      in
+      Alcotest.(check (triple bool (list bool) string))
+        name (engaged, asked, written) (after, calls, status)
   )
 
 let test_apply_leg_evaluates () =
@@ -624,9 +604,10 @@ let test_apply_leg_lock_held () =
   |> Alcotest.(check string) "reason" "pool_disabled"
 
 (* An evaluation still waits for xenopsd at the call's limit: the busy error
-   names no task, as that evaluation's task is not in the database *)
+   names no task, as that evaluation's task is not in the database. The
+   running evaluation is one on the test's own GPU lock, whose key is off, so
+   that it goes straight to the release *)
 let test_apply_leg_evaluation_still_running () =
-  no_host_gpu_lock () ;
   let module Delay = Xapi_stdext_threads.Threadext.Delay in
   let __context = make_test_database () in
   let self = Helpers.get_localhost ~__context in
@@ -635,19 +616,30 @@ let test_apply_leg_evaluation_still_running () =
     let (_ : bool) = Delay.wait release 5. in
     Rpc.success (Rpc.Bool false)
   in
+  let lock =
+    Gpu_lock.create
+      ~dir:(Test_common.unused_path ())
+      ~engaged:Xapi_pgpu.gpu_lock_engaged ()
+  in
   let raised = ref None in
+  let status () = Db.Host.get_gpu_partitioning_status ~__context ~self in
   let call () =
+    Gpu_lock.Gate.set_key lock ~timeout:Mtime.Span.(5 * s) Gpu_lock.Off
+    |> Result.iter_error (fun r -> Alcotest.fail (Gpu_lock.describe r)) ;
+    let running =
+      Thread.create
+        (fun () -> Xapi_host.sync_gpu_partitioning_on ~lock ~__context)
+        ()
+    in
     Fun.protect
-      ~finally:(fun () -> Delay.signal release)
+      ~finally:(fun () -> Delay.signal release ; Thread.join running)
       (fun () ->
+        let (_ : bool) = eventually (fun () -> status () = `leaving) in
         try
           Xapi_host.apply_gpu_partitioning_within ~__context
             ~timeout:(Some Mtime.Span.(1 * s))
         with e -> raised := Some e
-      ) ;
-    let status () = Db.Host.get_gpu_partitioning_status ~__context ~self in
-    let (_ : bool) = eventually (fun () -> status () <> `not_reported) in
-    ()
+      )
   in
   let queues = !Xapi_xenops_queue.queue_override in
   Xapi_xenops_queue.queue_override :=
@@ -892,21 +884,19 @@ let gpu_partitioning_tests =
       "enter: a wanted host takes the lock in both daemons, its key goes on, \
        it shows active and its GPUs are read"
       (("active", true), ([true], (Some "on", "unknown")))
-      (evaluate_wanted_host ~answer:(Some true))
+      (evaluate_host ~answer:(Some true))
   ; wanted_host_case
       "enter: xenopsd unreachable leaves the host entering, with the key \
        pending and xapi's setting as before"
       (("entering", false), ([true], (Some "pending", "disabled")))
-      (evaluate_wanted_host ~answer:None)
+      (evaluate_host ~answer:None)
   ; wanted_host_case "enter: a host whose lock is fully on only reads its GPUs"
       (("active", true), ([], (Some "on", "unknown")))
-      (evaluate_wanted_host ~key:Gpu_lock.On ~engaged:true ~exists:true
-         ~answer:None
-      )
+      (evaluate_host ~key:Gpu_lock.On ~engaged:true ~exists:true ~answer:None)
   ; wanted_host_case
       "enter: a GPU is not read while the start's GPU sync was held back"
       (("active", true), ([true], (Some "on", "disabled")))
-      (evaluate_wanted_host ~start_sync:`Held_back ~answer:(Some true))
+      (evaluate_host ~start_sync:`Held_back ~answer:(Some true))
   ; ("apply: the host's evaluation runs", `Quick, test_apply_leg_evaluates)
   ; ( "apply: the GPU keeps its partition_mode, as at a xapi restart"
     , `Quick
@@ -1034,7 +1024,8 @@ let test =
   @ List.map release_or_leave
       [
         ( "release: xenopsd agrees, so neither daemon takes the lock"
-        , `inactive
+        , None
+        , Some Gpu_lock.On
         , true
         , true
         , Some false
@@ -1042,35 +1033,42 @@ let test =
         , [false]
         , "inactive"
         )
-      ; ( "release: xenopsd still busy, so xapi keeps taking the lock"
-        , `inactive
+      ; ( "release: xenopsd still busy, so xapi keeps taking the lock and the \
+           host shows leaving"
+        , None
+        , Some Gpu_lock.On
         , true
         , true
         , Some true
         , true
         , [false]
-        , "inactive"
+        , "leaving"
         )
-      ; ( "release: xenopsd busy, so xapi's change is undone (it was off)"
-        , `inactive
+      ; ( "release: xenopsd busy, so xapi's change is undone and the host \
+           shows leaving"
+        , None
+        , Some Gpu_lock.Off
         , false
         , true
         , Some true
         , false
         , [false]
-        , "inactive"
+        , "leaving"
         )
-      ; ( "release: the call to xenopsd fails, so xapi keeps taking the lock"
-        , `not_reported
+      ; ( "release: the call to xenopsd fails, so xapi keeps taking the lock \
+           and the host shows leaving"
+        , None
+        , Some Gpu_lock.On
         , true
         , true
         , None
         , true
         , [false]
-        , "inactive"
+        , "leaving"
         )
       ; ( "release: nothing engaged, so xenopsd is not asked"
-        , `inactive
+        , None
+        , None
         , false
         , false
         , Some false
@@ -1079,7 +1077,8 @@ let test =
         , "inactive"
         )
       ; ( "release: only xenopsd's file, so xenopsd is asked"
-        , `inactive
+        , None
+        , Some Gpu_lock.Off
         , false
         , true
         , Some false
@@ -1088,7 +1087,8 @@ let test =
         , "inactive"
         )
       ; ( "release: only xapi engaged, so both stop"
-        , `inactive
+        , None
+        , Some Gpu_lock.Off
         , true
         , false
         , Some false
@@ -1096,8 +1096,9 @@ let test =
         , [false]
         , "inactive"
         )
-      ; ( "leave: an active host keeps its locks while it leaves"
-        , `active
+      ; ( "leave: a host whose GPU may be divided keeps its locks"
+        , Some `enabled
+        , Some Gpu_lock.On
         , true
         , true
         , Some false
@@ -1105,23 +1106,26 @@ let test =
         , []
         , "leaving"
         )
-      ; ( "leave: an entering host leaves like an active one"
-        , `entering
+      ; ( "leave: a half climb is brought on, and a GPU that may be divided \
+           keeps the locks"
+        , Some `enabled
+        , Some Gpu_lock.Pending
         , true
         , true
-        , Some false
+        , Some true
         , true
-        , []
+        , [true]
         , "leaving"
         )
-      ; ( "leave: a leaving host keeps its locks"
-        , `leaving
+      ; ( "leave: a key off finishes the release without reading a GPU"
+        , Some `enabled
+        , Some Gpu_lock.Off
         , true
         , true
         , Some false
-        , true
-        , []
-        , "leaving"
+        , false
+        , [false]
+        , "inactive"
         )
       ]
   @ List.map gpu_lock_engaged_at_start
