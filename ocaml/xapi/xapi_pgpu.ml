@@ -367,6 +367,9 @@ let sync_gpus_nolock ~__context ~dom0_access_from : sync_result =
     `Held_back
   else (
     update_gpus ~__context ~dom0_access_from ;
+    (* Only a sync that refreshed the records lets the GPUs be read, and only
+       the start's held-back sync stores [`Held_back] *)
+    Atomic.set start_sync (Some `Synced) ;
     `Synced
   )
 
@@ -380,15 +383,9 @@ let sync_gpus ~__context () : sync_result =
       `Database
   in
   with_lock update_gpus_m @@ fun () ->
-  (* stored under the lock, so that an older sync's result never replaces a
-     newer one's *)
-  let stored result =
-    Atomic.set start_sync (Some result) ;
-    result
-  in
   match sync_gpus_nolock ~__context ~dom0_access_from with
   | `Synced ->
-      stored `Synced
+      `Synced
   | `Held_back ->
       info
         "%s: held back: this host's versions (%s) are behind the pool's newest \
@@ -425,7 +422,10 @@ let sync_gpus ~__context () : sync_result =
       | `Database ->
           ()
       ) ;
-      stored `Held_back
+      (* stored under the lock, so that an older sync's result never replaces a
+         newer one's *)
+      Atomic.set start_sync (Some `Held_back) ;
+      `Held_back
 
 (* PGPU.scan. A run takes update_gpus_m, then covers every call made before
    it started, so calls that wait together share one sync. A run stores its

@@ -418,15 +418,15 @@ let test_sync_gpus_one_version_synced () =
   |> sync_result
   |> Alcotest.(check string) "synced" "synced"
 
-(* What the start's sync leaves in Xapi_pgpu.start_sync, read as text; the
-   value is cleared before and after *)
-let start_sync_after f =
+(* What [f] leaves in Xapi_pgpu.start_sync, read as text, when [before] was
+   stored first; the value is cleared before and after *)
+let start_sync_after ?(before = None) f =
   let stored () = Atomic.get Xapi_pgpu.start_sync |> Option.map sync_result in
-  Atomic.set Xapi_pgpu.start_sync None ;
+  Atomic.set Xapi_pgpu.start_sync before ;
   Fun.protect
     ~finally:(fun () -> Atomic.set Xapi_pgpu.start_sync None)
     (fun () ->
-      let (_ : Xapi_pgpu.sync_result) = f () in
+      let (_ : 'a) = f () in
       stored ()
     )
 
@@ -518,6 +518,27 @@ let test_scan_keeps_dom0_access () =
   Db.PGPU.get_dom0_access ~__context ~self
   |> API.pci_dom0_access_to_string
   |> Alcotest.(check string) "kept" "disable_on_reboot"
+
+(* A scan whose sync refreshes the records lets the GPUs be read, also where
+   the start's sync was held back *)
+let test_scan_ends_the_read_hold () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
+  start_sync_after ~before:(Some `Held_back) (fun () ->
+      Xapi_pgpu.scan ~__context ~host:master
+  )
+  |> Alcotest.(check (option string)) "stored" (Some "synced")
+
+(* A refused scan changes nothing the start stored *)
+let test_scan_refused_stores_nothing () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  start_sync_after (fun () ->
+      Alcotest.check_raises "refused"
+        Api_errors.(Server_error (not_supported_during_upgrade, []))
+        (fun () -> Xapi_pgpu.scan ~__context ~host:master)
+  )
+  |> Alcotest.(check (option string)) "stored" None
 
 (* Pool operators may run it; the role below them may not *)
 let test_scan_roles () =
@@ -783,6 +804,14 @@ let test_sync_held_back =
   ; ( "scan: after a boot, dom0 access is kept as stored"
     , `Quick
     , test_scan_keeps_dom0_access
+    )
+  ; ( "scan: a sync that refreshes the records lets the GPUs be read"
+    , `Quick
+    , test_scan_ends_the_read_hold
+    )
+  ; ( "scan: a refused scan stores nothing"
+    , `Quick
+    , test_scan_refused_stores_nothing
     )
   ; ("scan: pool operators only", `Quick, test_scan_roles)
   ]

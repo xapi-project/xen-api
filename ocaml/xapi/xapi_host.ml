@@ -2876,8 +2876,8 @@ let engage_gpu_lock ~__context ~lock ~key_pending =
   |> Result.map_error (refused "the key stays pending")
 
 (* Reads the GPUs, each through a helper that takes the GPU lock itself, once
-   this start's GPU sync has refreshed their records, and returns the GPUs not
-   read. Callers hold gpu_partitioning_m, so no other evaluation runs
+   a GPU sync of this host has refreshed their records, and returns the GPUs
+   not read. Callers hold gpu_partitioning_m, so no other evaluation runs
    meanwhile *)
 let read_gpus ~__context ~lock ~self ~read =
   match Atomic.get Xapi_pgpu.start_sync with
@@ -2888,7 +2888,9 @@ let read_gpus ~__context ~lock ~self ~read =
              Gpu_partition_helper.(read_card_locked ~lock ~run:run_helper)
         )
   | Some `Held_back | None ->
-      Error "this start's GPU sync was held back, or has not run"
+      Error
+        "this start's GPU sync was held back, or has not run; a successful xe \
+         pgpu-scan on this host lets its GPUs be read"
 
 let gpu_uuids ~__context gpus =
   String.concat ", "

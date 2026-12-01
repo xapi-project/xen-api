@@ -25,15 +25,19 @@ val sync_gpus : __context:Context.t -> unit -> sync_result
  *  start calls it: a later sync reads dom0 access as {!scan} does. *)
 
 val start_sync : sync_result option Atomic.t
-(** What {!sync_gpus} last returned; [None] before it first runs, as while
-    xapi's start-up GPU sync is switched off *)
+(** [Some `Synced] once a sync of this host's GPUs has refreshed its records,
+    whether xapi's start or {!scan} ran it; [Some `Held_back] when the start's
+    sync was held back and no later sync has refreshed them; [None] before
+    either runs, as while xapi's start-up GPU sync is switched off *)
 
 val scan : __context:Context.t -> host:API.ref_host -> unit
 (** Syncs this host's GPUs as {!sync_gpus} does, reading known GPUs' dom0
     access from the database. Calls that wait for the sync's lock share the
-    next sync. Raises NOT_SUPPORTED_DURING_UPGRADE where {!sync_held_back}
-    holds, and OTHER_OPERATION_IN_PROGRESS if no sync that covers the call
-    has ended within {!Xapi_globs.gpu_partitioning_apply_timeout} *)
+    next sync. A sync that refreshes the records sets {!start_sync} to
+    [Some `Synced]. Raises NOT_SUPPORTED_DURING_UPGRADE where
+    {!sync_held_back} holds, storing nothing, and OTHER_OPERATION_IN_PROGRESS
+    if no sync that covers the call has ended within
+    {!Xapi_globs.gpu_partitioning_apply_timeout} *)
 
 val gpu_partitioning_on : API.pool_gpu_partitioning -> bool
 (** Whether a value of the pool's GPU partitioning setting means enabled *)
