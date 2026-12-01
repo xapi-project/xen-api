@@ -173,6 +173,26 @@ let with_gpu_lock_engaged ~engaged ~exists f =
       if exists then Sys.remove file
     )
 
+(* Each row: the host's status after the start step alone, on a host with an
+   NVIDIA GPU where the pool does not want partitioning, and xapi takes the GPU
+   lock or not *)
+let status_at_start (name, after_boot, engaged, expected) =
+  let test () =
+    let __context = make_test_database () in
+    let host = Helpers.get_localhost ~__context in
+    let pCI = make_pci ~__context ~host ~vendor_id:"10de" () in
+    let (_ : API.ref_PGPU) = make_pgpu ~__context ~pCI ~host () in
+    let (_ : bool) =
+      with_gpu_lock_engaged ~engaged ~exists:false (fun () ->
+          Xapi_host.write_gpu_partitioning_at_start ~__context ~after_boot
+      )
+    in
+    Db.Host.get_gpu_partitioning_status ~__context ~self:host
+    |> API.host_gpu_partitioning_status_to_string
+    |> Alcotest.(check string) name expected
+  in
+  (name, `Quick, test)
+
 (* Each row: whether xenopsd's engaged file exists when xapi starts. *)
 let gpu_lock_engaged_at_start (name, exists) =
   let test () =
@@ -1096,6 +1116,20 @@ let test =
          , "pool_disabled"
          )
        ]
+  @ List.map status_at_start
+      [
+        ( "start: after a boot, a host not wanted shows inactive"
+        , true
+        , false
+        , "inactive"
+        )
+      ; ( "start: after a boot, a host not wanted whose lock a daemon takes \
+           shows leaving"
+        , true
+        , true
+        , "leaving"
+        )
+      ]
   @ List.map partition_modes_at_start
       [
         ( "sync: xapi restart, every GPU keeps its partition_mode"
