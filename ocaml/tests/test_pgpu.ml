@@ -539,6 +539,22 @@ let test_has_nvidia_gpu_pci_gone () =
   Xapi_pgpu.has_nvidia_gpu ~__context ~host
   |> Alcotest.(check bool) "not counted" false
 
+let test_nvidia_cards_pci_gone () =
+  let __context = T.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let make_nvidia_gpu () =
+    let pCI = T.make_pci ~__context ~host ~vendor_id:"10de" () in
+    (pCI, T.make_pgpu ~__context ~pCI ~host ())
+  in
+  let kept_pci, kept = make_nvidia_gpu () in
+  let gone_pci, (_ : API.ref_PGPU) = make_nvidia_gpu () in
+  Db.PCI.destroy ~__context ~self:gone_pci ;
+  Xapi_pgpu.nvidia_cards ~__context ~host
+  |> List.map (fun (self, pci) -> (Ref.string_of self, pci.API.pCI_uuid))
+  |> Alcotest.(check (list (pair string string)))
+       "only the GPU with a PCI record"
+       [(Ref.string_of kept, Db.PCI.get_uuid ~__context ~self:kept_pci)]
+
 (* Runs this host's GPU sync at the first start after a boot, or at another
    start, with [read] as the read of the boot configuration; then restores
    both *)
@@ -753,6 +769,10 @@ let test_sync_held_back =
   ; ( "has_nvidia_gpu: a GPU whose PCI record is gone is not counted"
     , `Quick
     , test_has_nvidia_gpu_pci_gone
+    )
+  ; ( "nvidia_cards: a GPU whose PCI record is gone is left out"
+    , `Quick
+    , test_nvidia_cards_pci_gone
     )
   ; ("scan: a behind host refuses it", `Quick, test_scan_behind_host_refused)
   ; ("scan: the lock not free in time, busy", `Quick, test_scan_lock_held)

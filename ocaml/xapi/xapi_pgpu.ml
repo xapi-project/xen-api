@@ -39,27 +39,30 @@ let calculate_max_capacities ~__context ~pCI:_ ~size ~supported_VGPU_types =
 let is_nvidia_vendor id =
   id = Xapi_pci.id_of_int Xapi_vgpu_type.Nvidia.vendor_id
 
-(* By PCI vendor, not by the driver bound now: a pass-through start unbinds a
-   card from its driver. A GPU's row can outlive its PCI record until the next
-   GPU sync, which may be held back: such a GPU is not counted. *)
-let has_nvidia_gpu ~__context ~host =
-  Db.Host.get_PGPUs ~__context ~self:host
-  |> List.exists (fun self ->
-      let pci = Db.PGPU.get_PCI ~__context ~self in
-      Db.is_valid_ref __context pci
-      && is_nvidia_vendor (Db.PCI.get_vendor_id ~__context ~self:pci)
-  )
-
-(* As in has_nvidia_gpu, a GPU whose PCI record is gone is left out *)
-let nvidia_cards ~__context ~host =
+(* The host's GPUs with their PCI records. A GPU's row can outlive its PCI
+   record until the next GPU sync, which may be held back: such a GPU is left
+   out. *)
+let gpus_with_pci ~__context ~host =
   Db.Host.get_PGPUs ~__context ~self:host
   |> List.filter_map (fun self ->
       let pci = Db.PGPU.get_PCI ~__context ~self in
       if Db.is_valid_ref __context pci then
-        Some (self, Db.PCI.get_record ~__context ~self:pci)
+        Some (self, pci)
       else
         None
   )
+
+(* By PCI vendor, not by the driver bound now: a pass-through start unbinds a
+   card from its driver *)
+let has_nvidia_gpu ~__context ~host =
+  gpus_with_pci ~__context ~host
+  |> List.exists (fun (_, pci) ->
+      is_nvidia_vendor (Db.PCI.get_vendor_id ~__context ~self:pci)
+  )
+
+let nvidia_cards ~__context ~host =
+  gpus_with_pci ~__context ~host
+  |> List.map (fun (self, pci) -> (self, Db.PCI.get_record ~__context ~self:pci))
   |> List.filter (fun (_, pci) -> is_nvidia_vendor pci.API.pCI_vendor_id)
 
 let fetch_compatibility_metadata ~__context ~pgpu_pci =
@@ -402,24 +405,22 @@ let sync_gpus ~__context () : sync_result =
          GPU whose PCI record is gone is left to a later sync *)
       ( match dom0_access_from with
       | `Boot_config ->
-          Db.Host.get_PGPUs ~__context ~self:host
-          |> List.iter (fun pgpu ->
-              let pci = Db.PGPU.get_PCI ~__context ~self:pgpu in
-              if Db.is_valid_ref __context pci then
-                Helpers.log_exn_continue
-                  (Printf.sprintf
-                     "%s: reading the dom0 access of GPU %s from the boot \
-                      configuration"
-                     fn
-                     (Db.PGPU.get_uuid ~__context ~self:pgpu)
-                  )
-                  (fun pci ->
-                    let (_ : bool) =
-                      sync_pci_hidden ~__context ~dom0_access_from ~pgpu ~pci
-                    in
-                    ()
-                  )
-                  pci
+          gpus_with_pci ~__context ~host
+          |> List.iter (fun (pgpu, pci) ->
+              Helpers.log_exn_continue
+                (Printf.sprintf
+                   "%s: reading the dom0 access of GPU %s from the boot \
+                    configuration"
+                   fn
+                   (Db.PGPU.get_uuid ~__context ~self:pgpu)
+                )
+                (fun pci ->
+                  let (_ : bool) =
+                    sync_pci_hidden ~__context ~dom0_access_from ~pgpu ~pci
+                  in
+                  ()
+                )
+                pci
           )
       | `Database ->
           ()
