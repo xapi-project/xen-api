@@ -144,7 +144,8 @@ let clone_with disk_op f =
 
 (* Nothing runs after Xapi_vgpu.copy here, so this is the test that fails if
    copy or create' starts carrying the references over. Both values of the
-   flag, since clone and copy pass false and snapshot and revert pass true. *)
+   flag, since a clone or copy of a halted VM passes false and the other
+   copies pass true. *)
 let test_copy_of_a_bound_vgpu () =
   let f = setup () in
   let __context = f.__context in
@@ -255,30 +256,16 @@ let test_capacity_control () =
 
 (* -- compatibility metadata, through the real operations ------------------ *)
 
-let test_metadata_through_clone_and_copy () =
+(* The source is suspended, so each new VM is suspended too and holds a copy
+   of its memory image: resuming that image needs the metadata saved with it. *)
+let test_keeps_metadata disk_op () =
   let f = setup () in
   let __context = f.__context in
-  List.iter
-    (fun (what, disk_op) ->
-      let vm = clone_with disk_op f in
-      Alcotest.(check (list (pair string string)))
-        (what ^ ": the new VGPU carries no compatibility metadata")
-        []
-        (Db.VGPU.get_compatibility_metadata ~__context
-           ~self:(only_vgpu ~__context vm)
-        )
-    )
-    [
-      ("VM.clone", Xapi_vm_clone.Disk_op_clone)
-    ; ("VM.copy", Xapi_vm_clone.Disk_op_copy None)
-    ] ;
-  (* Control: a checkpoint, through the same function and also suspended,
-     keeps it — so nothing after the copy is what empties it. *)
-  let snapshot = clone_with Xapi_vm_clone.Disk_op_checkpoint f in
+  let vm = clone_with disk_op f in
   Alcotest.(check (list (pair string string)))
-    "POSITIVE CONTROL: a checkpoint keeps the compatibility metadata" metadata
+    "the new VGPU keeps the compatibility metadata" metadata
     (Db.VGPU.get_compatibility_metadata ~__context
-       ~self:(only_vgpu ~__context snapshot)
+       ~self:(only_vgpu ~__context vm)
     )
 
 let test =
@@ -298,8 +285,16 @@ let test =
     , `Quick
     , test_capacity_control
     )
-  ; ( "clone and copy drop compatibility metadata"
+  ; ( "VM.clone of a suspended VM keeps compatibility metadata"
     , `Quick
-    , test_metadata_through_clone_and_copy
+    , test_keeps_metadata Xapi_vm_clone.Disk_op_clone
+    )
+  ; ( "VM.copy of a suspended VM keeps compatibility metadata"
+    , `Quick
+    , test_keeps_metadata (Xapi_vm_clone.Disk_op_copy None)
+    )
+  ; ( "VM.checkpoint of a suspended VM keeps compatibility metadata"
+    , `Quick
+    , test_keeps_metadata Xapi_vm_clone.Disk_op_checkpoint
     )
   ]

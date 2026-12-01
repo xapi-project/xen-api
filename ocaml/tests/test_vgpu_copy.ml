@@ -43,8 +43,8 @@ let test_clone_drops_compatibility_metadata () =
     Xapi_vgpu.copy ~__context ~preserve_compatibility_metadata:false ~vm:target
       vgpu
   in
-  Alcotest.check string_map "a clone's vGPU carries no compatibility metadata"
-    []
+  Alcotest.check string_map
+    "a halted clone's vGPU carries no compatibility metadata" []
     (metadata_of ~__context ~self:copied)
 
 (* Resuming a checkpoint is the very migration the metadata describes. *)
@@ -90,7 +90,7 @@ let test_copy_is_otherwise_unchanged () =
 
 let test =
   [
-    ( "a clone drops compatibility metadata"
+    ( "a halted clone drops compatibility metadata"
     , `Quick
     , test_clone_drops_compatibility_metadata
     )
