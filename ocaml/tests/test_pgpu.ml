@@ -465,12 +465,18 @@ let make_gpu ~__context ~host ~dom0_access =
   let pCI = T.make_pci ~__context ~host ~class_id:"0300" ~vendor_id:"1234" () in
   T.make_pgpu ~__context ~pCI ~host ~dom0_access ()
 
+(* A scan that must not apply GPU partitioning: [apply] fails if it is called *)
+let scan ~__context ~host =
+  Xapi_pgpu.scan
+    ~apply:(fun ~__context:_ ~timeout:_ -> Alcotest.fail "apply was called")
+    ~__context ~host ~with_gpu_partitioning:`no
+
 let test_scan_behind_host_refused () =
   let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
   ahead ~__context other ;
   Alcotest.check_raises "refused"
     Api_errors.(Server_error (not_supported_during_upgrade, []))
-    (fun () -> Xapi_pgpu.scan ~__context ~host:master)
+    (fun () -> scan ~__context ~host:master)
 
 (* Another sync holds the lock longer than the call waits; the sync that
    covers the call still runs once the lock is free *)
@@ -498,10 +504,10 @@ let test_scan_reads_its_sync () =
     make_gpu ~__context ~host:master ~dom0_access:`enabled
   in
   with_scan_rpc (sync_rpc ~during __context) @@ fun () ->
-  Xapi_pgpu.scan ~__context ~host:master ;
+  scan ~__context ~host:master ;
   Alcotest.check_raises "held back"
     Api_errors.(Server_error (not_supported_during_upgrade, []))
-    (fun () -> Xapi_pgpu.scan ~__context ~host:master)
+    (fun () -> scan ~__context ~host:master)
 
 (* At the first start after a boot, the start reads dom0 access from the boot
    configuration; a scan keeps the stored value, here a change pending until
@@ -514,7 +520,7 @@ let test_scan_keeps_dom0_access () =
   Xapi_globs.on_system_boot := true ;
   Fun.protect
     ~finally:(fun () -> Xapi_globs.on_system_boot := on_system_boot)
-    (fun () -> Xapi_pgpu.scan ~__context ~host:master) ;
+    (fun () -> scan ~__context ~host:master) ;
   Db.PGPU.get_dom0_access ~__context ~self
   |> API.pci_dom0_access_to_string
   |> Alcotest.(check string) "kept" "disable_on_reboot"
@@ -525,7 +531,7 @@ let test_scan_ends_the_read_hold () =
   let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
   with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
   start_sync_after ~before:(Some `Held_back) (fun () ->
-      Xapi_pgpu.scan ~__context ~host:master
+      scan ~__context ~host:master
   )
   |> Alcotest.(check (option string)) "stored" (Some "synced")
 
@@ -536,9 +542,86 @@ let test_scan_refused_stores_nothing () =
   start_sync_after (fun () ->
       Alcotest.check_raises "refused"
         Api_errors.(Server_error (not_supported_during_upgrade, []))
-        (fun () -> Xapi_pgpu.scan ~__context ~host:master)
+        (fun () -> scan ~__context ~host:master)
   )
   |> Alcotest.(check (option string)) "stored" None
+
+(* A scan with [with_gpu_partitioning] whose [apply] is [apply] *)
+let scan_with ~apply ~with_gpu_partitioning ~__context ~host =
+  Xapi_pgpu.scan ~apply ~__context ~host ~with_gpu_partitioning
+
+(* The sync is done when [apply] is called *)
+let test_scan_yes_applies_after_sync () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  let seen = ref "not called" in
+  let apply ~__context:_ ~timeout:_ =
+    seen :=
+      Option.fold ~none:"nothing" ~some:sync_result
+        (Atomic.get Xapi_pgpu.start_sync)
+  in
+  with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
+  start_sync_after ~before:(Some `Held_back) (fun () ->
+      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+  )
+  |> Alcotest.(check (option string)) "stored" (Some "synced") ;
+  Alcotest.(check string) "stored when applied" "synced" !seen
+
+let test_scan_no_applies_nothing () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  let calls = ref 0 in
+  let apply ~__context:_ ~timeout:_ = incr calls in
+  with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
+  scan_with ~apply ~with_gpu_partitioning:`no ~__context ~host:master ;
+  Alcotest.(check int) "calls" 0 !calls
+
+(* A host behind the pool's newest version stores nothing and applies nothing *)
+let test_scan_held_back_yes_applies_nothing () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let calls = ref 0 in
+  let apply ~__context:_ ~timeout:_ = incr calls in
+  Alcotest.check_raises "refused"
+    Api_errors.(Server_error (not_supported_during_upgrade, []))
+    (fun () ->
+      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+    ) ;
+  Alcotest.(check int) "calls" 0 !calls
+
+(* The sync and the application share one limit: the application gets what
+   the sync left of it *)
+let test_scan_yes_gets_the_time_left () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  let limit = Mtime.Span.(10 * s) in
+  let given = ref limit in
+  let apply ~__context:_ ~timeout = given := timeout in
+  let during () = Thread.delay 0.05 in
+  let before = !Xapi_globs.gpu_partitioning_apply_timeout in
+  Xapi_globs.gpu_partitioning_apply_timeout := limit ;
+  Fun.protect
+    ~finally:(fun () -> Xapi_globs.gpu_partitioning_apply_timeout := before)
+    (fun () ->
+      with_scan_rpc (sync_rpc ~during __context) @@ fun () ->
+      let (_ : API.ref_PGPU) =
+        make_gpu ~__context ~host:master ~dom0_access:`enabled
+      in
+      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+    ) ;
+  Alcotest.(check bool)
+    "less than the limit" true
+    (Mtime.Span.is_shorter !given ~than:limit)
+
+(* What [apply] raises reaches the caller, after the sync *)
+let test_scan_apply_error_reaches_the_caller () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  let error = Api_errors.(Server_error (operation_not_allowed, ["reason"])) in
+  let apply ~__context:_ ~timeout:_ = raise error in
+  with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
+  start_sync_after (fun () ->
+      Alcotest.check_raises "raised" error (fun () ->
+          scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+      )
+  )
+  |> Alcotest.(check (option string)) "synced anyway" (Some "synced")
 
 (* Pool operators may run it; the role below them may not *)
 let test_scan_roles () =
@@ -812,6 +895,26 @@ let test_sync_held_back =
   ; ( "scan: a refused scan stores nothing"
     , `Quick
     , test_scan_refused_stores_nothing
+    )
+  ; ( "scan: with GPU partitioning, it applies after the sync"
+    , `Quick
+    , test_scan_yes_applies_after_sync
+    )
+  ; ( "scan: without GPU partitioning, it applies nothing"
+    , `Quick
+    , test_scan_no_applies_nothing
+    )
+  ; ( "scan: a behind host refuses it and applies nothing"
+    , `Quick
+    , test_scan_held_back_yes_applies_nothing
+    )
+  ; ( "scan: the application gets the time that the sync left"
+    , `Quick
+    , test_scan_yes_gets_the_time_left
+    )
+  ; ( "scan: what the application raises reaches the caller"
+    , `Quick
+    , test_scan_apply_error_reaches_the_caller
     )
   ; ("scan: pool operators only", `Quick, test_scan_roles)
   ]

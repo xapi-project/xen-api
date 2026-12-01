@@ -7620,12 +7620,48 @@ module PGPU = struct
          one; a call whose synchronisation has not ended within 2 minutes \
          fails, and that synchronisation still runs. While the pool's GPU \
          partitioning is enabled, a host behind the pool's newest version \
-         refuses it and changes nothing."
-      ~params:[(Ref _host, "host", "The host whose GPUs are synchronised")]
+         refuses it and changes nothing. Unless with_gpu_partitioning is no, \
+         the scan then applies the stored GPU partitioning setting to the \
+         host, within the same 2 minutes. It fails with OPERATION_NOT_ALLOWED \
+         while a GPU that may still be divided keeps the host from leaving \
+         partitioning, and with OTHER_OPERATION_IN_PROGRESS if the application \
+         failed, which is retried within a minute, or has not ended within the \
+         2 minutes; the synchronisation has been done in each case."
+      ~versioned_params:
+        [
+          {
+            param_type= Ref _host
+          ; param_name= "host"
+          ; param_doc= "The host whose GPUs are synchronised"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= None
+          }
+        ; {
+            param_type=
+              Enum
+                ( "pgpu_scan_partitioning"
+                , [
+                    ( "yes"
+                    , "Apply the stored GPU partitioning setting to the host \
+                       after the synchronisation"
+                    )
+                  ; ("no", "Only synchronise the host's PGPU records")
+                  ]
+                )
+          ; param_name= "with_gpu_partitioning"
+          ; param_doc=
+              "If 'yes', apply the stored GPU partitioning setting to the host \
+               after the synchronisation. If 'no', only synchronise the PGPU \
+               records. Defaults to 'yes'"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= Some (VEnum "yes")
+          }
+        ]
       ~errs:
         [
           Api_errors.not_supported_during_upgrade
         ; Api_errors.other_operation_in_progress
+        ; Api_errors.operation_not_allowed
         ]
       ~allowed_roles:_R_POOL_OP ()
 

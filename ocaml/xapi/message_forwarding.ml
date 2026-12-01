@@ -6273,10 +6273,12 @@ functor
         let remote_fn = Client.PGPU.disable_dom0_access ~self in
         do_op_on ~__context ~local_fn ~host ~remote_fn
 
-      let scan ~__context ~host =
-        info "PGPU.scan: host = '%s'" (host_uuid ~__context host) ;
-        let local_fn = Local.PGPU.scan ~host in
-        let remote_fn = Client.PGPU.scan ~host in
+      let scan ~__context ~host ~with_gpu_partitioning =
+        info "PGPU.scan: host = '%s'; with_gpu_partitioning = '%s'"
+          (host_uuid ~__context host)
+          (API.pgpu_scan_partitioning_to_string with_gpu_partitioning) ;
+        let local_fn = Local.PGPU.scan ~host ~with_gpu_partitioning in
+        let remote_fn = Client.PGPU.scan ~host ~with_gpu_partitioning in
         do_op_on ~local_fn ~__context ~host ~remote_fn
     end
 

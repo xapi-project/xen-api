@@ -3210,6 +3210,39 @@ let sync_gpu_partitioning ~__context =
   in
   ()
 
+(* PGPU.scan's answer to how the evaluation ended. A leave held by GPUs fails
+   with a fixed text and the GPUs' uuids: the pool switch and the emergency
+   force-off succeed on it *)
+let scan_answer ~__context = function
+  | Done ->
+      ()
+  | Held gpus ->
+      let reason =
+        match gpus with
+        | [] ->
+            "no GPU of this host could be read. Run the scan again."
+        | gpus ->
+            Printf.sprintf
+              "the GPUs %s may still be divided. Stop the VMs that use them, \
+               then run the scan again."
+              (String.concat ", "
+                 (List.map (fun self -> Db.PGPU.get_uuid ~__context ~self) gpus)
+              )
+      in
+      raise
+        Api_errors.(
+          Server_error
+            ( operation_not_allowed
+            , [Printf.sprintf "GPU partitioning is not applied yet: %s" reason]
+            )
+        )
+  | Retried cause ->
+      raise_not_applied ~self:(Helpers.get_localhost ~__context) cause
+
+let apply_gpu_partitioning_by ~__context ~timeout =
+  apply_gpu_partitioning_within ~__context ~timeout:(Some timeout)
+  |> scan_answer ~__context
+
 (* The pool's setting is stored before the coordinator calls each host, so
    the call carries no value: the host re-evaluates from the stored state *)
 let apply_gpu_partitioning ~__context ~host =

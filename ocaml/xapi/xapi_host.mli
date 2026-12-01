@@ -709,7 +709,17 @@ val apply_gpu_partitioning_within :
     evaluation still applies the setting. [Held] and [Retried] are not raised:
     each caller words its own answer *)
 
+val apply_gpu_partitioning_by :
+  __context:Context.t -> timeout:Mtime.Span.t -> unit
+(** {!apply_gpu_partitioning_within} with a limit, answering as PGPU.scan does:
+    success on [Done]; OPERATION_NOT_ALLOWED with a fixed reason on [Held];
+    OTHER_OPERATION_IN_PROGRESS, as {!apply_gpu_partitioning} raises it, on
+    [Retried] *)
+
 (* Below exposed only for ease of testing *)
+
+val scan_answer : __context:Context.t -> gpu_partitioning_outcome -> unit
+(** What {!apply_gpu_partitioning_by} makes of how the evaluation ended *)
 
 val gpu_partitioning_m : Mutex.t
 (** Held by every evaluation of this host's GPU partitioning *)

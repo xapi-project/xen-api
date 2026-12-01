@@ -473,9 +473,23 @@ let scan_within ~__context ~timeout =
             (other_operation_in_progress, ["host"; Ref.string_of host])
         )
 
-let scan ~__context ~host:_ =
-  scan_within ~__context
-    ~timeout:(Some !Xapi_globs.gpu_partitioning_apply_timeout)
+let scan ~apply ~__context ~host:_ ~with_gpu_partitioning =
+  let limit =
+    Clock.Timer.start ~duration:!Xapi_globs.gpu_partitioning_apply_timeout
+  in
+  let time_left () =
+    match Clock.Timer.remaining limit with
+    | Remaining span ->
+        span
+    | Expired (_ : Mtime.Span.t) ->
+        Mtime.Span.zero
+  in
+  scan_within ~__context ~timeout:(Some (time_left ())) ;
+  match with_gpu_partitioning with
+  | `no ->
+      ()
+  | `yes ->
+      apply ~__context ~timeout:(time_left ())
 
 let update_group_enabled_VGPU_types ~__context ~self =
   let group = Db.PGPU.get_GPU_group ~__context ~self in

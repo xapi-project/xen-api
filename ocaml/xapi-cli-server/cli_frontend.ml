@@ -3575,7 +3575,7 @@ let rec cmdtable_data : (string * cmd_spec) list =
   ; ( "pgpu-scan"
     , {
         reqd= ["host-uuid"]
-      ; optn= []
+      ; optn= ["with-gpu-partitioning"]
       ; help=
           "Synchronise the host's PGPU records with its GPUs, without a \
            toolstack restart. GPUs added since the toolstack started may need \
@@ -3588,7 +3588,9 @@ let rec cmdtable_data : (string * cmd_spec) list =
            the type in 'supported-VGPU-types' but not in 'enabled-VGPU-types', \
            and no administrator disabled it on that PGPU, run 'xe \
            pgpu-param-add uuid=<pgpu-uuid> param-name=enabled-VGPU-types \
-           param-key=<vgpu-type-uuid>'."
+           param-key=<vgpu-type-uuid>'. Unless with-gpu-partitioning=no, the \
+           scan then applies the stored GPU partitioning setting to the host, \
+           within the same 2 minutes."
       ; implementation= No_fd Cli_operations.pgpu_scan
       ; flags= []
       }
