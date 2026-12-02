@@ -985,6 +985,10 @@ let dracut = ref "/usr/bin/dracut"
 
 let udevadm = ref "/usr/sbin/udevadm"
 
+let mount = ref "/bin/mount"
+
+let umount = ref "/bin/umount"
+
 let pvsproxy_close_cache_vdi = ref "/opt/citrix/pvsproxy/close-cache-vdi.sh"
 
 let yum_repos_config_dir = ref "/etc/yum.repos.d"
@@ -2114,6 +2118,8 @@ module Resources = struct
     ; ("depmod", depmod, "Path to depmod command")
     ; ("dracut", dracut, "Path to dracut command")
     ; ("udevadm", udevadm, "Path to udevadm command")
+    ; ("mount", mount, "Path to the mount binary")
+    ; ("umount", umount, "Path to the umount binary")
     ]
 
   let nonessential_executables =

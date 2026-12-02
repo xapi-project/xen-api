@@ -57,7 +57,9 @@ let mount ?(ty = None) ?(lo = true) src dest =
       []
   in
   ignore
-    (Forkhelpers.execute_command_get_output "/bin/mount" (ty @ lo @ [src; dest]))
+    (Forkhelpers.execute_command_get_output !Xapi_globs.mount
+       (ty @ lo @ [src; dest])
+    )
 
 let timeout = 300.
 
@@ -71,7 +73,7 @@ let umount ?(retry = true) dest =
   let start = Unix.gettimeofday () in
   while (not !finished) && Unix.gettimeofday () -. start < timeout do
     try
-      ignore (Forkhelpers.execute_command_get_output "/bin/umount" [dest]) ;
+      ignore (Forkhelpers.execute_command_get_output !Xapi_globs.umount [dest]) ;
       finished := true
     with
     | Forkhelpers.Spawn_internal_error (_, _, status) as e -> (
