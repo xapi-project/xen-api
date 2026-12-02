@@ -3151,6 +3151,9 @@ and gpu_partitioning_evaluation =
      )
     )
 
+(* forced once, here, so that two threads never force it together *)
+let () = ignore (Lazy.force gpu_partitioning_evaluation)
+
 (* A test's own GPU lock and retry can be given; production passes the host's *)
 let sync_gpu_partitioning_on ~lock ~retry ~__context =
   with_lock gpu_partitioning_m @@ fun () ->
