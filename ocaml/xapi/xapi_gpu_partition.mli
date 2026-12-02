@@ -201,3 +201,44 @@ val reserve_nolock :
     is [No_partition_needed]. [Reserved] means the pick was written: a pick
     dropped because it is not on the reserved card is [No_free_partition],
     even when the reference already named it. *)
+
+val confirm_nolock :
+  __context:Context.t -> self:API.ref_VGPU -> pgpu:API.ref_PGPU -> unit
+(** [confirm_nolock ~__context ~self ~pgpu] records that [self] runs on [pgpu]:
+    [resident_on] becomes [pgpu], [scheduled_to_be_resident_on] is cleared, and
+    [Confirm] promotes the partition reserved, through {!choose_reserved}. The
+    body of [VGPU.atomic_set_resident_on], taking no lock. Running it again
+    changes nothing, as nothing is then scheduled. *)
+
+(** {2 A move that fails after the domain has moved} *)
+
+(** Confirms one VGPU's reservation on [pgpu]. *)
+type settle =
+  __context:Context.t -> self:API.ref_VGPU -> pgpu:API.ref_PGPU -> unit
+
+val settle_through_master : settle
+(** Calls [VGPU.atomic_set_resident_on] on the pool master, which runs
+    {!confirm_nolock} under the global lock. *)
+
+val with_booking_settled_if_moved :
+     ?settle:settle
+  -> __context:Context.t
+  -> vm:API.ref_VM
+  -> (mark_moved:(unit -> unit) -> 'a)
+  -> 'a
+(** Run a migration on its source host. [f] calls [mark_moved] once the
+    domain has moved. If [f] then raises, every VGPU of [vm] holding a partition
+    reservation has it confirmed on the destination through [settle] (default
+    {!settle_through_master}) before the exception is re-raised, so the
+    master's cleanup, which runs after, finds nothing left to abort. A VGPU
+    holding no partition reservation is not touched, so with no placement
+    policy this does nothing. A failing [settle] is logged and the original
+    exception is raised.
+
+    Not covered: a cross-pool migration, whose reservation is in the other
+    pool's database and is left to that pool's cleanup, so here this finds
+    nothing to settle; a failure the source never sees, such as the master
+    losing the source mid-call; or [settle] itself failing. Then Abort and the
+    destination's Confirm can still run in either order, and if Abort runs
+    first the resident reference stays on the source partition while the
+    domain runs on the destination. *)

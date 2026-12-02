@@ -6361,12 +6361,7 @@ functor
           (pgpu_uuid ~__context value) ;
         (* Need to prevent the host chooser being run while these fields are being modified *)
         Helpers.with_global_lock (fun () ->
-            Db.VGPU.set_resident_on ~__context ~self ~value ;
-            Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self
-              ~value:Ref.null ;
-            Xapi_gpu_partition.apply_nolock ~__context ~self
-              ~choose:Xapi_gpu_partition.choose_reserved
-              Gpu.Gpu_partition_lifecycle.Confirm
+            Xapi_gpu_partition.confirm_nolock ~__context ~self ~pgpu:value
         )
     end
 

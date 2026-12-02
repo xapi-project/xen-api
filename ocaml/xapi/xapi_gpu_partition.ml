@@ -320,3 +320,63 @@ let reserve_nolock ~__context ~self placement =
         else
           No_free_partition
   )
+
+let confirm_nolock ~__context ~self ~pgpu =
+  Db.VGPU.set_resident_on ~__context ~self ~value:pgpu ;
+  Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self ~value:Ref.null ;
+  apply_nolock ~__context ~self ~choose:choose_reserved Lifecycle.Confirm
+
+(* -- a move that fails after the domain has moved --------------------------
+
+   Once the domain runs on the destination, the booking must end there. The
+   master's cleanup runs Abort on every outcome, and the destination's Confirm
+   arrives from its own event thread, so the two can run in either order; if
+   Abort runs first, Confirm finds nothing to promote. The source knows the
+   domain moved, so before it reports the failure it confirms the reservation
+   through the master. That call completes before the master's cleanup can
+   start, and Confirm run twice is harmless: the second finds nothing
+   scheduled. *)
+
+type settle =
+  __context:Context.t -> self:API.ref_VGPU -> pgpu:API.ref_PGPU -> unit
+
+let settle_through_master : settle =
+ fun ~__context ~self ~pgpu ->
+  Helpers.call_api_functions ~__context (fun rpc session_id ->
+      Client.Client.VGPU.atomic_set_resident_on ~rpc ~session_id ~self
+        ~value:pgpu
+  )
+
+let settle_moved_bookings ~settle ~__context ~vm =
+  Db.VM.get_VGPUs ~__context ~self:vm
+  |> List.iter (fun self ->
+      let partition = get_binding ~__context ~self Scheduled in
+      let pgpu = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
+      if partition <> Ref.null && pgpu <> Ref.null then (
+        info
+          "%s: VM %s moved before its migration failed: confirming VGPU %s on \
+           PGPU %s, partition %s"
+          __FUNCTION__ (Ref.string_of vm) (Ref.string_of self)
+          (Ref.string_of pgpu) (Ref.string_of partition) ;
+        try settle ~__context ~self ~pgpu
+        with e ->
+          warn "%s: VGPU %s of VM %s not confirmed on PGPU %s: %s" __FUNCTION__
+            (Ref.string_of self) (Ref.string_of vm) (Ref.string_of pgpu)
+            (Printexc.to_string e)
+      )
+  )
+
+let with_booking_settled_if_moved ?(settle = settle_through_master) ~__context
+    ~vm f =
+  let moved = ref false in
+  try f ~mark_moved:(fun () -> moved := true)
+  with e ->
+    Backtrace.is_important e ;
+    ( if !moved then
+        try settle_moved_bookings ~settle ~__context ~vm
+        with e' ->
+          (* Never let the settle hide why the migration failed. *)
+          warn "%s: bookings of VM %s not settled: %s" __FUNCTION__
+            (Ref.string_of vm) (Printexc.to_string e')
+    ) ;
+    raise e

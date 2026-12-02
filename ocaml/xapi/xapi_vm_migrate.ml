@@ -573,7 +573,11 @@ let pool_migrate_unwrapped ~mark_moved ~__context ~vm ~host ~options =
 let pool_migrate ~__context ~vm ~host ~options =
   Vgpuops.with_vfs_restored_unless_moved ~__context ~vm
     ~read_attached:(attached_vgpu_vfs ~__context ~vm) (fun ~mark_moved ->
-      pool_migrate_unwrapped ~mark_moved ~__context ~vm ~host ~options
+      Xapi_gpu_partition.with_booking_settled_if_moved ~__context ~vm
+        (fun ~mark_moved:mark_settled ->
+          let mark_moved () = mark_moved () ; mark_settled () in
+          pool_migrate_unwrapped ~mark_moved ~__context ~vm ~host ~options
+      )
   )
 
 (* CA-328075 after a migration of an NVidia SRIOV vGPU the VM still
@@ -1954,13 +1958,18 @@ let migrate_send_unwrapped ~mark_moved ~__context ~vm ~dest ~live:_ ~vdi_map
   )
 
 (* As for pool_migrate. For a cross-pool migration this VM's VGPU.PCI was
-   never rewritten, so the restore finds nothing to change. *)
+   never rewritten and no partition was reserved in this pool, so neither the
+   restore nor the settle finds anything to change. *)
 let migrate_send' ~__context ~vm ~dest ~live ~vdi_map ~vdi_format_map ~vif_map
     ~vgpu_map ~options =
   Vgpuops.with_vfs_restored_unless_moved ~__context ~vm
     ~read_attached:(attached_vgpu_vfs ~__context ~vm) (fun ~mark_moved ->
-      migrate_send_unwrapped ~mark_moved ~__context ~vm ~dest ~live ~vdi_map
-        ~vdi_format_map ~vif_map ~vgpu_map ~options
+      Xapi_gpu_partition.with_booking_settled_if_moved ~__context ~vm
+        (fun ~mark_moved:mark_settled ->
+          let mark_moved () = mark_moved () ; mark_settled () in
+          migrate_send_unwrapped ~mark_moved ~__context ~vm ~dest ~live ~vdi_map
+            ~vdi_format_map ~vif_map ~vgpu_map ~options
+      )
   )
 
 let migration_type ~__context ~remote =

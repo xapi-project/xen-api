@@ -422,9 +422,171 @@ module Through_vgpuops = struct
       (refs_of ~__context ~self)
 end
 
+(* -- a failure after the domain has moved ---------------------------------- *)
+
+module After_the_move = struct
+  exception Migration_failed
+
+  exception Settle_failed
+
+  (* A VM whose VGPU runs on [a] and has [b]'s partition reserved, as when
+     the source starts the migration. *)
+  let setup () =
+    let __context = Test_common.make_test_database () in
+    let a, b, self = make_pool ~__context in
+    let vm = Test_common.make_vm ~__context () in
+    Db.VGPU.set_VM ~__context ~self ~value:vm ;
+    let r = reserve ~__context ~self ~dest:b (picks b.partition) in
+    Alcotest.check reservation_t "fixture: the destination is reserved"
+      (P.Reserved b.partition) r ;
+    (__context, a, b, vm, self)
+
+  (* What the master runs for the source's call, without the RPC. *)
+  let settle_directly calls : P.settle =
+   fun ~__context ~self ~pgpu ->
+    incr calls ;
+    P.confirm_nolock ~__context ~self ~pgpu
+
+  (* Run [f] as the source's migration, catching what it re-raises. *)
+  let on_source ~__context ~vm ~settle f =
+    try
+      P.with_booking_settled_if_moved ~settle ~__context ~vm f ;
+      None
+    with e -> Some e
+
+  let check_on_destination ~__context msg (a, b, self) =
+    check_free ~__context (msg ^ ": the source is released") a ;
+    check_holds ~__context (msg ^ ": the destination is held") b self
+
+  (* The race the settle closes: the master's Abort first, then the
+     destination's Confirm late. *)
+  let test_moved_then_failed_settles () =
+    let __context, a, b, vm, self = setup () in
+    let calls = ref 0 in
+    let raised =
+      on_source ~__context ~vm ~settle:(settle_directly calls)
+        (fun ~mark_moved -> mark_moved () ; raise Migration_failed
+      )
+    in
+    Alcotest.(check bool)
+      "the migration's own error is re-raised" true
+      (raised = Some Migration_failed) ;
+    Alcotest.(check int) "the VGPU is settled once" 1 !calls ;
+    clear ~__context ~self ;
+    check_on_destination ~__context "after the master's Abort" (a, b, self) ;
+    confirm ~__context ~self ~dest:b ;
+    check_on_destination ~__context "after the destination's late Confirm"
+      (a, b, self)
+
+  (* Control: without the settle, the same order leaves the booking on the
+     source while the domain runs on the destination - the bug itself, so the
+     test above can fail. *)
+  let test_unsettled_abort_first_strands_the_booking () =
+    let __context, a, b, _, self = setup () in
+    clear ~__context ~self ;
+    confirm ~__context ~self ~dest:b ;
+    check_holds ~__context "the source is still held" a self ;
+    check_free ~__context "the destination looks free" b
+
+  (* The destination's Confirm first, then the settle: nothing is scheduled
+     any more, so it is not called and the booking stays put. *)
+  let test_confirm_first_then_settle_is_harmless () =
+    let __context, a, b, vm, self = setup () in
+    confirm ~__context ~self ~dest:b ;
+    let calls = ref 0 in
+    let (_ : exn option) =
+      on_source ~__context ~vm ~settle:(settle_directly calls)
+        (fun ~mark_moved -> mark_moved () ; raise Migration_failed
+      )
+    in
+    Alcotest.(check int) "nothing left to settle" 0 !calls ;
+    clear ~__context ~self ;
+    check_on_destination ~__context "after both" (a, b, self)
+
+  let test_not_moved_is_not_settled () =
+    let __context, a, b, vm, self = setup () in
+    let calls = ref 0 in
+    let (_ : exn option) =
+      on_source ~__context ~vm ~settle:(settle_directly calls)
+        (fun ~mark_moved:_ -> raise Migration_failed
+      )
+    in
+    Alcotest.(check int) "a failure before the move settles nothing" 0 !calls ;
+    clear ~__context ~self ;
+    check_holds ~__context "the source is still held" a self ;
+    check_free ~__context "the destination reservation is released" b
+
+  let test_success_is_not_settled () =
+    let __context, _, _, vm, _ = setup () in
+    let calls = ref 0 in
+    let raised =
+      on_source ~__context ~vm ~settle:(settle_directly calls)
+        (fun ~mark_moved -> mark_moved ()
+      )
+    in
+    Alcotest.(check bool) "nothing raised" true (raised = None) ;
+    Alcotest.(check int) "a successful migration settles nothing" 0 !calls
+
+  let test_settle_failure_keeps_the_original_error () =
+    let __context, _, _, vm, _ = setup () in
+    let settle ~__context:_ ~self:_ ~pgpu:_ = raise Settle_failed in
+    let raised =
+      on_source ~__context ~vm ~settle (fun ~mark_moved ->
+          mark_moved () ; raise Migration_failed
+      )
+    in
+    Alcotest.(check bool)
+      "the migration's error, not the settle's" true
+      (raised = Some Migration_failed)
+
+  (* With no placement policy no partition is reserved, so nothing is
+     settled, whatever fails. *)
+  let test_unplaced_is_not_settled () =
+    let __context = Test_common.make_test_database () in
+    let _, b, _ = make_pool ~__context in
+    let vm = Test_common.make_vm ~__context () in
+    let self = Test_common.make_vgpu ~__context ~vM:vm () in
+    let (_ : P.reservation) = reserve ~__context ~self ~dest:b P.Unplaced in
+    let calls = ref 0 in
+    let (_ : exn option) =
+      on_source ~__context ~vm ~settle:(settle_directly calls)
+        (fun ~mark_moved -> mark_moved () ; raise Migration_failed
+      )
+    in
+    Alcotest.(check int) "no reservation, no settle" 0 !calls
+end
+
 let test =
   [
-    ( "a VGPU whose type needs no partition is neither refused nor asked about"
+    ( "after the move: a failure settles the booking on the destination"
+    , `Quick
+    , After_the_move.test_moved_then_failed_settles
+    )
+  ; ( "CONTROL after the move: unsettled, Abort first strands the booking"
+    , `Quick
+    , After_the_move.test_unsettled_abort_first_strands_the_booking
+    )
+  ; ( "after the move: Confirm first, then the settle, is harmless"
+    , `Quick
+    , After_the_move.test_confirm_first_then_settle_is_harmless
+    )
+  ; ( "after the move: a failure before the move settles nothing"
+    , `Quick
+    , After_the_move.test_not_moved_is_not_settled
+    )
+  ; ( "after the move: a successful migration settles nothing"
+    , `Quick
+    , After_the_move.test_success_is_not_settled
+    )
+  ; ( "after the move: a failing settle keeps the migration's error"
+    , `Quick
+    , After_the_move.test_settle_failure_keeps_the_original_error
+    )
+  ; ( "after the move: with no policy nothing is settled"
+    , `Quick
+    , After_the_move.test_unplaced_is_not_settled
+    )
+  ; ( "a VGPU whose type needs no partition is neither refused nor asked about"
     , `Quick
     , test_no_partition_needed_is_not_refused
     )
