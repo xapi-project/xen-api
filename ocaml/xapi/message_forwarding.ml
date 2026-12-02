@@ -1684,6 +1684,19 @@ functor
             )
           )
 
+      (* As the reservation in reserve_memory_for_vm, without its
+         assert_can_boot_here, which does not allow for storage being migrated
+         as well; intra-pool VM.migrate_send has run assert_can_migrate
+         instead. The lock is what keeps a pick from being made twice: the
+         check that a resource is free and the write that takes it must not
+         interleave with another reservation. *)
+      let allocate_vm_to_host_locked ?placement ~__context ~vm ~host ~snapshot
+          ?host_op () =
+        Helpers.with_global_lock (fun () ->
+            allocate_vm_to_host ?placement ~__context ~vm ~host ~snapshot
+              ?host_op ()
+        )
+
       (* Used by VM.start_on, VM.resume_on, VM.migrate to verify a host has enough resource and to
          'allocate_vm_to_host' (ie set the 'scheduled_to_be_resident_on' field) *)
       let reserve_memory_for_vm ?placement ~__context ~vm ~snapshot ~host
@@ -2780,8 +2793,8 @@ functor
               in
               finally
                 (fun () ->
-                  allocate_vm_to_host ~placement:migration_placement ~__context
-                    ~vm ~host ~snapshot ~host_op:`vm_migrate () ;
+                  allocate_vm_to_host_locked ~placement:migration_placement
+                    ~__context ~vm ~host ~snapshot ~host_op:`vm_migrate () ;
                   forward_internal_async ()
                 )
                 clear_migrate_op
@@ -4199,8 +4212,9 @@ functor
           (vm_uuid ~__context vm) ;
         let snapshot = Db.VM.get_record ~__context ~self:vm in
         (* Not migration_placement: the VM arriving from another pool holds no
-           partition in this one, so this is placed as a start. *)
-        VM.allocate_vm_to_host ~__context ~vm ~host:self ~snapshot ()
+           partition in this one, so this is placed as a start. Locked for the
+           same reason as intra-pool VM.migrate_send. *)
+        VM.allocate_vm_to_host_locked ~__context ~vm ~host:self ~snapshot ()
 
       let set_iscsi_iqn ~__context ~host ~value =
         info "Host.set_iscsi_iqn: host='%s' iqn='%s'"

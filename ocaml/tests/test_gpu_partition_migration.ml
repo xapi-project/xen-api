@@ -364,6 +364,51 @@ module Through_vgpuops = struct
       (source_partition, Ref.null)
       (refs_of ~__context ~self)
 
+  (* Whether this thread could take the global lock now. The mutex is not
+     re-entrant, so try_lock fails both when another thread holds it and when
+     this one does. *)
+  let global_lock_held () =
+    if Mutex.try_lock Helpers.__internal_mutex then (
+      Mutex.unlock Helpers.__internal_mutex ;
+      false
+    ) else
+      true
+
+  (* A policy that picks [partition] and records whether the global lock was
+     held when it was asked. *)
+  let probe_lock seen partition =
+    P.Placed_by
+      (fun ~__context:_ ~self:_ ->
+        seen := Some (global_lock_held ()) ;
+        Some partition
+      )
+
+  (* The check that a partition is free and the write that takes it must not
+     interleave with another reservation, so the policy runs under the lock. *)
+  let test_live_migration_reserves_under_the_lock () =
+    let __context, host, partition, _, vm, _ = setup ~partition_slices:1L in
+    let seen = ref None in
+    let snapshot = Db.VM.get_record ~__context ~self:vm in
+    Api_server_common.Forwarder.VM.allocate_vm_to_host_locked
+      ~placement:(probe_lock seen partition)
+      ~__context ~vm ~host ~snapshot () ;
+    Alcotest.(check (option bool))
+      "the policy is asked with the global lock held" (Some true) !seen ;
+    Alcotest.(check bool)
+      "and the lock is released after" false (global_lock_held ())
+
+  (* Control: the bare reservation takes no lock of its own, so the probe can
+     tell the difference and the test above can fail. *)
+  let test_bare_reservation_takes_no_lock () =
+    let __context, host, partition, _, vm, _ = setup ~partition_slices:1L in
+    let seen = ref None in
+    let snapshot = Db.VM.get_record ~__context ~self:vm in
+    Api_server_common.Forwarder.VM.allocate_vm_to_host
+      ~placement:(probe_lock seen partition)
+      ~__context ~vm ~host ~snapshot () ;
+    Alcotest.(check (option bool))
+      "without the wrapper the policy is asked unlocked" (Some false) !seen
+
   (* Positive control: the same fixture reserves when the policy picks, so
      the refusal above is the policy's answer, not a broken fixture. *)
   let test_a_pick_reserves () =
@@ -394,6 +439,14 @@ let test =
   ; ( "POSITIVE CONTROL through Vgpuops: a policy that picks reserves"
     , `Quick
     , Through_vgpuops.test_a_pick_reserves
+    )
+  ; ( "a live intra-pool migration reserves under the global lock"
+    , `Quick
+    , Through_vgpuops.test_live_migration_reserves_under_the_lock
+    )
+  ; ( "CONTROL: the bare reservation takes no lock"
+    , `Quick
+    , Through_vgpuops.test_bare_reservation_takes_no_lock
     )
   ; ( "a successful move: destination first, source released after"
     , `Quick
