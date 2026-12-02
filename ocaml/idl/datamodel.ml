@@ -8170,6 +8170,41 @@ module VGPU_type = struct
       ()
 end
 
+(** What the GPU_partition row says about its partition on the pGPU. A row is
+    destroyed, never moved to another state, once its partition is gone. Lists
+    every state from the first release on: an older xapi fails to read from
+    the database an enum value it does not know. *)
+let gpu_partition_state =
+  Enum
+    ( "gpu_partition_state"
+    , [
+        ( "pending"
+        , "The partition has not been seen on the pGPU: it is to be made, or \
+           the pGPU's last read did not show it"
+        )
+      ; ("present", "The pGPU's last read showed this partition")
+      ; ("destroying", "The partition is being destroyed")
+      ]
+    )
+
+(** Who manages a GPU_partition row. Lists every value from the first release
+    on, like the enum above. *)
+let gpu_partition_managed_by =
+  Enum
+    ( "gpu_partition_managed_by"
+    , [
+        ( "manual"
+        , "An administrator made the partition or the row, and xapi only \
+           records it"
+        )
+      ; ("xapi_managed", "xapi makes and destroys the partition itself")
+      ; ( "delegated"
+        , "Another component makes and destroys the partition, and xapi only \
+           records it"
+        )
+      ]
+    )
+
 (** Partitions of a physical GPU *)
 
 module GPU_partition = struct
@@ -8210,6 +8245,18 @@ module GPU_partition = struct
             ~default_value:(Some (VInt (-1L))) "placement_size"
             "The length of this partition's placement on the pGPU, in the same \
              units; -1 if not known"
+        ; field ~qualifier:DynamicRO ~ty:gpu_partition_state ~lifecycle:[]
+            ~default_value:(Some (VEnum "present")) "state"
+            "Whether the pGPU's last read showed this partition, or the \
+             partition is being destroyed"
+        ; field ~qualifier:StaticRO ~ty:gpu_partition_managed_by ~lifecycle:[]
+            ~default_value:(Some (VEnum "manual")) "managed_by"
+            "Who manages this partition: an administrator, xapi, or another \
+             component"
+        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[]
+            ~default_value:(Some (VInt (-1L))) "profile_id"
+            "The vendor's id of the partition profile that this partition was \
+             created with; -1 if not known"
         ]
       ()
 end

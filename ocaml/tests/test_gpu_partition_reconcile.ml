@@ -16,19 +16,21 @@ open Gpu_partition_probe
 module Geometry = Gpumon_interface.Partition_helper.V1_0.Geometry
 module R = Xapi_gpu_partition_reconcile
 
-let instance ?(gi_id = 1) ?(profile_name = "MIG 1g.24gb") ?(size = 1) start :
-    Geometry.gpu_instance =
+let instance ?(gi_id = 1) ?(profile_id = 47) ?(profile_name = "MIG 1g.24gb")
+    ?(size = 1) start : Geometry.gpu_instance =
   {
     gi_id
-  ; profile_id= 47
+  ; profile_id
   ; profile_name
   ; name_status= None
   ; placement= {start; size}
   ; compute_instances= []
   }
 
-(* A row of the GPU, as the planner reads it, with [instance]'s vendor id *)
-let row ?(profile = "MIG 1g.24gb") ?(size = 1) start : R.row =
+(* A row of the GPU, as the planner reads it, with [instance]'s vendor id and
+   profile id *)
+let row ?(profile = "MIG 1g.24gb") ?(size = 1) ?(profile_id = 47L) start : R.row
+    =
   ( Ref.make ()
   , {
       Db_actions.gPU_partition_uuid= ""
@@ -39,6 +41,9 @@ let row ?(profile = "MIG 1g.24gb") ?(size = 1) start : R.row =
     ; gPU_partition_placement_size= Int64.of_int size
     ; gPU_partition_resident_VGPUs= []
     ; gPU_partition_scheduled_VGPUs= []
+    ; gPU_partition_state= `present
+    ; gPU_partition_managed_by= `manual
+    ; gPU_partition_profile_id= profile_id
     }
   )
 
@@ -51,19 +56,23 @@ let row_key ((_, r) : R.row) =
   (r.gPU_partition_profile, Int64.to_int r.gPU_partition_placement_start)
 
 let plans name ~rows ?(create = []) ?(withheld = []) ?(unseen = [])
-    ?(renumbered = []) read =
+    ?(shown = []) ?(renumbered = []) ?(identified = []) read =
   Alcotest.test_case name `Quick @@ fun () ->
   let plan = R.plan_manual ~rows read in
   let keys = Alcotest.(list (pair string int)) in
-  Alcotest.(check (triple keys keys keys))
-    "partitions to create, withheld, and rows unseen" (create, withheld, unseen)
+  Alcotest.(check (triple keys keys (pair keys keys)))
+    "partitions to create, withheld, and rows unseen and shown"
+    (create, withheld, (unseen, shown))
     ( List.map key plan.create
     , List.map key plan.withheld
-    , List.map row_key plan.unseen
+    , (List.map row_key plan.unseen, List.map row_key plan.shown)
     ) ;
   Alcotest.(check (list (pair (pair string int) int64)))
     "rows renumbered, with their new vendor ids" renumbered
-    (List.map (fun (row, id) -> (row_key row, id)) plan.renumbered)
+    (List.map (fun (row, id) -> (row_key row, id)) plan.renumbered) ;
+  Alcotest.(check (list (pair (pair string int) int64)))
+    "rows given a profile id, with that id" identified
+    (List.map (fun (row, id) -> (row_key row, id)) plan.identified)
 
 let planning =
   [
@@ -73,10 +82,12 @@ let planning =
   ; plans "an unchanged division creates nothing"
       ~rows:[row 0]
       (divided [instance 0])
+      ~shown:[("MIG 1g.24gb", 0)]
   ; plans "only a GPU instance without a row gets one"
       ~rows:[row 0]
       (divided [instance 0; instance ~gi_id:2 1])
       ~create:[("MIG 1g.24gb", 1)]
+      ~shown:[("MIG 1g.24gb", 0)]
   ; plans "the same profile at another placement is another partition"
       ~rows:[row 0]
       (divided [instance ~gi_id:2 4])
@@ -119,10 +130,30 @@ let planning =
   ; plans "only the partition made again renumbers its row"
       ~rows:[row 0; row 1]
       (divided [instance 0; instance ~gi_id:7 1])
+      ~shown:[("MIG 1g.24gb", 0); ("MIG 1g.24gb", 1)]
       ~renumbered:[(("MIG 1g.24gb", 1), 7L)]
+  ; plans "a row without a profile id is given the read's"
+      ~rows:[row ~profile_id:(-1L) 0]
+      (divided [instance 0])
+      ~shown:[("MIG 1g.24gb", 0)]
+      ~identified:[(("MIG 1g.24gb", 0), 47L)]
+  ; plans "a row whose profile id differs from the read's is given the read's"
+      ~rows:[row ~profile_id:12L 0]
+      (divided [instance 0])
+      ~shown:[("MIG 1g.24gb", 0)]
+      ~identified:[(("MIG 1g.24gb", 0), 47L)]
+  ; plans "a row whose profile id equals the read's is not given one"
+      ~rows:[row ~profile_id:47L 0]
+      (divided [instance 0])
+      ~shown:[("MIG 1g.24gb", 0)]
+  ; plans "a row is not given a negative profile id by the read"
+      ~rows:[row ~profile_id:12L 0]
+      (divided [instance ~profile_id:(-5) 0])
+      ~shown:[("MIG 1g.24gb", 0)]
   ; plans "a partition listed twice is matched by its first listing"
       ~rows:[row 0]
       (divided [instance 0; instance ~gi_id:2 0])
+      ~shown:[("MIG 1g.24gb", 0)]
   ]
 
 (* Each row of the GPU: its profile and vendor slot id, then its placement *)
@@ -211,6 +242,199 @@ let another_gpus_identical_division_gets_its_own_rows () =
     [(("MIG 1g.24gb", 1L), (0L, 1L))]
     (rows ~__context ~self)
 
+(* The state and managed_by of each row of the GPU, by vendor slot id *)
+let states ~__context ~self =
+  Db.PGPU.get_partitions ~__context ~self
+  |> List.map (fun self ->
+      Db.GPU_partition.
+        ( get_vendor_slot_id ~__context ~self
+        , (get_state ~__context ~self, get_managed_by ~__context ~self)
+        )
+  )
+  |> List.sort compare
+
+let states_testable :
+    (int64 * (API.gpu_partition_state * API.gpu_partition_managed_by)) list
+    Alcotest.testable =
+  Alcotest.(
+    list
+      (pair int64
+         (pair
+            (testable (Fmt.of_to_string API.gpu_partition_state_to_string) ( = ))
+            (testable
+               (Fmt.of_to_string API.gpu_partition_managed_by_to_string)
+               ( = )
+            )
+         )
+      )
+  )
+
+(* A GPU with a row, 2g at 0:2 with vendor slot id 7, in [state] *)
+let gpu_with_row state =
+  let __context = Test_common.make_test_database () in
+  let self = Test_common.make_pgpu ~__context () in
+  let (_ : API.ref_GPU_partition) =
+    Test_common.make_gpu_partition ~__context ~pGPU:self ~profile:"MIG 2g.48gb"
+      ~vendor_slot_id:7L ~placement_start:0L ~placement_size:2L ~state ()
+  in
+  (__context, self)
+
+let two_g = instance ~gi_id:7 ~profile_name:"MIG 2g.48gb" ~size:2 0
+
+let new_row_is_present () =
+  let __context = Test_common.make_test_database () in
+  let self = Test_common.make_pgpu ~__context () in
+  R.apply_manual ~__context ~self (divided [instance ~gi_id:3 0]) ;
+  Alcotest.check states_testable "the new row is present and manual"
+    [(3L, (`present, `manual))]
+    (states ~__context ~self)
+
+let shown_row_stays_present () =
+  let __context, self = gpu_with_row `present in
+  R.apply_manual ~__context ~self (divided [two_g]) ;
+  Alcotest.check states_testable "the shown row"
+    [(7L, (`present, `manual))]
+    (states ~__context ~self)
+
+let unseen_row_becomes_pending () =
+  let __context, self = gpu_with_row `present in
+  R.apply_manual ~__context ~self (None_carved {mode= Enabled}) ;
+  Alcotest.check states_testable "the row the read did not show"
+    [(7L, (`pending, `manual))]
+    (states ~__context ~self)
+
+let pending_row_shown_again_becomes_present () =
+  let __context, self = gpu_with_row `pending in
+  R.apply_manual ~__context ~self (divided [two_g]) ;
+  Alcotest.check states_testable "the row shown again"
+    [(7L, (`present, `manual))]
+    (states ~__context ~self)
+
+let renumbered_row_is_present () =
+  let __context, self = gpu_with_row `pending in
+  R.apply_manual ~__context ~self
+    (divided [instance ~gi_id:9 ~profile_name:"MIG 2g.48gb" ~size:2 0]) ;
+  Alcotest.check states_testable "the renumbered row"
+    [(9L, (`present, `manual))]
+    (states ~__context ~self)
+
+let unreadable_card_keeps_states () =
+  let __context, self = gpu_with_row `pending in
+  R.apply_manual ~__context ~self
+    (Unreadable {mode= Some Enabled; reason= Xapi Card_busy}) ;
+  Alcotest.check states_testable "the row of the card that could not be read"
+    [(7L, (`pending, `manual))]
+    (states ~__context ~self)
+
+let a_destroying_row_keeps_its_state () =
+  let __context, self = gpu_with_row `destroying in
+  R.apply_manual ~__context ~self (divided [two_g]) ;
+  Alcotest.check states_testable "the row that is being destroyed"
+    [(7L, (`destroying, `manual))]
+    (states ~__context ~self)
+
+let a_destroying_row_that_is_not_shown_keeps_its_state () =
+  let __context, self = gpu_with_row `destroying in
+  R.apply_manual ~__context ~self (None_carved {mode= Enabled}) ;
+  Alcotest.check states_testable "the row that is being destroyed"
+    [(7L, (`destroying, `manual))]
+    (states ~__context ~self)
+
+let a_gpu_that_cannot_be_divided_makes_its_rows_pending () =
+  let __context, self = gpu_with_row `present in
+  R.apply_manual ~__context ~self Not_applicable ;
+  Alcotest.check states_testable "the row of the GPU that cannot be divided"
+    [(7L, (`pending, `manual))]
+    (states ~__context ~self)
+
+(* The generation of the database moves on every write *)
+let generation ~__context =
+  let db = Xapi_database.Db_ref.get_database (Context.database_of __context) in
+  Xapi_database.Db_cache_types.(Manifest.generation (Database.manifest db))
+
+let quiet_pass_writes_nothing () =
+  let __context, self = gpu_with_row `present in
+  let read = divided [two_g] in
+  R.apply_manual ~__context ~self read ;
+  let before = generation ~__context in
+  R.apply_manual ~__context ~self read ;
+  Alcotest.(check int64)
+    "the database generation after a second read of the same division" before
+    (generation ~__context)
+
+(* The profile id of each row of the GPU, by vendor slot id *)
+let profile_ids ~__context ~self =
+  Db.PGPU.get_partitions ~__context ~self
+  |> List.map (fun self ->
+      Db.GPU_partition.
+        (get_vendor_slot_id ~__context ~self, get_profile_id ~__context ~self)
+  )
+  |> List.sort compare
+
+let profile_ids_testable = Alcotest.(list (pair int64 int64))
+
+let a_new_row_gets_the_reads_profile_id () =
+  let __context = Test_common.make_test_database () in
+  let self = Test_common.make_pgpu ~__context () in
+  R.apply_manual ~__context ~self (divided [instance ~gi_id:3 0]) ;
+  Alcotest.check profile_ids_testable "the new row's profile id"
+    [(3L, 47L)]
+    (profile_ids ~__context ~self)
+
+let a_row_without_a_profile_id_gets_it_from_a_good_read () =
+  let __context, self = gpu_with_row `present in
+  Alcotest.check profile_ids_testable "the row before the read"
+    [(7L, -1L)]
+    (profile_ids ~__context ~self) ;
+  R.apply_manual ~__context ~self (divided [two_g]) ;
+  Alcotest.check profile_ids_testable "the row after the read"
+    [(7L, 47L)]
+    (profile_ids ~__context ~self)
+
+let gpu_with_profile_id profile_id =
+  let __context = Test_common.make_test_database () in
+  let self = Test_common.make_pgpu ~__context () in
+  let (_ : API.ref_GPU_partition) =
+    Test_common.make_gpu_partition ~__context ~pGPU:self ~profile:"MIG 2g.48gb"
+      ~vendor_slot_id:7L ~placement_start:0L ~placement_size:2L ~profile_id ()
+  in
+  (__context, self)
+
+let a_row_whose_profile_id_differs_from_the_read_takes_the_reads () =
+  let __context, self = gpu_with_profile_id 12L in
+  R.apply_manual ~__context ~self (divided [two_g]) ;
+  Alcotest.check profile_ids_testable "the row after a read with another id"
+    [(7L, 47L)]
+    (profile_ids ~__context ~self)
+
+let a_row_whose_profile_id_equals_the_reads_keeps_it () =
+  let __context, self = gpu_with_profile_id 47L in
+  R.apply_manual ~__context ~self (divided [two_g]) ;
+  Alcotest.check profile_ids_testable "the row after a read of the same id"
+    [(7L, 47L)]
+    (profile_ids ~__context ~self)
+
+let a_negative_profile_id_in_a_read_is_never_written () =
+  let __context, self = gpu_with_profile_id 12L in
+  R.apply_manual ~__context ~self
+    (divided
+       [
+         instance ~gi_id:7 ~profile_id:(-5) ~profile_name:"MIG 2g.48gb" ~size:2 0
+       ]
+    ) ;
+  Alcotest.check profile_ids_testable "the row after a read with a negative id"
+    [(7L, 12L)]
+    (profile_ids ~__context ~self)
+
+let a_new_row_from_a_negative_profile_id_has_none () =
+  let __context = Test_common.make_test_database () in
+  let self = Test_common.make_pgpu ~__context () in
+  R.apply_manual ~__context ~self
+    (divided [instance ~gi_id:3 ~profile_id:(-5) 0]) ;
+  Alcotest.check profile_ids_testable "the new row's profile id"
+    [(3L, -1L)]
+    (profile_ids ~__context ~self)
+
 let applying =
   Alcotest.
     [
@@ -226,6 +450,34 @@ let applying =
         a_row_that_a_good_read_no_longer_shows_is_kept
     ; test_case "another GPU's identical division gets its own rows" `Quick
         another_gpus_identical_division_gets_its_own_rows
+    ; test_case "a new row is present" `Quick new_row_is_present
+    ; test_case "a shown row stays present" `Quick shown_row_stays_present
+    ; test_case "an unseen row becomes pending" `Quick
+        unseen_row_becomes_pending
+    ; test_case "a pending row shown again becomes present" `Quick
+        pending_row_shown_again_becomes_present
+    ; test_case "a renumbered row is present" `Quick renumbered_row_is_present
+    ; test_case "an unreadable card keeps the states" `Quick
+        unreadable_card_keeps_states
+    ; test_case "a destroying row keeps its state" `Quick
+        a_destroying_row_keeps_its_state
+    ; test_case "a destroying row that is not shown keeps its state" `Quick
+        a_destroying_row_that_is_not_shown_keeps_its_state
+    ; test_case "a GPU that cannot be divided makes its rows pending" `Quick
+        a_gpu_that_cannot_be_divided_makes_its_rows_pending
+    ; test_case "a new row gets the read's profile id" `Quick
+        a_new_row_gets_the_reads_profile_id
+    ; test_case "a row without a profile id gets it from a good read" `Quick
+        a_row_without_a_profile_id_gets_it_from_a_good_read
+    ; test_case "a row whose profile id differs from the read takes the read's"
+        `Quick a_row_whose_profile_id_differs_from_the_read_takes_the_reads
+    ; test_case "a row whose profile id equals the read's keeps it" `Quick
+        a_row_whose_profile_id_equals_the_reads_keeps_it
+    ; test_case "a negative profile id in a read is never written" `Quick
+        a_negative_profile_id_in_a_read_is_never_written
+    ; test_case "a new row from a negative profile id has none" `Quick
+        a_new_row_from_a_negative_profile_id_has_none
+    ; test_case "a quiet pass writes nothing" `Quick quiet_pass_writes_nothing
     ]
 
 let test = planning @ applying

@@ -127,6 +127,12 @@ let prototyped_of_field = function
       Some "24.3.0"
   | "Cluster", "cluster_stack_version" ->
       Some "24.15.0"
+  | "GPU_partition", "profile_id" ->
+      Some "26.24.0-next"
+  | "GPU_partition", "managed_by" ->
+      Some "26.24.0-next"
+  | "GPU_partition", "state" ->
+      Some "26.24.0-next"
   | "GPU_partition", "placement_size" ->
       Some "26.24.0-next"
   | "GPU_partition", "placement_start" ->
