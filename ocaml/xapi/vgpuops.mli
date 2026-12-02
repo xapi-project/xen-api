@@ -59,7 +59,8 @@ val save_pcis : __context:Context.t -> vm:API.ref_VM -> saved_pcis
 val restore_saved_pcis :
   __context:Context.t -> vm:API.ref_VM -> saved_pcis -> unit
 (** Write the saved values back. Only for a failure where nothing has moved,
-    such as a reservation that failed part-way. *)
+    such as a reservation that failed part-way. Never raises; neither does
+    [save_pcis]. *)
 
 val source_vfs :
      __context:Context.t
@@ -69,8 +70,8 @@ val source_vfs :
   -> (API.ref_VGPU * API.ref_PCI) list
 (** [source_vfs ~__context ~vm ~host attached] maps xenopsd's view of the VM's
     vGPUs on [host] — device to the function the domain uses — to a PCI
-    record on [host] for each SR-IOV vGPU. A vGPU xenopsd does not report, or
-    whose function is not on [host], is left out and logged. *)
+    record on [host] for each NVIDIA SR-IOV vGPU. A vGPU xenopsd does not
+    report, or whose function is not on [host], is left out and logged. *)
 
 val with_vfs_restored_unless_moved :
      __context:Context.t
@@ -79,7 +80,8 @@ val with_vfs_restored_unless_moved :
   -> (mark_moved:(unit -> unit) -> 'a)
   -> 'a
 (** Run a migration on its source host. [f] calls [mark_moved] once the
-    domain has moved. If [f] raises before that, each SR-IOV vGPU's VGPU.PCI
+    domain has moved. If [f] raises before that and the VM is still running
+    on this host, each NVIDIA SR-IOV vGPU's VGPU.PCI
     is set from [read_attached] (the source xenopsd) through [source_vfs], and
     the original exception is re-raised; a failure to read or restore is only
     logged. This runs before the caller's reservation cleanup, so VGPU.PCI is

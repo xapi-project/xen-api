@@ -250,9 +250,15 @@ let list_pcis_for_passthrough ~__context ~vm :
 
 type saved_pcis = (API.ref_VGPU * API.ref_PCI) list
 
+(* Neither save_pcis nor restore_saved_pcis raises: they run on the path
+   that clears a failed reservation, which must always complete. *)
 let save_pcis ~__context ~vm =
-  Db.VM.get_VGPUs ~__context ~self:vm
-  |> List.map (fun vgpu -> (vgpu, Db.VGPU.get_PCI ~__context ~self:vgpu))
+  try
+    Db.VM.get_VGPUs ~__context ~self:vm
+    |> List.map (fun vgpu -> (vgpu, Db.VGPU.get_PCI ~__context ~self:vgpu))
+  with e ->
+    warn "%s: VM %s: %s" __FUNCTION__ (Ref.string_of vm) (Printexc.to_string e) ;
+    []
 
 let set_pcis ~__context ~vm pcis =
   List.iter
@@ -268,7 +274,10 @@ let set_pcis ~__context ~vm pcis =
     )
     pcis
 
-let restore_saved_pcis ~__context ~vm saved = set_pcis ~__context ~vm saved
+let restore_saved_pcis ~__context ~vm saved =
+  try set_pcis ~__context ~vm saved
+  with e ->
+    warn "%s: VM %s: %s" __FUNCTION__ (Ref.string_of vm) (Printexc.to_string e)
 
 let source_vfs ~__context ~vm ~host attached =
   let local_pcis =
@@ -283,9 +292,12 @@ let source_vfs ~__context ~vm ~host attached =
         with _ -> None
     )
   in
+  (* Only NVIDIA SR-IOV: xenopsd reports a function for no other vGPU, and
+     only these are exempt from the VM_HAS_PCI_ATTACHED check. *)
   Db.VM.get_VGPUs ~__context ~self:vm
   |> List.filter (fun vgpu ->
-      Xapi_vgpu.requires_passthrough ~__context ~self:vgpu = Some `VF
+      Db.VGPU.get_type ~__context ~self:vgpu |> fun self ->
+      Db.VGPU_type.get_implementation ~__context ~self = `nvidia_sriov
   )
   |> List.filter_map (fun vgpu ->
       let device = Db.VGPU.get_device ~__context ~self:vgpu in
@@ -315,9 +327,23 @@ let with_vfs_restored_unless_moved ~__context ~vm ~read_attached f =
     Backtrace.is_important e ;
     ( if not !moved then
         try
-          read_attached ()
-          |> source_vfs ~__context ~vm ~host:(Helpers.get_localhost ~__context)
-          |> set_pcis ~__context ~vm
+          let host = Helpers.get_localhost ~__context in
+          (* The failure path may already have shut the VM down, which
+             clears VGPU.PCI; only a VM still running here is restored. *)
+          let still_running_here =
+            Db.is_valid_ref __context vm
+            && Db.VM.get_resident_on ~__context ~self:vm = host
+            &&
+            match Db.VM.get_power_state ~__context ~self:vm with
+            | `Running | `Paused ->
+                true
+            | _ ->
+                false
+          in
+          if still_running_here then
+            read_attached ()
+            |> source_vfs ~__context ~vm ~host
+            |> set_pcis ~__context ~vm
         with e' ->
           (* Never let the restore hide why the migration failed. *)
           warn "%s: VGPU PCIs of VM %s not restored: %s" __FUNCTION__

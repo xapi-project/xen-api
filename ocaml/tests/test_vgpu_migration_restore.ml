@@ -38,6 +38,7 @@ type pool = {
     __context: Context.t
   ; group: API.ref_GPU_group
   ; vgpu_type: API.ref_VGPU_type
+  ; sriov: API.ref_VGPU_type
   ; source: API.ref_host
   ; dest: API.ref_host
 }
@@ -53,7 +54,11 @@ let make_pool () =
   in
   Db.VGPU_type.set_compatible_types_on_pgpu ~__context ~self:vgpu_type
     ~value:[vgpu_type] ;
-  {__context; group; vgpu_type; source; dest}
+  (* The only vGPUs xenopsd reports a function for, and the ones restored *)
+  let sriov =
+    T.make_vgpu_type ~__context ~implementation:`nvidia_sriov ~size:1L ()
+  in
+  {__context; group; vgpu_type; sriov; source; dest}
 
 (* A card on [host] with SR-IOV functions numbered [fns] on [bus]. *)
 let make_card ?(size = 8L) p ~host ~bus fns =
@@ -77,7 +82,8 @@ let make_card ?(size = 8L) p ~host ~bus fns =
   (pgpu, vfs)
 
 (* A running VM on the source whose vGPUs use [vfs], in device order. *)
-let make_vm p ~card vfs =
+let make_vm ?typ p ~card vfs =
+  let typ = Option.value typ ~default:p.sriov in
   let __context = p.__context in
   let vm = T.make_vm ~__context () in
   Db.VM.set_power_state ~__context ~self:vm ~value:`Running ;
@@ -86,7 +92,7 @@ let make_vm p ~card vfs =
     List.mapi
       (fun i vf ->
         Db.PCI.add_attached_VMs ~__context ~self:vf ~value:vm ;
-        T.make_vgpu ~__context ~vM:vm ~gPU_group:p.group ~_type:p.vgpu_type
+        T.make_vgpu ~__context ~vM:vm ~gPU_group:p.group ~_type:typ
           ~device:(string_of_int i) ~pCI:vf ~resident_on:card ()
       )
       vfs
@@ -152,18 +158,25 @@ let test_ignores_non_sriov () =
   let p = make_pool () in
   let card, vfs = make_card p ~host:p.source ~bus:0x10 [1] in
   let vm, vgpus = make_vm p ~card vfs in
-  let plain =
+  let attached = [("0", Some (address (pci_id p (first vfs))))] in
+  let classic =
     T.make_vgpu_type ~__context:p.__context ~implementation:`nvidia ()
   in
   List.iter
-    (fun self -> Db.VGPU.set_type ~__context:p.__context ~self ~value:plain)
-    vgpus ;
-  let attached = [("0", Some (address (pci_id p (first vfs))))] in
-  Alcotest.(check int)
-    "a vGPU that is not SR-IOV is never touched" 0
-    (List.length
-       (Vgpuops.source_vfs ~__context:p.__context ~vm ~host:p.source attached)
+    (fun (name, typ) ->
+      List.iter
+        (fun self -> Db.VGPU.set_type ~__context:p.__context ~self ~value:typ)
+        vgpus ;
+      Alcotest.(check int)
+        (name ^ " is never touched")
+        0
+        (List.length
+           (Vgpuops.source_vfs ~__context:p.__context ~vm ~host:p.source
+              attached
+           )
+        )
     )
+    [("a classic NVIDIA vGPU", classic); ("an MxGPU vGPU", p.vgpu_type)]
 
 (* --- with_vfs_restored_unless_moved: the decision on the source --- *)
 
@@ -190,6 +203,23 @@ let test_not_moved_restores () =
   ) ;
   Alcotest.check pci_refs
     "a failure before the move puts back the function xenopsd reports" vfs
+    (vgpu_pcis p vgpus)
+
+let test_halted_vm_not_restored () =
+  (* The failure path shut the VM down, which clears VGPU.PCI. *)
+  let p, vm, vgpus, _, dest_vfs, read_attached = setup_single () in
+  rewrite p vgpus dest_vfs ;
+  Alcotest.check_raises "the original exception is re-raised" Migration_failed
+    (fun () ->
+      run_on_source p ~vm ~read_attached (fun ~mark_moved:_ ->
+          let __context = p.__context in
+          Db.VM.set_power_state ~__context ~self:vm ~value:`Halted ;
+          Db.VM.set_resident_on ~__context ~self:vm ~value:Ref.null ;
+          rewrite p vgpus (List.map (fun _ -> Ref.null) vgpus) ;
+          raise Migration_failed
+      )
+  ) ;
+  Alcotest.check pci_refs "a halted VM keeps VGPU.PCI cleared" [Ref.null]
     (vgpu_pcis p vgpus)
 
 let test_moved_keeps_destination () =
@@ -252,7 +282,8 @@ let test_failed_reservation_restores () =
   (* Room for one vGPU only, so the second reservation fails after the first
      has rewritten VGPU.PCI. *)
   let _, dest_vfs = make_card ~size:1L p ~host:p.dest ~bus:0x20 [1; 2] in
-  let vm, vgpus = make_vm p ~card vfs in
+  (* MxGPU: reserving its free functions makes no RPC. *)
+  let vm, vgpus = make_vm ~typ:p.vgpu_type p ~card vfs in
   let __context = p.__context in
   let snapshot = Db.VM.get_record ~__context ~self:vm in
   let failed =
@@ -284,12 +315,6 @@ let metadata_setup ?(other_config = []) () =
   let dest_card, dest_vfs = make_card p ~host:p.dest ~bus:0x20 [1] in
   let vm, vgpus = make_vm p ~card vfs in
   Db.VM.set_other_config ~__context ~self:vm ~value:other_config ;
-  (* The domain's stored config carries a vGPU's function only for NVIDIA
-     SR-IOV (Xapi_xenops sriov_vf). *)
-  let sriov =
-    T.make_vgpu_type ~__context ~implementation:`nvidia_sriov ~size:1L ()
-  in
-  List.iter (fun self -> Db.VGPU.set_type ~__context ~self ~value:sriov) vgpus ;
   (* As started: xenopsd stores what create_metadata produced. *)
   let stored =
     ref
@@ -412,6 +437,7 @@ let test =
   ; ("skips what it cannot map", `Quick, test_skips_what_it_cannot_map)
   ; ("ignores non-SR-IOV vGPUs", `Quick, test_ignores_non_sriov)
   ; ("not moved: restores", `Quick, test_not_moved_restores)
+  ; ("halted VM: not restored", `Quick, test_halted_vm_not_restored)
   ; ("moved: keeps the destination", `Quick, test_moved_keeps_destination)
   ; ("success: keeps the destination", `Quick, test_success_keeps_destination)
   ; ( "domain gone: keeps the exception"
