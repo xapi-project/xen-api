@@ -17,8 +17,15 @@
 *)
 
 val create_vgpus :
-  __context:Context.t -> API.ref_host -> API.ref_VM * API.vM_t -> bool -> unit
-(** Assign a list of VGPU and/or PCI devices to a VM *)
+     ?placement:Xapi_gpu_partition.placement
+  -> __context:Context.t
+  -> API.ref_host
+  -> API.ref_VM * API.vM_t
+  -> bool
+  -> unit
+(** Assign a list of VGPU and/or PCI devices to a VM. [placement] (default
+    [Unplaced]) says where each vGPU's partition comes from; a policy that
+    finds none refuses with the same error as a card with no capacity. *)
 
 val list_pcis_for_passthrough :
   __context:Context.t -> vm:API.ref_VM -> (int * (int * int * int * int)) list
@@ -38,6 +45,7 @@ type vgpu_t
 val allocate_vgpu_to_gpu :
      ?dry_run:bool
   -> ?pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
+  -> ?placement:Xapi_gpu_partition.placement
   -> __context:Context.t
   -> API.ref_VM
   -> API.ref_host

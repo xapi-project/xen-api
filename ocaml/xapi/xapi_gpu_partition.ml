@@ -208,7 +208,10 @@ let admit ~__context ~self transition partition =
             None
       )
 
-let apply_nolock ~__context ~self ?(choose = choose_none) transition =
+(* Returns whether the chooser's pick was admitted, which is the only way a
+   caller can tell a written pick from one that was dropped: reading the
+   reference back cannot, as it may already have held the same value. *)
+let apply_admitted_nolock ~__context ~self ?(choose = choose_none) transition =
   let open Lifecycle in
   let chosen =
     Option.bind (choose ~__context ~self) (fun partition ->
@@ -232,14 +235,88 @@ let apply_nolock ~__context ~self ?(choose = choose_none) transition =
   in
   apply_ref_action ~__context ~self Resident eff.resident ;
   apply_ref_action ~__context ~self Scheduled eff.scheduled ;
-  match chosen with
+  ( match chosen with
   | Some (partition, {generation; _})
     when bindings_set eff <> [] && not (List.mem partition held) ->
       Db.VGPU.set_partition_layout_generation ~__context ~self ~value:generation
   | Some _ | None ->
       ()
+  ) ;
+  Option.is_some chosen
+
+let apply_nolock ~__context ~self ?choose transition =
+  ignore (apply_admitted_nolock ~__context ~self ?choose transition : bool)
 
 let apply ~__context ~self ?choose transition =
   Helpers.with_global_lock (fun () ->
       apply_nolock ~__context ~self ?choose transition
+  )
+
+let choose_reserved : chooser =
+ fun ~__context ~self ->
+  let partition = get_binding ~__context ~self Scheduled in
+  if partition = Ref.null then
+    None
+  else
+    Some partition
+
+(* -- moving a booking to another host --------------------------------------
+
+   A migration is not a transition of its own. The outcome table describes
+   writes on one VGPU's two references, and a move spans two hosts, so it is
+   composed from transitions that exist: Reserve on the destination, then
+   Confirm when the VM lands there. In between the VGPU holds both - the
+   source as resident, the destination as scheduled - so neither card can give
+   its partition away. Confirm moves the resident reference to the destination,
+   which is what releases the source: occupancy is read from the references,
+   and nothing refers to the source any more. An abandoned move runs Abort,
+   which clears the reservation and leaves the source held. *)
+
+type placement = Unplaced | Placed_by of chooser
+
+type reservation =
+  | Not_placed
+  | No_partition_needed
+  | Reserved of API.ref_GPU_partition
+  | No_free_partition
+
+let string_of_reservation = function
+  | Not_placed ->
+      "Not_placed"
+  | No_partition_needed ->
+      "No_partition_needed"
+  | Reserved partition ->
+      Printf.sprintf "Reserved %s" (Ref.string_of partition)
+  | No_free_partition ->
+      "No_free_partition"
+
+(* A VGPU runs on a partition when its type takes a share of one. A type
+   whose manifest gave no size - time-sliced, pass-through - does not, and
+   neither does a VGPU whose type cannot be read. *)
+let needs_partition ~__context ~self =
+  try
+    let vgpu_type = Db.VGPU.get_type ~__context ~self in
+    Db.VGPU_type.get_partition_slices ~__context ~self:vgpu_type > 0L
+  with Db_exn.DBCache_NotFound _ -> false
+
+let reserve_nolock ~__context ~self placement =
+  match placement with
+  | Unplaced ->
+      apply_nolock ~__context ~self Lifecycle.Reserve ;
+      Not_placed
+  | Placed_by _ when not (needs_partition ~__context ~self) ->
+      apply_nolock ~__context ~self Lifecycle.Reserve ;
+      No_partition_needed
+  | Placed_by choose -> (
+    match choose ~__context ~self with
+    | None ->
+        No_free_partition
+    | Some partition ->
+        let choose ~__context:_ ~self:_ = Some partition in
+        (* The pick is dropped when it is not on the card reserved at the card
+           level; a placement that cannot be written is no placement. *)
+        if apply_admitted_nolock ~__context ~self ~choose Lifecycle.Reserve then
+          Reserved partition
+        else
+          No_free_partition
   )

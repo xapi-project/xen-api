@@ -56,8 +56,8 @@ let fail_creation vm vgpu =
            )
         )
 
-let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = []) ~__context
-    vm host vgpu =
+let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = [])
+    ?(placement = Xapi_gpu_partition.Unplaced) ~__context vm host vgpu =
   (* Get all pGPU from the host *)
   let available_pgpus = Db.Host.get_PGPUs ~__context ~self:host in
   (* Get all pGPU from the required groups *)
@@ -106,8 +106,17 @@ let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = []) ~__context
           ~value:hd ;
         (* Lock-free form: this inherits the caller's lock context, exactly
            as the card-level line above does. See the note on create_vgpus. *)
-        Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu.vgpu_ref
-          Gpu.Gpu_partition_lifecycle.Reserve
+        match
+          Xapi_gpu_partition.reserve_nolock ~__context ~self:vgpu.vgpu_ref
+            placement
+        with
+        | Xapi_gpu_partition.Not_placed | No_partition_needed | Reserved _ ->
+            ()
+        | No_free_partition ->
+            (* Refused before anything is released: a VGPU being moved still
+               holds its source partition, and the caller's clear_reservations
+               drops the card-level reservation made above. *)
+            fail_creation vm vgpu
       ) ;
       (vgpu.vgpu_ref, hd) :: pre_allocate_list
 
@@ -162,7 +171,7 @@ let reserve_free_virtual_function ~__context vm impl pf =
   | _ ->
       get true
 
-let add_vgpus_to_vm ~__context host vm vgpus =
+let add_vgpus_to_vm ?placement ~__context host vm vgpus =
   debug "vGPUs allocated to VM (%s) are: %s" (Ref.string_of vm)
     (List.map (fun vgpu -> Ref.string_of vgpu.vgpu_ref) vgpus
     |> String.concat ";"
@@ -174,7 +183,7 @@ let add_vgpus_to_vm ~__context host vm vgpus =
           debug "Creating passthrough VGPUs" ;
           let pgpu =
             List.assoc vgpu.vgpu_ref
-              (allocate_vgpu_to_gpu ~__context vm host vgpu)
+              (allocate_vgpu_to_gpu ?placement ~__context vm host vgpu)
           in
           let pci = Db.PGPU.get_PCI ~__context ~self:pgpu in
           add_pcis_to_vm ~__context host vm vgpu pci
@@ -183,7 +192,7 @@ let add_vgpus_to_vm ~__context host vm vgpus =
           debug "Creating SR-IOV VGPUs" ;
           let pgpu =
             List.assoc vgpu.vgpu_ref
-              (allocate_vgpu_to_gpu ~__context vm host vgpu)
+              (allocate_vgpu_to_gpu ?placement ~__context vm host vgpu)
           in
           let impl =
             Db.VGPU.get_type ~__context ~self:vgpu.vgpu_ref |> fun self ->
@@ -195,7 +204,7 @@ let add_vgpus_to_vm ~__context host vm vgpus =
       | None ->
           Pool_features.assert_enabled ~__context ~f:Features.VGPU ;
           debug "Creating virtual VGPUs" ;
-          ignore (allocate_vgpu_to_gpu ~__context vm host vgpu)
+          ignore (allocate_vgpu_to_gpu ?placement ~__context vm host vgpu)
     )
     vgpus
 
@@ -205,7 +214,7 @@ let add_vgpus_to_vm ~__context host vm vgpus =
  * only on the pool master, and with the global lock held. We therefore do not
  * need any further locking in any of the functions above, where resources are
  * reserved. *)
-let create_vgpus ~__context host (vm, vm_r) hvm =
+let create_vgpus ?placement ~__context host (vm, vm_r) hvm =
   let vgpus = vgpus_of_vm ~__context vm_r in
   if vgpus <> [] && not hvm then
     raise
@@ -214,7 +223,7 @@ let create_vgpus ~__context host (vm, vm_r) hvm =
          , ["vGPU- and GPU-passthrough needs HVM"]
          )
       ) ;
-  add_vgpus_to_vm ~__context host vm vgpus
+  add_vgpus_to_vm ?placement ~__context host vm vgpus
 
 (* This function is called from Xapi_xenops, after forwarding, so possibly on a slave. *)
 let list_pcis_for_passthrough ~__context ~vm :
