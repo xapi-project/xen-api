@@ -1191,6 +1191,12 @@ let gen_cmds rpc session_id =
           ["uuid"; "vendor-name"; "model-name"; "max-resolution"; "max-heads"]
           rpc session_id
       )
+    ; Client.GPU_partition.(
+        mk get_all_records_where get_by_uuid gpu_partition_record
+          "gpu-partition" []
+          ["uuid"; "pgpu-uuid"; "profile"; "vendor-slot-id"; "state"]
+          rpc session_id
+      )
     ; Client.DR_task.(
         mk get_all_records_where get_by_uuid dr_task_record "drtask" [] [] rpc
           session_id
