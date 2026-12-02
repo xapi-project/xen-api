@@ -303,6 +303,8 @@ let prototyped_of_field = function
       None
 
 let prototyped_of_message = function
+  | "GPU_partition", "destroy" ->
+      Some "26.24.0-next"
   | "Rate_limit", "set_fill_rate" ->
       Some "26.17.0"
   | "Rate_limit", "set_burst_size" ->

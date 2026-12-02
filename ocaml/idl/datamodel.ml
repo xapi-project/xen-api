@@ -8208,12 +8208,30 @@ let gpu_partition_managed_by =
 (** Partitions of a physical GPU *)
 
 module GPU_partition = struct
+  let destroy =
+    call ~name:"destroy" ~lifecycle:[]
+      ~doc:
+        "Delete a partition's row when its partition is not on the pGPU. The \
+         partition itself is not removed from the pGPU."
+      ~params:[(Ref _gpu_partition, "self", "The partition to delete")]
+      ~errs:
+        Api_errors.
+          [
+            not_supported_during_upgrade
+          ; other_operation_in_progress
+          ; gpu_partition_in_use_by_vm
+          ; gpu_partition_helper_unavailable
+          ; gpu_partition_request_refused
+          ]
+      ~allowed_roles:_R_POOL_OP ()
+
   let t =
     create_obj ~name:_gpu_partition
       ~descr:"A hardware partition of a physical GPU (pGPU)" ~doccomments:[]
       ~gen_constructor_destructor:false ~gen_events:true ~in_db:true
-      ~lifecycle:[] ~messages:[] ~messages_default_allowed_roles:_R_POOL_OP
-      ~persist:PersistEverything ~in_oss_since:None
+      ~lifecycle:[] ~messages:[destroy]
+      ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
+      ~in_oss_since:None
       ~contents:
         [
           uid _gpu_partition ~lifecycle:[]

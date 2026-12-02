@@ -3518,6 +3518,17 @@ let rec cmdtable_data : (string * cmd_spec) list =
       ; flags= []
       }
     )
+  ; ( "gpu-partition-destroy"
+    , {
+        reqd= ["uuid"]
+      ; optn= []
+      ; help=
+          "Delete the row of a GPU partition that is not on its pGPU. The \
+           partition is not removed from the pGPU."
+      ; implementation= No_fd Cli_operations.gpu_partition_destroy
+      ; flags= []
+      }
+    )
   ; ( "vgpu-create"
     , {
         reqd= ["vm-uuid"; "gpu-group-uuid"]

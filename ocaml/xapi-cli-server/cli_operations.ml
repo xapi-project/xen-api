@@ -7718,6 +7718,11 @@ let gpu_group_get_remaining_capacity printer rpc session_id params =
   in
   printer (Cli_printer.PMsg (Int64.to_string result))
 
+let gpu_partition_destroy _printer rpc session_id params =
+  let uuid = Cli_args.get "uuid" params in
+  let self = Client.GPU_partition.get_by_uuid ~rpc ~session_id ~uuid in
+  Client.GPU_partition.destroy ~rpc ~session_id ~self
+
 let vgpu_create printer rpc session_id params =
   let device =
     if Cli_args.exists "device" params then

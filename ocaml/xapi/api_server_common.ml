@@ -113,7 +113,16 @@ module Actions = struct
   module VGPU = Xapi_vgpu
   module VGPU_type = Xapi_vgpu_type
 
-  module GPU_partition = struct end
+  module GPU_partition = struct
+    include Xapi_gpu_partition
+
+    (* Xapi_gpu_partition cannot name Xapi_host, which names it through
+       Xapi_vm_lifecycle *)
+    let destroy =
+      destroy
+        ~read:(Xapi_host.read_gpu ~lock:Xapi_pgpu.gpu_lock)
+        ~hold:Xapi_host.with_gpu_partitioning_hold
+  end
 
   module PVS_site = Xapi_pvs_site
   module PVS_server = Xapi_pvs_server
