@@ -1589,12 +1589,17 @@ functor
         ) ;
         (* Once this is set concurrent VM.start calls will start checking the memory used by this VM *)
         Db.VM.set_scheduled_to_be_resident_on ~__context ~self:vm ~value:host ;
+        let saved_pcis = Vgpuops.save_pcis ~__context ~vm in
         try
           Vgpuops.create_vgpus ~__context host (vm, snapshot)
             (Helpers.will_have_qemu ~__context ~self:vm) ;
           Xapi_network_sriov_helpers.reserve_sriov_vfs ~__context ~host ~vm
         with e ->
           Backtrace.is_important e ;
+          (* create_vgpus may have rewritten VGPU.PCI before failing; nothing
+             has moved, so put the saved values back before the reservations
+             are cleared. *)
+          Vgpuops.restore_saved_pcis ~__context ~vm saved_pcis ;
           clear_vif_reservations ~__context ~vm ;
           clear_reservations ~__context ~vm ;
           raise e

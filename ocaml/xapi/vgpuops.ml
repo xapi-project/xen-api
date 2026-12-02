@@ -240,3 +240,87 @@ let list_pcis_for_passthrough ~__context ~vm :
     |> List.filter_map pcis_of_vgpu
     |> List.concat
   with _ -> []
+
+(* Reserving a host for a VM (create_vgpus -> add_pcis_to_vm) writes the
+   destination's PCI function into VGPU.PCI of each SR-IOV vGPU before the VM
+   has moved. If the migration then fails, VGPU.PCI must name the function the
+   VM is still using; otherwise it disagrees with VM.attached_PCIs and every
+   later migration, suspend and checkpoint is refused with
+   VM_HAS_PCI_ATTACHED. *)
+
+type saved_pcis = (API.ref_VGPU * API.ref_PCI) list
+
+let save_pcis ~__context ~vm =
+  Db.VM.get_VGPUs ~__context ~self:vm
+  |> List.map (fun vgpu -> (vgpu, Db.VGPU.get_PCI ~__context ~self:vgpu))
+
+let set_pcis ~__context ~vm pcis =
+  List.iter
+    (fun (vgpu, pci) ->
+      if
+        Db.is_valid_ref __context vgpu
+        && Db.VGPU.get_PCI ~__context ~self:vgpu <> pci
+      then (
+        debug "%s: VGPU %s of VM %s back to PCI %s" __FUNCTION__
+          (Ref.string_of vgpu) (Ref.string_of vm) (Ref.string_of pci) ;
+        Db.VGPU.set_PCI ~__context ~self:vgpu ~value:pci
+      )
+    )
+    pcis
+
+let restore_saved_pcis ~__context ~vm saved = set_pcis ~__context ~vm saved
+
+let source_vfs ~__context ~vm ~host attached =
+  let local_pcis =
+    Db.Host.get_PCIs ~__context ~self:host
+    |> List.filter_map (fun pci ->
+        try
+          Some
+            ( Db.PCI.get_pci_id ~__context ~self:pci
+              |> Xenops_interface.Pci.address_of_string
+            , pci
+            )
+        with _ -> None
+    )
+  in
+  Db.VM.get_VGPUs ~__context ~self:vm
+  |> List.filter (fun vgpu ->
+      Xapi_vgpu.requires_passthrough ~__context ~self:vgpu = Some `VF
+  )
+  |> List.filter_map (fun vgpu ->
+      let device = Db.VGPU.get_device ~__context ~self:vgpu in
+      let skip why =
+        warn "%s: VGPU %s (device %s) of VM %s: %s; not restored" __FUNCTION__
+          (Ref.string_of vgpu) device (Ref.string_of vm) why ;
+        None
+      in
+      match List.assoc_opt device attached with
+      | Some (Some address) -> (
+        match List.assoc_opt address local_pcis with
+        | Some pci ->
+            Some (vgpu, pci)
+        | None ->
+            skip "xenopsd names a function that is not on this host"
+      )
+      | Some None ->
+          skip "xenopsd reports no function"
+      | None ->
+          skip "xenopsd does not know the vGPU"
+  )
+
+let with_vfs_restored_unless_moved ~__context ~vm ~read_attached f =
+  let moved = ref false in
+  try f ~mark_moved:(fun () -> moved := true)
+  with e ->
+    Backtrace.is_important e ;
+    ( if not !moved then
+        try
+          read_attached ()
+          |> source_vfs ~__context ~vm ~host:(Helpers.get_localhost ~__context)
+          |> set_pcis ~__context ~vm
+        with e' ->
+          (* Never let the restore hide why the migration failed. *)
+          warn "%s: VGPU PCIs of VM %s not restored: %s" __FUNCTION__
+            (Ref.string_of vm) (Printexc.to_string e')
+    ) ;
+    raise e

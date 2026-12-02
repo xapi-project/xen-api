@@ -46,3 +46,41 @@ val allocate_vgpu_to_gpu :
 
 val vgpu_of_ref : __context:Context.t -> API.ref_VGPU -> vgpu_t
 (** Get a vgpu record from vgpu ref *)
+
+(** Rolling VGPU.PCI back when a migration fails. Reserving a migration
+    destination writes the destination's function into VGPU.PCI before the VM
+    moves; these put back the function the VM is still using. *)
+
+type saved_pcis
+
+val save_pcis : __context:Context.t -> vm:API.ref_VM -> saved_pcis
+(** Each vGPU's VGPU.PCI, read before a reservation rewrites it. *)
+
+val restore_saved_pcis :
+  __context:Context.t -> vm:API.ref_VM -> saved_pcis -> unit
+(** Write the saved values back. Only for a failure where nothing has moved,
+    such as a reservation that failed part-way. *)
+
+val source_vfs :
+     __context:Context.t
+  -> vm:API.ref_VM
+  -> host:API.ref_host
+  -> (string * Xenops_interface.Pci.address option) list
+  -> (API.ref_VGPU * API.ref_PCI) list
+(** [source_vfs ~__context ~vm ~host attached] maps xenopsd's view of the VM's
+    vGPUs on [host] — device to the function the domain uses — to a PCI
+    record on [host] for each SR-IOV vGPU. A vGPU xenopsd does not report, or
+    whose function is not on [host], is left out and logged. *)
+
+val with_vfs_restored_unless_moved :
+     __context:Context.t
+  -> vm:API.ref_VM
+  -> read_attached:(unit -> (string * Xenops_interface.Pci.address option) list)
+  -> (mark_moved:(unit -> unit) -> 'a)
+  -> 'a
+(** Run a migration on its source host. [f] calls [mark_moved] once the
+    domain has moved. If [f] raises before that, each SR-IOV vGPU's VGPU.PCI
+    is set from [read_attached] (the source xenopsd) through [source_vfs], and
+    the original exception is re-raised; a failure to read or restore is only
+    logged. This runs before the caller's reservation cleanup, so VGPU.PCI is
+    restored before the GPU-side booking is released. *)

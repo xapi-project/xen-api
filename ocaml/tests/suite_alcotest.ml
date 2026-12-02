@@ -10,6 +10,7 @@ let () =
      ; ("Test_vdi_allowed_operations", Test_vdi_allowed_operations.test)
      ; ("Test_vm_migrate", Test_vm_migrate.test)
      ; ("Test_no_migrate", Test_no_migrate.test)
+     ; ("Test_vgpu_migration_restore", Test_vgpu_migration_restore.test)
      ; ("Test_vm_check_operation_error", Test_vm_check_operation_error.test)
      ; ("Test_xapi_vbd_helpers", Test_xapi_vbd_helpers.test)
      ; ("Test_host", Test_host.test)
