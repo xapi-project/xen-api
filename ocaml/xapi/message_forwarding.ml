@@ -6417,7 +6417,25 @@ functor
 
     module VGPU_type = struct end
 
-    module GPU_partition = struct end
+    module GPU_partition = struct
+      include Local.GPU_partition
+
+      (* A row whose GPU is gone is a database operation on the coordinator;
+         otherwise the GPU's host reads the GPU. The rolling upgrade check is
+         made here too, so that a call refused during an upgrade is not sent to
+         a host that cannot answer it *)
+      let destroy ~__context ~self =
+        info "GPU_partition.destroy: gpu_partition = '%s'"
+          (Db.GPU_partition.get_uuid ~__context ~self) ;
+        Helpers.Checks.RPU.assert_rolling_upgrade_not_in_progress ~__context ;
+        let local_fn = Local.GPU_partition.destroy ~self in
+        match Xapi_gpu_partition.locate ~__context self with
+        | None ->
+            local_fn ~__context
+        | Some {Xapi_gpu_partition.host; _} ->
+            let remote_fn = Client.GPU_partition.destroy ~self in
+            do_op_on ~local_fn ~__context ~host ~remote_fn
+    end
 
     module LVHD = struct end
 

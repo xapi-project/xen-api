@@ -2800,6 +2800,25 @@ let release_gpu_lock ~__context ~lock =
    before the status, so a client that sees a new status sees its reason. *)
 let gpu_partitioning_m = Mutex.create ()
 
+(* How long a call that needs the lock waits for an evaluation to finish. An
+   evaluation waits up to [gpu_lock_engage_timeout] for each daemon, so a
+   shorter wait would refuse calls behind an ordinary evaluation. Provisional,
+   to be set from a measurement of how long evaluations take *)
+let gpu_partitioning_hold_bound = Mtime.Span.(30 * s)
+
+(* Runs [f] holding gpu_partitioning_m, unless an evaluation keeps it for more
+   than [gpu_partitioning_hold_bound]; then [f] does not run and the answer is
+   [`Busy] *)
+let with_gpu_partitioning_hold f =
+  match
+    Xapi_stdext_threads.Threadext.mutex_execute_within
+      ~timeout:gpu_partitioning_hold_bound gpu_partitioning_m f
+  with
+  | Some () ->
+      `Ran
+  | None ->
+      `Busy
+
 (* A bounded read: a FIFO or a large file at the path forces it off rather
    than block or fill memory *)
 let gpu_partitioning_forced () =
@@ -2879,18 +2898,38 @@ let engage_gpu_lock ~__context ~lock ~key_pending =
    a GPU sync of this host has refreshed their records, and returns the GPUs
    not read. Callers hold gpu_partitioning_m, so no other evaluation runs
    meanwhile *)
-let read_gpus ~__context ~lock ~self ~read =
+let when_start_synced read =
   match Atomic.get Xapi_pgpu.start_sync with
   | Some `Synced ->
-      Ok
-        (read ~__context ~host:self
-           ~read_card:
-             Gpu_partition_helper.(read_card_locked ~lock ~run:run_helper)
-        )
+      Ok (read ())
   | Some `Held_back | None ->
       Error
         "this start's GPU sync was held back, or has not run; a successful xe \
          pgpu-scan on this host lets its GPUs be read"
+
+let read_gpus ~__context ~lock ~self ~read =
+  when_start_synced (fun () ->
+      read ~__context ~host:self
+        ~read_card:Gpu_partition_helper.(read_card_locked ~lock ~run:run_helper)
+  )
+
+(* The one GPU [card], behind the same gate as [read_gpus]. Callers hold
+   gpu_partitioning_m *)
+let read_gpu ~__context ~lock ~card =
+  let bdf =
+    Db.PCI.get_pci_id ~__context ~self:(Db.PGPU.get_PCI ~__context ~self:card)
+  in
+  match
+    when_start_synced (fun () ->
+        Gpu_partition_helper.(read_card_locked ~lock ~run:run_helper) bdf
+    )
+  with
+  | Ok reply ->
+      Ok reply.Gpu_partition_probe.probe
+  | Error _ as e ->
+      e
+  | exception Gpu_lock.Refused refusal ->
+      Error ("the GPU lock is not engaged: " ^ Gpu_lock.describe refusal)
 
 let gpu_uuids ~__context gpus =
   String.concat ", "
@@ -3161,7 +3200,7 @@ let sync_gpu_partitioning_on ~lock ~retry ~__context =
   with_lock gpu_partitioning_m @@ fun () ->
   evaluate_gpu_partitioning ~__context ~lock ~retry
 
-let apply_operation_type = "apply_gpu_partitioning"
+let apply_operation_type = Xapi_gpu_partition.apply_operation_type
 
 (* OTHER_OPERATION_IN_PROGRESS, as at the limit, but its operation says that the
    evaluation failed, and why: no operation is running, and it is retried *)

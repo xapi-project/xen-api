@@ -1510,6 +1510,13 @@ let set_gpu_partitioning_partially_failed =
 let gpu_partitioning_status_not_reported =
   add_error "GPU_PARTITIONING_STATUS_NOT_REPORTED"
 
+let gpu_partition_in_use_by_vm = add_error "GPU_PARTITION_IN_USE_BY_VM"
+
+let gpu_partition_helper_unavailable =
+  add_error "GPU_PARTITION_HELPER_UNAVAILABLE"
+
+let gpu_partition_request_refused = add_error "GPU_PARTITION_REQUEST_REFUSED"
+
 let host_driver_no_hardware = add_error "HOST_DRIVER_NO_HARDWARE"
 
 let tls_verification_not_enabled_in_pool =

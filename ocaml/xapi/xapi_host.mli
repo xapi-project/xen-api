@@ -716,6 +716,23 @@ val apply_gpu_partitioning_by :
     OTHER_OPERATION_IN_PROGRESS, as {!apply_gpu_partitioning} raises it, on
     [Retried] *)
 
+val with_gpu_partitioning_hold : (unit -> unit) -> [`Ran | `Busy]
+(** [with_gpu_partitioning_hold f] runs [f] while holding the lock of every
+    evaluation of this host's GPU partitioning, and answers [`Ran]. If an
+    evaluation keeps the lock for longer than 30 s (a provisional value), [f]
+    does not run and the answer is [`Busy]. *)
+
+val read_gpu :
+     __context:Context.t
+  -> lock:Gpu_lock.t
+  -> card:API.ref_PGPU
+  -> (Gpu_partition_probe.t, string) result
+(** What a read of the one GPU [card] finds, when this start's GPU sync has
+    refreshed the GPU records, as {!read_gpus} requires. [Error] says why the
+    GPU was not read: the sync was held back or has not run, or the GPU lock
+    is not engaged. A read that ran and failed is [Ok] of an unreadable
+    reply. Callers hold the lock of {!with_gpu_partitioning_hold}. *)
+
 (* Below exposed only for ease of testing *)
 
 val scan_answer : __context:Context.t -> gpu_partitioning_outcome -> unit

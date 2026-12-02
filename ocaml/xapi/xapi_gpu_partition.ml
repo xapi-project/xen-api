@@ -133,6 +133,91 @@ let occupants ~__context ~self:partition =
           (Db.GPU_partition.get_scheduled_VGPUs ~__context ~self:partition)
       |> Xapi_stdext_std.Listext.List.setify
 
+type hold = (unit -> unit) -> [`Ran | `Busy]
+
+(* The operation that the host's evaluations are named by when a caller that
+   waits for them is refused as busy: the one name, for every such refusal *)
+let apply_operation_type = "apply_gpu_partitioning"
+
+let refuse code args = raise (Api_errors.Server_error (code, args))
+
+let vm_refs ~__context vgpus =
+  vgpus |> List.map (fun self -> Ref.string_of (Db.VGPU.get_VM ~__context ~self))
+
+(* Under the hold, with the card read: a partition the card still shows is
+   left to the call that removes it from the card; one it does not show goes
+   if no VM uses it. A partition that this row withheld from being recorded
+   is recorded from the same read.
+
+   [probe] must not be [Unreadable]: the caller refuses that read first, as
+   planning it shows nothing, which would delete the row. The row is deleted
+   before the card's rows are recorded, so it stays deleted if recording
+   raises, and the next reconcile pass records the rest *)
+let destroy_if_off_card ~__context ~self ~card probe =
+  let row = (self, Db.GPU_partition.get_record_internal ~__context ~self) in
+  let shown =
+    match Xapi_gpu_partition_reconcile.plan_manual ~rows:[row] probe with
+    | {Xapi_gpu_partition_reconcile.shown= _ :: _; _} ->
+        true
+    | {shown= []; _} ->
+        false
+  in
+  let uuid = Db.GPU_partition.get_uuid ~__context ~self in
+  if shown then
+    refuse Api_errors.gpu_partition_request_refused
+      [
+        Ref.string_of card
+      ; "partition_on_card"
+      ; "the partition " ^ uuid ^ " is still on the GPU"
+      ]
+  else
+    match occupants ~__context ~self with
+    | _ :: _ as vgpus ->
+        refuse Api_errors.gpu_partition_in_use_by_vm
+          (Ref.string_of self :: vm_refs ~__context vgpus)
+    | [] ->
+        (* A VGPU's booking is written under the global lock on the
+           coordinator, and this check is not under that lock. That is safe
+           today: no production code passes a chooser, so no VGPU gets a
+           partition reference. The first chooser that does must pick a row
+           only after checking, under the global lock, that this delete cannot
+           remove it at the same time *)
+        Db.GPU_partition.destroy ~__context ~self ;
+        Xapi_gpu_partition_reconcile.apply_manual ~__context ~self:card probe
+
+let destroy ~__context ~self ~read ~hold =
+  Helpers.Checks.RPU.assert_rolling_upgrade_not_in_progress ~__context ;
+  match locate ~__context self with
+  | None ->
+      Db.GPU_partition.destroy ~__context ~self
+  | Some {card; host; _} -> (
+      let unavailable reason message =
+        refuse Api_errors.gpu_partition_helper_unavailable
+          [Ref.string_of host; reason; message]
+      in
+      let under_hold () =
+        match read ~__context ~card with
+        | Error message ->
+            unavailable "card_not_read" message
+        | Ok (Gpu_partition_probe.Unreadable {reason; _}) ->
+            let reason = Gpu_partition_probe.string_of_reason reason in
+            unavailable reason ("the GPU could not be read: " ^ reason)
+        | Ok probe ->
+            destroy_if_off_card ~__context ~self ~card probe
+      in
+      match hold under_hold with
+      | `Ran ->
+          ()
+      | `Busy ->
+          refuse Api_errors.other_operation_in_progress
+            [
+              "host"
+            ; Ref.string_of host
+            ; apply_operation_type
+            ; Ref.string_of Ref.null
+            ]
+    )
+
 let clear_destroyed_refs ~__context =
   let clear self binding =
     let partition = get_binding ~__context ~self binding in
