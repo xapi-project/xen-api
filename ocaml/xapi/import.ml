@@ -308,7 +308,9 @@ let assert_can_live_import_vgpu ~__context vgpu_record =
   in
   (* Only a refusal means "this PGPU has no room". Anything else that goes
      wrong while deciding, such as a database error or a cancelled task, is
-     a failure of that PGPU's check, not a missing GPU. *)
+     a failure of that PGPU's check, not a missing GPU. A type whose
+     definition has not been read fits no PGPU, so that is reported as
+     itself. *)
   let check pgpu =
     match
       Xapi_pgpu_helpers.get_remaining_capacity_internal ~__context ~self:pgpu
@@ -323,31 +325,35 @@ let assert_can_live_import_vgpu ~__context vgpu_record =
         | Insufficient_capacity _
         | Group_contains_no_pgpus _ ) ->
         `Refused
-    | Error (Unexpected Division_by_zero) ->
-        (* A VGPU type created by an import has size 0 until its
-           definition is read from the driver; the capacity sum divides by
-           it. Keep treating that as no room for now. *)
-        `Refused
+    | Error (Type_definition_unavailable _ as r) ->
+        `Undefined r
     | Error (Unexpected e) ->
         `Failed e
   in
   (* Every PGPU is checked, so the outcome does not depend on the order the
      database returns them in: one PGPU that fits is enough, and a failure
-     on another is only logged. With none that fits, the first failure is
-     raised. *)
+     on another is only logged. With none that fits, a type whose definition
+     has not been read is reported first, since it holds for every PGPU;
+     otherwise the first failure is raised. *)
   let outcomes = List.map (fun pgpu -> (pgpu, check pgpu)) local_pgpus in
   let failures =
     List.filter_map
       (function
-        | pgpu, `Failed e -> Some (pgpu, e) | _, (`Fits | `Refused) -> None
+        | pgpu, `Failed e ->
+            Some (pgpu, e)
+        | _, (`Fits | `Refused | `Undefined _) ->
+            None
         )
       outcomes
   in
   let capacity_exists =
     List.exists (function _, `Fits -> true | _ -> false) outcomes
   in
-  match (capacity_exists, failures) with
-  | true, _ ->
+  let undefined =
+    List.filter_map (function _, `Undefined r -> Some r | _ -> None) outcomes
+  in
+  match (capacity_exists, undefined, failures) with
+  | true, _, _ ->
       List.iter
         (fun (pgpu, e) ->
           warn "%s: checking PGPU %s for VGPU type %s failed: %s" __FUNCTION__
@@ -356,9 +362,11 @@ let assert_can_live_import_vgpu ~__context vgpu_record =
             (Printexc.to_string e)
         )
         failures
-  | false, (_, e) :: _ ->
+  | false, r :: _, _ ->
+      raise (Vgpu_refusal.to_api_error r)
+  | false, [], (_, e) :: _ ->
       raise e
-  | false, [] ->
+  | false, [], [] ->
       raise
         Api_errors.(
           Server_error

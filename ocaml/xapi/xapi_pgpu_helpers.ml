@@ -261,17 +261,33 @@ let whole_card_excluded ~__context ~self =
   | `not_in_use ->
       None
 
-(* The try covers the database reads and the division too. A failure that is
+(* An import creates a VGPU type it has not seen with size 0, to be filled in
+   when the driver's definition of the type is read. Until then there is
+   nothing to divide the PGPU's free size by. Its kind is not known either: an
+   import leaves the partition fields unset, so it is never partition-backed
+   and always reaches the time-sliced arm, where this is checked first. The
+   other arms do not read the size: a type passed through whole has size 0 by
+   design, and a partition-backed type is counted from its partition fields. *)
+let check_VGPU_type_defined ~__context ~vgpu_type =
+  if Db.VGPU_type.get_size ~__context ~self:vgpu_type = 0L then
+    Error
+      (Vgpu_refusal.Type_definition_unavailable
+         {vgpu_type= Ref.string_of vgpu_type}
+      )
+  else
+    Ok ()
+
+(* The try covers the database reads and the capacity sum. A failure that is
    not a refusal comes back as Unexpected, and each caller decides what to do
-   with it: Import raises it only when no other PGPU fits, and never for
-   Division_by_zero.
+   with it: Import raises it only when no other PGPU fits.
 
    Three arms, chosen by the type, then by the GPU's stored partition mode:
    a whole GPU passed through, a partition-backed type counted from the GPU's
    partitions, and a time-sliced type counted as before. The first and the last
-   are unchanged, but a time-sliced type is refused by a divided GPU. Before
-   either of the last two, a GPU whose partition request rules out the type's
-   kind is skipped. *)
+   are unchanged, but a time-sliced type is refused by a divided GPU, and one
+   whose size is not known yet is refused before the GPU's request or mode is
+   read. Before either of the last two, a GPU whose partition request rules
+   out the type's kind is skipped. *)
 let get_remaining_capacity_internal ~__context ~self ~vgpu_type
     ~pre_allocate_list =
   try
@@ -314,6 +330,7 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
       in
       partition_capacity ~__context ~self ~vgpu_type ~pre_allocated
     else
+      let* () = check_VGPU_type_defined ~__context ~vgpu_type in
       let* () = check_kind_requested ~__context ~self ~vgpu_type in
       match whole_card_excluded ~__context ~self with
       | Some mode ->
