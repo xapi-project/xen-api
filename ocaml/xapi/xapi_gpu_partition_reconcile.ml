@@ -26,7 +26,9 @@ type manual_plan = {
     create: Geometry.gpu_instance list
   ; withheld: Geometry.gpu_instance list
   ; unseen: row list
+  ; shown: row list
   ; renumbered: (row * int64) list
+  ; identified: (row * int64) list
 }
 
 let placement_of ((_, r) : row) : Geometry.placement =
@@ -56,6 +58,31 @@ let renumbered gpu_instances ((_, r) as row : row) =
   | Some _ | None ->
       None
 
+(* The profile id that a read gives a partition, or -1 (unknown) when the read
+   gives a negative one: a row never holds a negative id other than -1 *)
+let profile_id_of (gi : Geometry.gpu_instance) =
+  if gi.profile_id >= 0 then
+    Int64.of_int gi.profile_id
+  else
+    -1L
+
+(* A row whose stored profile id differs from the one the read gives its
+   partition takes the read's, which is the id that making the partition needs.
+   A read that gives no usable id never overwrites one *)
+let identified gpu_instances ((_, r) as row : row) =
+  match List.find_opt (same_partition row) gpu_instances with
+  | Some gi ->
+      let id = profile_id_of gi in
+      if
+        (not (Int64.equal id (-1L)))
+        && not (Int64.equal id r.Db_actions.gPU_partition_profile_id)
+      then
+        Some (row, id)
+      else
+        None
+  | None ->
+      None
+
 (* A partition of a good read is a row already, or in the way of a row or of
    a partition planned before it, or a new row *)
 let visit ~rows (create, withheld) (gi : Geometry.gpu_instance) =
@@ -78,16 +105,33 @@ let plan_manual ~rows : Gpu_partition_probe.t -> manual_plan = function
         List.fold_left (visit ~rows) ([], []) gpu_instances
       in
       let seen row = List.exists (same_partition row) gpu_instances in
+      let shown, unseen = List.partition seen rows in
       {
         create= List.rev create
       ; withheld= List.rev withheld
-      ; unseen= List.filter (fun row -> not (seen row)) rows
+      ; unseen
+      ; shown
       ; renumbered= List.filter_map (renumbered gpu_instances) rows
+      ; identified= List.filter_map (identified gpu_instances) rows
       }
   | None_carved _ | Not_applicable ->
-      {create= []; withheld= []; unseen= rows; renumbered= []}
+      {
+        create= []
+      ; withheld= []
+      ; unseen= rows
+      ; shown= []
+      ; renumbered= []
+      ; identified= []
+      }
   | Unreadable _ ->
-      {create= []; withheld= []; unseen= []; renumbered= []}
+      {
+        create= []
+      ; withheld= []
+      ; unseen= []
+      ; shown= []
+      ; renumbered= []
+      ; identified= []
+      }
 
 let string_of_instance (gi : Geometry.gpu_instance) =
   Printf.sprintf "%S at %d:%d" gi.profile_name gi.placement.start
@@ -98,16 +142,36 @@ let string_of_row ((_, r) as row : row) =
   Printf.sprintf "%s (%S at %d:%d)" r.Db_actions.gPU_partition_uuid
     r.gPU_partition_profile start size
 
+let string_of_identified (((_, r) as row : row), id) =
+  Printf.sprintf "%s, profile id %Ld to %Ld" (string_of_row row)
+    r.gPU_partition_profile_id id
+
 let string_of_renumbered (((_, r) as row : row), id) =
   Printf.sprintf "%s, vendor id %Ld to %Ld" (string_of_row row)
     r.gPU_partition_vendor_slot_id id
+
+(* A row that is being destroyed keeps that state: the call that destroys it
+   owns it. Any other row says what the last good read showed, and is written
+   only when that changes *)
+let changes_state state ((_, r) : row) =
+  match r.Db_actions.gPU_partition_state with
+  | `destroying ->
+      false
+  | (`pending | `present) as current ->
+      current <> state
+
+let set_state ~__context state ((self, _) as row : row) =
+  if changes_state state row then
+    Db.GPU_partition.set_state ~__context ~self ~value:state
 
 let apply_manual ~__context ~self read =
   let rows =
     Db.GPU_partition.get_internal_records_where ~__context
       ~expr:(Eq (Field "PGPU", Literal (Ref.string_of self)))
   in
-  let {create; withheld; unseen; renumbered} = plan_manual ~rows read in
+  let {create; withheld; unseen; shown; renumbered; identified} =
+    plan_manual ~rows read
+  in
   List.iter
     (fun (gi : Geometry.gpu_instance) ->
       Db.GPU_partition.create ~__context ~ref:(Ref.make ())
@@ -116,21 +180,40 @@ let apply_manual ~__context ~self read =
         ~vendor_slot_id:(Int64.of_int gi.gi_id)
         ~placement_start:(Int64.of_int gi.placement.start)
         ~placement_size:(Int64.of_int gi.placement.size)
+        ~state:`present ~managed_by:`manual ~profile_id:(profile_id_of gi)
     )
     create ;
+  let shown_again = List.filter (changes_state `present) shown in
+  List.iter (set_state ~__context `present) shown ;
+  List.iter (set_state ~__context `pending) unseen ;
   List.iter
     (fun ((partition, _), value) ->
       Db.GPU_partition.set_vendor_slot_id ~__context ~self:partition ~value
     )
     renumbered ;
+  List.iter
+    (fun ((partition, _), value) ->
+      Db.GPU_partition.set_profile_id ~__context ~self:partition ~value
+    )
+    identified ;
   let names f l = String.concat "; " (List.map f l) in
-  if create <> [] || withheld <> [] || unseen <> [] || renumbered <> [] then
+  let something_to_say =
+    match (create, withheld, unseen, shown_again, renumbered, identified) with
+    | [], [], [], [], [], [] ->
+        false
+    | _ ->
+        true
+  in
+  if something_to_say then
     D.info
       "%s: GPU %s: recorded [%s]; withheld, as a row is in their way: [%s]; \
-       rows the read did not show: [%s]; rows the vendor renumbered: [%s]"
+       rows the read did not show: [%s]; rows the read shows again: [%s]; rows \
+       the vendor renumbered: [%s]; rows given a profile id: [%s]"
       __FUNCTION__
       (Db.PGPU.get_uuid ~__context ~self)
       (names string_of_instance create)
       (names string_of_instance withheld)
       (names string_of_row unseen)
+      (names string_of_row shown_again)
       (names string_of_renumbered renumbered)
+      (names string_of_identified identified)
