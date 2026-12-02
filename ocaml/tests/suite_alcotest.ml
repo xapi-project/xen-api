@@ -47,6 +47,7 @@ let () =
      ; ("Test_certificates", Test_certificates.test)
      ; ("Test_caller_limit", Test_caller_limit.test)
      ; ("Test_message", Test_message.test)
+     ; ("Test_stream_vdi", Test_stream_vdi.test)
      ]
     @ Test_guest_agent.tests
     @ Test_nm.tests
@@ -78,4 +79,5 @@ let () =
     @ Test_vm_protected_fields.tests
     @ Test_network_protected_keys.tests
     @ Test_task_ownership.tests
+    @ Test_vm_message.tests
     )
