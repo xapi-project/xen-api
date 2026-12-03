@@ -260,15 +260,22 @@ let gc_VGPU_partition_refs ~__context =
   Xapi_gpu_partition.clear_destroyed_refs ~__context
 
 let gc_VGPU_types ~__context =
-  (* We delete a VGPU_type iff it does not appear in the supported_VGPU_types
-     of any PGPU _and_ there doesn't exist a VGPU with this VGPU_type *)
+  (* We delete a VGPU_type iff no PGPU supports or enables it _and_ no VGPU
+     has it. Only references are read, so that a row holding a value of a
+     later version, which this version cannot read, is deleted too. A GPU sync
+     can enable a copy of a type just after the copies' users were moved
+     (gc_VGPU_type_copies): the next pass moves that entry too, and the pass
+     after it deletes the copy *)
   let open Xapi_database.Db_filter_types in
   let garbage =
-    Db.VGPU_type.get_records_where ~__context
+    Db.VGPU_type.get_refs_where ~__context
       ~expr:
         (And
            ( Eq (Field "VGPUs", Literal "()")
-           , Eq (Field "supported_on_PGPUs", Literal "()")
+           , And
+               ( Eq (Field "supported_on_PGPUs", Literal "()")
+               , Eq (Field "enabled_on_PGPUs", Literal "()")
+               )
            )
         )
   in
@@ -277,8 +284,87 @@ let gc_VGPU_types ~__context =
       ()
   | _ ->
       debug "GC-ing the following unused and unsupported VGPU_types: [ %s ]"
-        (String.concat "; " (List.map Ref.string_of (List.map fst garbage))) ;
-      List.iter (fun (self, _) -> Db.VGPU_type.destroy ~__context ~self) garbage
+        (String.concat "; " (List.map Ref.string_of garbage)) ;
+      List.iter (fun self -> Db.VGPU_type.destroy ~__context ~self) garbage
+
+(* Moves the users of [copy], a VGPU_type with the identifier of [kept], to
+   [kept]: its VGPUs, and its entries in PGPUs' and GPU groups' lists. A field
+   that refers to a VGPU_type must be moved here too *)
+let move_VGPU_type_users ~__context ~kept (copy, r) =
+  let swap t =
+    if Ref.compare t copy = 0 then
+      kept
+    else
+      t
+  in
+  let swap_all ts = Listext.List.setify (List.map swap ts) in
+  let pgpus =
+    Listext.List.setify
+      (r.vGPU_type_supported_on_PGPUs @ r.vGPU_type_enabled_on_PGPUs)
+  in
+  info
+    "%s: VGPU_type %s (%s) is a copy of VGPU_type %s (identifier %s): moving \
+     its %d VGPUs and its entries in %d PGPU(s) to it"
+    __FUNCTION__ r.vGPU_type_uuid (Ref.string_of copy)
+    (Db.VGPU_type.get_uuid ~__context ~self:kept)
+    r.vGPU_type_identifier
+    (List.length r.vGPU_type_VGPUs)
+    (List.length pgpus) ;
+  List.iter
+    (fun self -> Db.VGPU.set_type ~__context ~self ~value:kept)
+    r.vGPU_type_VGPUs ;
+  List.iter
+    (fun self ->
+      let supported = Db.PGPU.get_supported_VGPU_types ~__context ~self in
+      let enabled = Db.PGPU.get_enabled_VGPU_types ~__context ~self in
+      let capacities =
+        Db.PGPU.get_supported_VGPU_max_capacities ~__context ~self
+      in
+      Db.PGPU.set_supported_VGPU_types ~__context ~self
+        ~value:(swap_all supported) ;
+      Db.PGPU.set_enabled_VGPU_types ~__context ~self ~value:(swap_all enabled) ;
+      Db.PGPU.set_supported_VGPU_max_capacities ~__context ~self
+        ~value:
+          (Listext.List.setify (List.map (fun (t, n) -> (swap t, n)) capacities))
+    )
+    pgpus ;
+  Listext.List.setify
+    (r.vGPU_type_supported_on_GPU_groups @ r.vGPU_type_enabled_on_GPU_groups)
+  |> List.iter (fun self ->
+      Xapi_gpu_group.update_enabled_VGPU_types ~__context ~self ;
+      Xapi_gpu_group.update_supported_VGPU_types ~__context ~self
+  )
+
+(* Keeps the first row of each identifier in Xapi_vgpu_type.kept_first's order,
+   the row that the GPU syncs' lookup uses, and moves the other rows' users to
+   it. gc_VGPU_types, run before, deletes an emptied copy at the next pass, so
+   that a sync still listing it meanwhile lists a row that exists. Rows without
+   an identifier are found by vendor and model, not by identifier, and are left
+   alone. A failure is logged, not raised: a raise ends the GC's pass, and the
+   first pass is part of the pool coordinator's start *)
+let gc_VGPU_type_copies ~__context =
+  Helpers.log_exn_continue
+    (Printf.sprintf "%s: merging copies of VGPU types" __FUNCTION__)
+    (fun () ->
+      let kept_by_identifier = Hashtbl.create 16 in
+      Db.VGPU_type.get_all_records ~__context
+      |> Xapi_vgpu_type.kept_first ~supported_on:(fun r ->
+          r.vGPU_type_supported_on_PGPUs
+      )
+      |> List.iter (fun ((self, r) as row) ->
+          match r.vGPU_type_identifier with
+          | "" ->
+              ()
+          | identifier -> (
+            match Hashtbl.find_opt kept_by_identifier identifier with
+            | None ->
+                Hashtbl.replace kept_by_identifier identifier self
+            | Some kept ->
+                move_VGPU_type_users ~__context ~kept row
+          )
+      )
+    )
+    ()
 
 let gc_PCIs ~__context =
   Db.PCI.get_all ~__context
@@ -720,6 +806,7 @@ let gc_subtask_list =
   ; ("PGPUs", gc_PGPUs)
   ; ("VGPU partition refs", gc_VGPU_partition_refs)
   ; ("VGPU_types", gc_VGPU_types)
+  ; ("VGPU_type copies", gc_VGPU_type_copies)
   ; ("PCIs", gc_PCIs)
   ; ("Features", gc_Features)
   ; ("Host patches", gc_Host_patches)

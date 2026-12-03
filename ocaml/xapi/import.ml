@@ -1765,6 +1765,7 @@ module VGPUType : HandlerTools = struct
                  defaults for now: an export does not carry them. They'll be
                  updated if and when xapi comes across the real config file. *)
               Xapi_vgpu_type.create ~__context
+                ~uuid:Uuidx.(to_string (make ()))
                 ~vendor_name:value.API.vGPU_type_vendor_name
                 ~model_name:value.API.vGPU_type_model_name
                 ~framebuffer_size:value.API.vGPU_type_framebuffer_size
@@ -1782,9 +1783,9 @@ module VGPUType : HandlerTools = struct
             )
             vgpu_type_record
         in
-        state.cleanup <-
-          (fun __context _ _ -> Db.VGPU_type.destroy ~__context ~self:vgpu_type)
-          :: state.cleanup ;
+        (* Not destroyed if the import fails: a host's GPU sync may have taken
+           it as the type's row meanwhile. The database GC deletes it once no
+           PGPU lists it and no VGPU has it *)
         state.table <- (x.cls, x.id, Ref.string_of vgpu_type) :: state.table
 end
 
