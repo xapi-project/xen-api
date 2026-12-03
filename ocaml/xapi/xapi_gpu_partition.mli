@@ -161,21 +161,25 @@ val destroy :
   -> read:
        (   __context:Context.t
         -> card:API.ref_PGPU
-        -> (Gpu_partition_probe.t, string) result
+        -> (('c, 'd) Gpu_partition_helper.observation, string) result
        )
   -> hold:hold
   -> unit
 (** [destroy ~__context ~self ~read ~hold] deletes the row [self] when its
     partition is not on the GPU; it removes no partition from the GPU. [read]
-    reads the GPU, and runs inside [hold]; an [Error] says why it could not.
-    Raises [NOT_SUPPORTED_DURING_UPGRADE] while the pool is being upgraded.
+    observes the GPU, and runs inside [hold]; an [Error] says why it could not.
+    Raises [NOT_SUPPORTED_DURING_UPGRADE] while the pool is being updated or
+    upgraded.
     If the GPU is gone from the database, the row is deleted and nothing is
     read. Otherwise, with the GPU read:
     - it shows the partition: [GPU_PARTITION_REQUEST_REFUSED], the row stays;
     - it does not, and VMs use the row: [GPU_PARTITION_IN_USE_BY_VM];
     - it does not, and no VM does: the row is deleted, and the partitions of
       the read that this row kept from being recorded are recorded now;
-    - the GPU could not be read: [GPU_PARTITION_HELPER_UNAVAILABLE];
+    - the GPU could not be read, or its observation contradicts itself or
+      cannot tell whether the GPU has partitions:
+      [GPU_PARTITION_HELPER_UNAVAILABLE];
+    - the GPU's VF count cannot be read: an internal error;
     - the hold stays busy: [OTHER_OPERATION_IN_PROGRESS].
 
     A VGPU's partition reference to the deleted row is not cleared here: it

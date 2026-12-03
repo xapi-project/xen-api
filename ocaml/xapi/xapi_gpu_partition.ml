@@ -186,7 +186,7 @@ let destroy_if_off_card ~__context ~self ~card probe =
         Xapi_gpu_partition_reconcile.apply_manual ~__context ~self:card probe
 
 let destroy ~__context ~self ~read ~hold =
-  Helpers.Checks.RPU.assert_rolling_upgrade_not_in_progress ~__context ;
+  Xapi_pgpu.assert_gpu_partitioning_can_be_enabled ~__context ;
   match locate ~__context self with
   | None ->
       Db.GPU_partition.destroy ~__context ~self
@@ -199,11 +199,39 @@ let destroy ~__context ~self ~read ~hold =
         match read ~__context ~card with
         | Error message ->
             unavailable "card_not_read" message
-        | Ok (Gpu_partition_probe.Unreadable {reason; _}) ->
-            let reason = Gpu_partition_probe.string_of_reason reason in
-            unavailable reason ("the GPU could not be read: " ^ reason)
-        | Ok probe ->
-            destroy_if_off_card ~__context ~self ~card probe
+        | Ok {Gpu_partition_helper.reply= {probe; _}; state} -> (
+            let unreadable () =
+              match probe with
+              | Gpu_partition_probe.Unreadable {reason; _} ->
+                  let reason = Gpu_partition_probe.string_of_reason reason in
+                  unavailable reason ("the GPU could not be read: " ^ reason)
+              | Partitions _ | None_carved _ | Not_applicable ->
+                  unavailable "card_not_read"
+                    "the GPU's reads contradict each other"
+            in
+            let by_probe () =
+              match probe with
+              | Unreadable _ ->
+                  unreadable ()
+              | Partitions _ | None_carved _ | Not_applicable ->
+                  destroy_if_off_card ~__context ~self ~card probe
+            in
+            (* Deleting a row writes nothing to the card, so what the order
+               refuses on does not block it, except an answer that cannot be
+               trusted *)
+            match state with
+            | Ok _ ->
+                by_probe ()
+            | Error (Contradiction | Partitions_unreadable) ->
+                unreadable ()
+            | Error
+                ( No_sriov
+                | Mode_unreadable
+                | Not_divisible
+                | Mode_pending
+                | Partitions_without_vfs ) ->
+                by_probe ()
+          )
       in
       match hold under_hold with
       | `Ran ->

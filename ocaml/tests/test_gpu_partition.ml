@@ -62,6 +62,7 @@ let test_scheduled_vgpus () =
 
 module P = Xapi_gpu_partition
 module Lifecycle = Gpu.Gpu_partition_lifecycle
+module Order = Gpu.Gpu_partition_order
 
 let resolution () =
   Alcotest.testable (Fmt.of_to_string P.string_of_resolution) ( = )
@@ -78,6 +79,10 @@ type card = {
 
 let make_card ~__context ?(host = Test_common.make_host ~__context ())
     ?(generation = 3L) () =
+  (* a pool whose hosts are all at the master's version *)
+  Db.Host.set_software_version ~__context ~self:host
+    ~value:
+      (Db.Host.get_software_version ~__context ~self:!Xapi_globs.localhost_ref) ;
   let pgpu =
     Test_common.make_pgpu ~__context ~host
       ~partition_layout_generation:generation ()
@@ -509,16 +514,42 @@ let make_row ~__context card =
   Test_common.make_gpu_partition ~__context ~pGPU:card.pgpu ~profile:"2g"
     ~placement_start:0L ~placement_size:2L ()
 
-let shows_partitions gpu_instances : Gpu_partition_probe.t =
-  Partitions {mode= Enabled; gpu_instances}
+(* The observation of a GPU whose helper writes [replies], with the VF count
+   that [num_vfs] answers, by default 16 *)
+let observe ?(exit = 0) ?(num_vfs = fun _ -> Ok (Some 16)) replies =
+  Gpu_partition_helper.observe_card ~num_vfs
+    ~read_card:(fun bdf ->
+      Gpu_partition_probe.decode
+        (Gpu_partition_probe.request ~page_size:4096 bdf)
+        (Ok
+           {
+             Gpu_partition_probe.exit= Some exit
+           ; stdout= Test_gpu_partition_helper.lines replies
+           }
+        )
+    )
+    (Xcp_pci.address_of_string Test_gpu_partition_helper.card)
 
-let shows_the_row =
+let vfs count _ = Ok count
+
+let partitions_reply gpu_instances =
+  Test_gpu_partition_helper.(
+    with_geometry Wire.Geometry.Profiles_status.Ok (Value gpu_instances)
+      partitions
+  )
+
+let shows_partitions ?num_vfs gpu_instances =
+  observe ?num_vfs [partitions_reply gpu_instances]
+
+let shows_the_row () =
   shows_partitions [instance ~profile_name:"2g" ~start:0 ~size:2]
 
-let shows_another =
+let shows_another () =
   shows_partitions [instance ~profile_name:"1g" ~start:4 ~size:1]
 
-let reads probe ~__context:_ ~card:_ = Ok probe
+(* What the reads of one observation give: [observation] is a function so
+   that its phantom types are not weak *)
+let reads observation ~__context:_ ~card:_ = Ok (observation ())
 
 let reads_nothing ~__context:_ ~card:_ = Alcotest.fail "the card was read"
 
@@ -556,7 +587,7 @@ let test_destroy_card_none_carved () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
-  let none_carved : Gpu_partition_probe.t = None_carved {mode= Enabled} in
+  let none_carved () = observe [Test_gpu_partition_helper.mig_on_none_carved] in
   P.destroy ~__context ~self:row ~read:(reads none_carved) ~hold:holds ;
   Alcotest.(check bool)
     "a card that can be divided and is not has no partition: the row is deleted"
@@ -568,7 +599,7 @@ let test_destroy_card_not_applicable () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   P.destroy ~__context ~self:row
-    ~read:(reads Gpu_partition_probe.Not_applicable)
+    ~read:(reads (fun () -> observe [Test_gpu_partition_helper.not_applicable]))
     ~hold:holds ;
   Alcotest.(check bool)
     "a card that cannot be divided has no partition: the row is deleted" false
@@ -582,7 +613,7 @@ let test_destroy_records_withheld () =
   let row = make_row ~__context card in
   let withheld = instance ~profile_name:"1g" ~start:1 ~size:1 in
   P.destroy ~__context ~self:row
-    ~read:(reads (shows_partitions [withheld]))
+    ~read:(reads (fun () -> shows_partitions [withheld]))
     ~hold:holds ;
   let profiles =
     Db.PGPU.get_partitions ~__context ~self:card.pgpu
@@ -698,7 +729,19 @@ let test_destroy_unreadable () =
     )
     (fun () ->
       P.destroy ~__context ~self:row
-        ~read:(reads (Gpu_partition_probe.Unreadable {mode= None; reason}))
+        ~read:
+          (reads (fun () ->
+               Gpu_partition_probe.decode
+                 (Gpu_partition_probe.request ~page_size:4096
+                    Test_gpu_partition_helper.card
+                 )
+                 (Error Helper_crashed)
+               |> fun reply ->
+               Gpu_partition_helper.observe_card ~num_vfs:(vfs (Some 16))
+                 ~read_card:(fun _ -> reply)
+                 (Xcp_pci.address_of_string Test_gpu_partition_helper.card)
+           )
+          )
         ~hold:holds
     ) ;
   Alcotest.(check bool) "the row is kept" true (row_exists ~__context row)
@@ -741,6 +784,108 @@ let test_destroy_rolling_upgrade () =
     ~self:(Helpers.get_pool ~__context)
     ~key:Xapi_globs.rolling_upgrade_in_progress ~value:"true" ;
   check_refused ~__context "a rolling upgrade"
+    Api_errors.not_supported_during_upgrade [] row (fun () ->
+      P.destroy ~__context ~self:row ~read:(reads shows_another) ~hold:holds
+  )
+
+(* Deleting the row writes nothing to the card, so a refusal of the order
+   that is not about trusting the answer leaves the delete to the reply *)
+let check_refusal expected observation =
+  match (observation ()).Gpu_partition_helper.state with
+  | Error refusal ->
+      Alcotest.(check string)
+        "the observation's refusal"
+        (Order.string_of_refusal expected)
+        (Order.string_of_refusal refusal)
+  | Ok _ ->
+      Alcotest.fail "the observation was not refused"
+
+let deletes_the_row_despite expected observation () =
+  check_refusal expected observation ;
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  P.destroy ~__context ~self:row ~read:(reads observation) ~hold:holds ;
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
+
+let refused_for_a_refusal_that_cannot_be_trusted expected observation reason
+    message () =
+  check_refusal expected observation ;
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Alcotest.check_raises "an answer that cannot be trusted"
+    (helper_unavailable ~__context card reason message) (fun () ->
+      P.destroy ~__context ~self:row ~read:(reads observation) ~hold:holds
+  ) ;
+  Alcotest.(check bool) "the row is kept" true (row_exists ~__context row)
+
+(* The VF count differs between the observation's two reads *)
+let contradicting () =
+  let counts = ref [Some 0; Some 16] in
+  let num_vfs _ =
+    match !counts with
+    | count :: rest ->
+        counts := rest ;
+        Ok count
+    | [] ->
+        Alcotest.fail "the VF count was read a third time"
+  in
+  observe ~num_vfs [Test_gpu_partition_helper.mig_on_none_carved]
+
+let test_destroy_contradiction =
+  refused_for_a_refusal_that_cannot_be_trusted Order.Contradiction contradicting
+    "card_not_read" "the GPU's reads contradict each other"
+
+(* A divided GPU whose partitions were not read: Partitions_unreadable *)
+let partitions_unreadable () =
+  observe ~exit:75
+    [
+      Test_gpu_partition_helper.(
+        with_probe ~reason:(Value (Known In_use)) (Known Unreadable) partitions
+      )
+    ]
+
+let test_destroy_partitions_unreadable =
+  refused_for_a_refusal_that_cannot_be_trusted Order.Partitions_unreadable
+    partitions_unreadable "in_use" "the GPU could not be read: in_use"
+
+(* The refusal that the order gives for each of these observations is the one
+   that the case names: the GPU without SR-IOV, with a pending mode change,
+   and so on. A mode that was not read has no reply that shows a readable
+   probe, so that state is set on a readable reply *)
+let no_sriov () =
+  observe ~num_vfs:(vfs None) [Test_gpu_partition_helper.mig_on_none_carved]
+
+let mode_unreadable () =
+  {
+    (observe [Test_gpu_partition_helper.mig_on_none_carved]) with
+    state= Error Order.Mode_unreadable
+  }
+
+let not_divisible () = observe [Test_gpu_partition_helper.not_applicable]
+
+let mode_pending () =
+  observe
+    [
+      Test_gpu_partition_helper.(
+        none_carved |> with_mig (mig_mode Disabled Enabled)
+      )
+    ]
+
+let partitions_without_vfs () =
+  shows_partitions ~num_vfs:(vfs (Some 0))
+    [instance ~profile_name:"1g" ~start:4 ~size:1]
+
+let test_destroy_mixed_platform_versions () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Test_common.set_host_version ~__context ~host:!Xapi_globs.localhost_ref
+    ~key:Xapi_globs._platform_version "8.4.0" ;
+  Test_common.set_host_version ~__context ~host:card.host
+    ~key:Xapi_globs._platform_version "8.5.0" ;
+  check_refused ~__context "hosts of different platform versions"
     Api_errors.not_supported_during_upgrade [] row (fun () ->
       P.destroy ~__context ~self:row ~read:(reads shows_another) ~hold:holds
   )
@@ -818,4 +963,34 @@ let test =
     )
   ; ("hold_busy_past_bound_is_refused", `Quick, test_destroy_hold_busy)
   ; ("rolling_upgrade_is_refused", `Quick, test_destroy_rolling_upgrade)
+  ; ( "mixed_platform_versions_are_refused"
+    , `Quick
+    , test_destroy_mixed_platform_versions
+    )
+  ; ("contradiction_is_refused_and_kept", `Quick, test_destroy_contradiction)
+  ; ( "unreadable_partitions_are_refused_and_kept"
+    , `Quick
+    , test_destroy_partitions_unreadable
+    )
+  ; ( "no_sriov_deletes_the_row"
+    , `Quick
+    , deletes_the_row_despite Order.No_sriov no_sriov
+    )
+  ; ( "unreadable_mode_deletes_the_row"
+    , `Quick
+    , deletes_the_row_despite Order.Mode_unreadable mode_unreadable
+    )
+  ; ( "not_divisible_deletes_the_row"
+    , `Quick
+    , deletes_the_row_despite Order.Not_divisible not_divisible
+    )
+  ; ( "pending_mode_deletes_the_row"
+    , `Quick
+    , deletes_the_row_despite Order.Mode_pending mode_pending
+    )
+  ; ( "partitions_without_vfs_delete_the_row"
+    , `Quick
+    , deletes_the_row_despite Order.Partitions_without_vfs
+        partitions_without_vfs
+    )
   ]

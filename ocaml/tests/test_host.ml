@@ -729,7 +729,7 @@ let unused_gpu_lock () =
 let check_not_read msg = function
   | Error (_ : string) ->
       ()
-  | Ok (_ : Gpu_partition_probe.t) ->
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
       Alcotest.fail (msg ^ ": the GPU was read")
 
 let test_read_gpu_start_sync_held_back () =
@@ -748,7 +748,7 @@ let test_read_gpu_lock_not_engaged () =
       Alcotest.(check bool)
         "the error says the GPU lock is not engaged" true
         (String.starts_with ~prefix:"the GPU lock is not engaged: " message)
-  | Ok (_ : Gpu_partition_probe.t) ->
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
       Alcotest.fail "a GPU was read with the lock not engaged"
 
 let test_scan_answer_held_names_the_gpu () =

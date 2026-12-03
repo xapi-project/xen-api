@@ -416,6 +416,12 @@ let decoding =
       ^ "\n"
       )
       (helper_said (Known Schema_unsupported))
+  ; reads "a card with none carved that lists a GPU instance is refused"
+      [
+        with_geometry Wire.Geometry.Profiles_status.Ok (Value [gpu_instance])
+          mig_on_none_carved
+      ]
+      refused
   ; reads "a reply for another card is refused" ~asked:"0000:27:00.0"
       [partitions] refused
   ; reads "partitions without a GPU instance are refused" [later_page] refused
@@ -1120,8 +1126,29 @@ let a_vf_count_that_cannot_be_read_raises_before_the_gpu_is_read () =
   with
   | (_ : (unit, unit) Gpu_partition_helper.observation) ->
       Alcotest.fail "the GPU was observed"
-  | exception Api_errors.Server_error (code, _) ->
-      Alcotest.(check string) "error" Api_errors.internal_error code
+  | exception Api_errors.Server_error (code, args) ->
+      Alcotest.(check string) "error" Api_errors.internal_error code ;
+      Alcotest.(check (list string)) "text" ["unreadable"] args
+
+let a_vf_count_that_changes_between_the_reads_is_a_contradiction () =
+  let counts = ref [Some 0; Some 16] in
+  let num_vfs _ =
+    match !counts with
+    | count :: rest ->
+        counts := rest ;
+        Ok count
+    | [] ->
+        Alcotest.fail "the VF count was read a third time"
+  in
+  Gpu_partition_helper.observe_card ~num_vfs
+    ~read_card:(fun bdf ->
+      decode
+        (request ~page_size:4096 bdf)
+        (Ok {exit= Some 0; stdout= lines [none_carved]})
+    )
+    (Xcp_pci.address_of_string card)
+  |> summary
+  |> Alcotest.(check (pair string string)) "state, reason" ("Contradiction", "")
 
 let observing =
   [
@@ -1143,6 +1170,9 @@ let observing =
   ; Alcotest.test_case
       "a VF count that cannot be read raises before the GPU is read" `Quick
       a_vf_count_that_cannot_be_read_raises_before_the_gpu_is_read
+  ; Alcotest.test_case
+      "a VF count that changes between the reads is a contradiction" `Quick
+      a_vf_count_that_changes_between_the_reads_is_a_contradiction
   ]
 
 let test = starting_up @ decoding @ asking @ answering @ observing
