@@ -20,8 +20,6 @@ let upstream_compat_qemu_dm_wrapper = ref "qemu-wrapper"
 
 let swtpm_wrapper = ref "swtpm-wrapper"
 
-let chgrp = ref "chgrp"
-
 let modprobe = ref "/usr/sbin/modprobe"
 
 let rmmod = ref "/usr/sbin/rmmod"
@@ -83,8 +81,7 @@ let network_configuration =
 
 let essentials =
   [
-    (X_OK, "chgrp", chgrp, "path to the chgrp binary")
-  ; (X_OK, "modprobe", modprobe, "path to the modprobe binary")
+    (X_OK, "modprobe", modprobe, "path to the modprobe binary")
   ; (X_OK, "rmmod", rmmod, "path to the rmmod binary")
   ; (X_OK, "zstd", zstd, "path to the zstd binary")
   ]
