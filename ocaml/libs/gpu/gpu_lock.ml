@@ -30,12 +30,22 @@ let key_of_label = function 1 -> On | 2 -> Off | _ -> Pending
 
 let label_of_key = function Pending -> 0 | On -> 1 | Off -> 2
 
-type reason = Busy of string | Stuck of string | Unusable of string
+type helper = Read of Xcp_pci.address
+
+type reason =
+  | Busy of string
+  | Stuck of string
+  | Unusable of string
+  | Not_engaged
 
 type refusal = {reason: reason; holders: int option}
 
 let transient r =
-  match r.reason with Busy _ -> true | Stuck _ | Unusable _ -> false
+  match r.reason with
+  | Busy _ ->
+      true
+  | Stuck _ | Unusable _ | Not_engaged ->
+      false
 
 let reason_text = function
   | Busy what ->
@@ -44,6 +54,8 @@ let reason_text = function
       "a holder of the GPU lock is stuck: " ^ what
   | Unusable why ->
       "the GPU lock is unusable: " ^ why
+  | Not_engaged ->
+      "the GPU lock is not in use on this host"
 
 let describe r =
   Printf.sprintf "%s; holders: %s (see the host's log or gpu-lock-cli status)"
@@ -81,6 +93,10 @@ let local_text = function
       "enable VFs of " ^ Xcp_pci.string_of_address card
   | Vf_disable card ->
       "disable VFs of " ^ Xcp_pci.string_of_address card
+
+let helper_text = function
+  | Read card ->
+      "read " ^ Xcp_pci.string_of_address card
 
 (* A holder as a JSON object of one line, for logs: a process name cannot
    break the line *)
@@ -214,8 +230,8 @@ module Make (B : Lock_rw.S) = struct
 
   let inode_text h = Printf.sprintf "inode %d" (B.inode h)
 
-  (* a census on dom0 takes 30-60 ms, measured *)
-  let refusal_holders_timeout = Mtime.Span.(200 * ms)
+  (* a census on dom0 takes 30-60 ms, measured: four times the slowest *)
+  let refusal_holders_timeout = Mtime.Span.(240 * ms)
 
   let census t key =
     match B.holders t.backend key (waiter t refusal_holders_timeout) with
@@ -225,11 +241,20 @@ module Make (B : Lock_rw.S) = struct
         )
     | Error why ->
         ("unknown (" ^ why ^ ")", None)
+    | exception ((Unix.Unix_error _ | Sys_error _) as e) ->
+        ("unknown (" ^ Printexc.to_string e ^ ")", None)
 
   let refuse t key reason =
     let names, holders = census t key in
     D.warn "%s; holders: %s" (reason_text reason) names ;
     Error {reason; holders}
+
+  (* A system call that fails, as flock(2) may, gives a refusal, as an
+     unusable lock object does *)
+  let refusing t f =
+    try f ()
+    with Unix.Unix_error (e, call, _) ->
+      refuse t host (Unusable (call ^ ": " ^ Unix.error_message e))
 
   (* The creator; a creation follows every boot, so only an adoption is a
      warning *)
@@ -277,9 +302,15 @@ module Make (B : Lock_rw.S) = struct
       )
 
   let take t key mode waiter ~what =
+    (* a check that raises ends the hold first, as acquire does *)
+    let attested h =
+      try B.state h = Lock_rw.Attested
+      with e ->
+        Unixext.raise_with_preserved_backtrace e (fun () -> B.release h)
+    in
     let attempt on_unusable =
       match B.acquire t.backend key mode waiter with
-      | Ok h when B.state h = Lock_rw.Attested ->
+      | Ok h when attested h ->
           Ok h
       | Ok h ->
           let old = inode_text h in
@@ -306,10 +337,40 @@ module Make (B : Lock_rw.S) = struct
            ~ok:(fun h -> with_held h use)
            ~error:(fun r -> raise (Refused r))
 
+  (* No helper runs where the lock is not engaged: one given no lock file
+     would run unlocked. Neither that refusal nor a busy one is logged: a
+     caller that polls skips them, and the helper's reply names the holders *)
+  let delegate t intent ~timeout run =
+    if not (t.engaged ()) then
+      Error {reason= Not_engaged; holders= None}
+    else
+      let (Lock_rw.Lock_file path) = B.rendezvous t.backend host in
+      let ms = Int64.div (Mtime.Span.to_uint64_ns timeout) 1_000_000L in
+      let lock_args =
+        ["--lock-file=" ^ path; Printf.sprintf "--lock-timeout=%Ld" ms]
+      in
+      let outcome =
+        Result.fold ~ok:Result.ok ~error:(function
+          | `Lock_timeout ->
+              Error {reason= Busy (helper_text intent); holders= None}
+          | `Lock_unsafe ->
+              refuse t host (Unusable "the helper found it unsafe twice")
+          )
+      in
+      match run ~lock_args with
+      | Error `Lock_unsafe ->
+          let reason = "the helper found it unsafe" in
+          refusing t (fun () -> repair t host (waiter t timeout) ~reason)
+          |> Fun.flip Result.bind (fun () -> outcome (run ~lock_args))
+      | (Ok _ | Error `Lock_timeout) as first ->
+          outcome first
+
   module Gate = struct
-    let ensure t ~timeout = repair t host (waiter t timeout) ~reason:"ensure"
+    let ensure t ~timeout =
+      refusing t @@ fun () -> repair t host (waiter t timeout) ~reason:"ensure"
 
     let read_key t ~timeout =
+      refusing t @@ fun () ->
       match B.acquire t.backend host Shared (waiter t timeout) with
       | Error `Absent ->
           Ok None
@@ -319,6 +380,7 @@ module Make (B : Lock_rw.S) = struct
           with_held h (fun h -> Ok (Some (key_of_label (B.label h))))
 
     let set_key t ~timeout key =
+      refusing t @@ fun () ->
       let write h =
         B.set_label h (label_of_key key)
         |> Result.fold ~ok:Result.ok ~error:(fun why ->

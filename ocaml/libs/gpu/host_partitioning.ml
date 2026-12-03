@@ -12,7 +12,11 @@
  * GNU Lesser General Public License for more details.
  *)
 
-type reason = No_partitionable_gpu | Forced_off | Pool_disabled
+type reason =
+  | No_partitionable_gpu
+  | Forced_off
+  | Pool_disabled
+  | Helper_unavailable
 [@@deriving show {with_path= false}, enum]
 
 let token r = String.lowercase_ascii (show_reason r)
@@ -55,10 +59,11 @@ let forced_of_file ~unexpected read =
 
 let ( let* ) = Result.bind
 
-let desired ~partitionable_gpu ~forced ~pool_enabled =
+let desired ~partitionable_gpu ~forced ~pool_enabled ~helper_available =
   let open Xapi_stdext_pervasives.Pervasiveext in
   let* () = ok_if_true (partitionable_gpu ()) ~error:No_partitionable_gpu in
   let* () =
     match forced () with Not_forced -> Ok () | Forced -> Error Forced_off
   in
-  ok_if_true (pool_enabled ()) ~error:Pool_disabled
+  let* () = ok_if_true (pool_enabled ()) ~error:Pool_disabled in
+  ok_if_true (helper_available ()) ~error:Helper_unavailable

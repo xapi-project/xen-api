@@ -518,24 +518,29 @@ val gpu_lock_release_steps :
 (** For a host that holds no MIG state, from the key ([None]: no lock object,
     and none is made) and whether xapi or xenopsd takes the lock *)
 
-val sync_gpu_partitioning : __context:Context.t -> after_boot:bool -> unit
+val write_gpu_partitioning_at_start :
+  __context:Context.t -> after_boot:bool -> unit
+(** Xapi's start step, before the host can be enabled: after a boot
+    ([after_boot]) the partition modes read before it no longer hold, so every
+    GPU is marked. It takes no lock and never waits, and when it ends, raise or
+    not, evaluations begin: until then they do nothing *)
+
+val sync_gpu_partitioning : __context:Context.t -> unit
 (** Computes this host's GPU partitioning status and reason and writes both;
     on a host where partitioning is not wanted it first releases the GPU lock,
-    which can wait tens of seconds for the lock's holders and for xenopsd;
-    [after_boot] is true only at the first xapi start after a host boot *)
+    which can wait tens of seconds for the lock's holders and for xenopsd *)
 
 val apply_gpu_partitioning : __context:Context.t -> host:API.ref_host -> unit
 (** The coordinator's call to each host after the pool's setting is stored *)
 
 val emergency_disable_gpu_partitioning : __context:Context.t -> unit
 (** Writes the host's own setting that forces GPU partitioning off, then
-    applies it, except in emergency mode or before xapi's start has
-    synchronised the database *)
+    applies it, except in emergency mode or before xapi's start step has
+    run *)
 
 val emergency_reenable_gpu_partitioning : __context:Context.t -> unit
 (** Writes the host's own setting that ends the force-off, then applies it,
-    except in emergency mode or before xapi's start has synchronised the
-    database *)
+    except in emergency mode or before xapi's start step has run *)
 
 val apply_guest_agent_config : __context:Context.t -> host:API.ref_host -> unit
 
@@ -686,17 +691,38 @@ val get_ntp_synchronized : __context:Context.t -> self:API.ref_host -> bool
 val set_servertime :
   __context:Context.t -> self:API.ref_host -> value:Clock.Date.t -> unit
 
+(** How an evaluation of the host ended *)
+type gpu_partitioning_outcome =
+  | Done  (** the host is as wanted, or its GPUs are not read now *)
+  | Held of API.ref_PGPU list
+      (** a leave waits for these GPUs, which may still be divided; empty when
+          no GPU was read *)
+  | Retried of string
+      (** the evaluation failed and is retried in a minute; the cause is made
+          of fixed texts and GPU uuids, never of an exception's text *)
+
+val apply_gpu_partitioning_within :
+  __context:Context.t -> timeout:Mtime.Span.t option -> gpu_partitioning_outcome
+(** Asks for an evaluation, and returns how the latest one that covers the
+    request ended, waiting with no limit if [timeout] is [None]. If none has
+    ended within [timeout], it fails with OTHER_OPERATION_IN_PROGRESS, and that
+    evaluation still applies the setting. [Held] and [Retried] are not raised:
+    each caller words its own answer *)
+
 (* Below exposed only for ease of testing *)
 
 val gpu_partitioning_m : Mutex.t
 (** Held by every evaluation of this host's GPU partitioning *)
 
-val apply_gpu_partitioning_within :
-  __context:Context.t -> timeout:Mtime.Span.t option -> unit
-(** Asks for an evaluation, and waits for one that starts after the call, with
-    no limit if [timeout] is [None]. If none has ended within [timeout], it
-    fails with OTHER_OPERATION_IN_PROGRESS, and that evaluation still applies
-    the setting. Production code calls {!apply_gpu_partitioning} *)
+val gpu_partitioning_started : bool Atomic.t
+(** Set by {!write_gpu_partitioning_at_start}; tests set it themselves *)
+
+val sync_gpu_partitioning_on :
+     lock:Gpu_lock.t
+  -> retry:(unit -> unit)
+  -> __context:Context.t
+  -> gpu_partitioning_outcome
+(** One evaluation on the given GPU lock, which tests make their own *)
 
 val set_gpu_partitioning_forced :
      __context:Context.t

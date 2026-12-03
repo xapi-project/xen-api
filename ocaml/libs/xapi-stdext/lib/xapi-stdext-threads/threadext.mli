@@ -86,3 +86,27 @@ module ThreadRuntimeContext : sig
   val remove : unit -> unit
   (** [remove ()] removes the thread local storage of the current thread. *)
 end
+
+(** A log line that is written at once the first time, then at most once an
+    hour *)
+module Log_backoff : sig
+  (** The state of one kind of line: when the next may be written, and how many
+      were not written since the last one. Use one [t] for each place that
+      logs. *)
+  type t
+
+  val create : unit -> t
+
+  val log :
+    t -> write:(string -> unit) -> ('a, unit, string, unit) format4 -> 'a
+  (** [log t ~write fmt ...] gives [write] the formatted line the first time,
+      and after that at most once an hour, with a suffix that counts the lines
+      not written since the last one. [write] is the caller's own level
+      function, for example [warn "%s"], so each line keeps the caller's module
+      and level. A line that is not written is not formatted. *)
+
+  (**/**)
+
+  val create_with_clock : (unit -> Mtime.t) -> t
+  (** For tests: a clock of their own *)
+end

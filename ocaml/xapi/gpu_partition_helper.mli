@@ -29,17 +29,36 @@ val read_card :
 (** Reads the GPU at a PCI address: [run] gets the helper's arguments for the
     GPU, then [lock_args], which say whether the helper takes the GPU lock *)
 
+val read_card_locked :
+     lock:Gpu_lock.t
+  -> run:(string list -> Gpu_partition_probe.run_result)
+  -> string
+  -> Gpu_partition_probe.reply
+(** As [read_card], with [lock]'s lock arguments: the helper takes the host
+    GPU lock itself, shared, waiting up to 10 s for it.
+    @raise Gpu_lock.Refused when [lock] is not engaged: nothing ran. A read
+    through {!read_cards_at_start} then finds the GPU unreadable, as when the
+    helper crashes. *)
+
+val read_cards_of_host :
+     __context:Context.t
+  -> host:API.ref_host
+  -> read_card:(string -> Gpu_partition_probe.reply)
+  -> API.ref_PGPU list
+(** As {!read_cards_at_start}, with no write before the reads *)
+
 val read_cards_at_start :
      __context:Context.t
   -> host:API.ref_host
   -> read_card:(string -> Gpu_partition_probe.reply)
-  -> unit
+  -> API.ref_PGPU list
 (** For each NVIDIA GPU of [host] bound to the nvidia driver: sets
-    partition_mode to unknown, or to possibly_enabled if the GPU may still be
-    divided, then to what [read_card] answers for its PCI address. A failed
-    read affects only its own GPU, unless the failure is host-wide: then the
-    GPUs not yet read get its reason without a read. The host's other GPUs are
-    set to not_checked. *)
+    partition_mode to what [read_card] answers for its PCI address; a GPU keeps
+    its stored mode until then. A failed read affects only its own GPU, unless
+    the failure is host-wide: then the GPUs not yet read get its reason without
+    a read. A GPU whose read waited for the GPU lock in vain is not read:
+    nothing is written for it, the other GPUs are still read, and it is
+    returned. The host's other GPUs are set to not_checked. *)
 
 (** A GPU's state before a sequence of operations on it, with the reply that
     the state was read from *)

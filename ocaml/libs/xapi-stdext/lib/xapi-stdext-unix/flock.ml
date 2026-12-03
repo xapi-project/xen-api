@@ -551,3 +551,5 @@ let holders t key waiter =
   Result.map (List.map holder) (holds_of_key t key ~stop:waiter.stop)
 
 let fds_for_child h = [h.fd]
+
+let rendezvous t key = Lock_file (path t key)

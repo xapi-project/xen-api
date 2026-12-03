@@ -17,8 +17,9 @@
     wait is bounded and ends in a refusal; while [engaged] answers [false],
     nothing is locked. Take it inside the program's own locks, never around
     them; create it once per program; pass [keep_fds] to every child forked
-    under it, so that no work runs unlocked. Its takers run in the host's
-    mount namespace, where the lock's census finds them. *)
+    under it and [lock_args] to every helper, so that no work runs unlocked.
+    Its takers run in the host's mount namespace, where the lock's census
+    finds them. *)
 
 type t
 
@@ -32,6 +33,9 @@ type local =
   | Unbind of Xcp_pci.address
   | Vf_enable of Xcp_pci.address
   | Vf_disable of Xcp_pci.address
+
+(** Work done by a helper program, which takes the lock itself. *)
+type helper = Read of Xcp_pci.address  (** of a card's state: shared *)
 
 (** Why the lock was not taken, and how many held it, never who: a refusal's
     text reaches clients, so the holders are named only in the log. *)
@@ -117,13 +121,29 @@ val with_lock :
     @raise Refused when [timeout] runs out or the object stays unusable; the
     function has not run. *)
 
+val delegate :
+     t
+  -> helper
+  -> timeout:Mtime.Span.t
+  -> (lock_args:string list -> ('a, [`Lock_timeout | `Lock_unsafe]) result)
+  -> ('a, refusal) result
+(** Runs the function, which runs the helper with [lock_args], so that the
+    helper takes the lock while this process holds nothing; each run, and the
+    repair between them, waits up to [timeout]. If the helper finds the lock
+    object unsafe, it is repaired once and the function runs again; a system
+    call that fails in the repair gives a refusal. Returns a refusal without
+    running it when not engaged, as a helper given no lock file would run
+    unlocked; a busy refusal is not logged either. *)
+
 (** The gate key kept in the lock object: what GPU tools may do. A value this
     version does not know reads as [Pending], the most restrictive; every
     creation or repair sets [Pending]. *)
 type key = Pending | On | Off
 
 (** The gate: the lock object and its key, which tells GPU tools what
-    they may do. These work whether or not [engaged]. *)
+    they may do. These work whether or not [engaged]. [ensure] and the key's
+    reads and writes give a refusal, not an exception, when a system call
+    fails. *)
 module Gate : sig
   val ensure : t -> timeout:Mtime.Span.t -> (unit, refusal) result
   (** Makes the lock object usable: creates it, takes over one whose creator

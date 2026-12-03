@@ -123,6 +123,56 @@ let test_run_cannot_wait_for_itself () =
   |> Alcotest.(check string)
        "refused" {|Invalid_argument("test: a run cannot wait for itself")|}
 
+(* Delayed requests need the scheduler's loop *)
+let scheduler =
+  lazy
+    (ignore
+       (Thread.create Xapi_stdext_threads_scheduler.Scheduler.loop () : Thread.t)
+    )
+
+(* Whether [ready] holds within [bound] *)
+let eventually ready =
+  let timer = Clock.Timer.start ~duration:bound in
+  Xapi_stdext_threads.Threadext.retry
+    ~stop:(fun () -> Clock.Timer.has_expired timer)
+    (fun () ->
+      Xapi_stdext_pervasives.Pervasiveext.ok_if_true (ready ()) ~error:()
+    )
+  |> Result.is_ok
+
+let sleep span = Thread.delay (Clock.Timer.span_to_s span)
+
+let test_delayed_request_runs_after_its_delay () =
+  Lazy.force scheduler ;
+  let x, _, runs = counted () in
+  A.again_after x Mtime.Span.(200 * ms) ;
+  sleep Mtime.Span.(100 * ms) ;
+  Alcotest.(check int) "runs before the delay" 0 (Atomic.get runs) ;
+  Alcotest.(check bool)
+    "runs after it" true
+    (eventually (fun () -> Atomic.get runs = 1))
+
+let test_delayed_request_is_not_postponed () =
+  Lazy.force scheduler ;
+  let x, _, runs = counted () in
+  A.again_after x Mtime.Span.(200 * ms) ;
+  sleep Mtime.Span.(150 * ms) ;
+  A.again_after x Mtime.Span.(200 * ms) ;
+  sleep Mtime.Span.(150 * ms) ;
+  Alcotest.(check int) "runs at 300 ms" 1 (Atomic.get runs)
+
+let test_delayed_request_after_its_run_queues_the_next () =
+  Lazy.force scheduler ;
+  let x, _, runs = counted () in
+  A.again_after x Mtime.Span.(50 * ms) ;
+  Alcotest.(check bool)
+    "first run" true
+    (eventually (fun () -> Atomic.get runs = 1)) ;
+  A.again_after x Mtime.Span.(50 * ms) ;
+  Alcotest.(check bool)
+    "second run" true
+    (eventually (fun () -> Atomic.get runs = 2))
+
 let test =
   [
     ( "requests during a run are served by one more run"
@@ -147,4 +197,16 @@ let test =
     , test_busy_waiter_still_served
     )
   ; ("a run cannot wait for itself", `Quick, test_run_cannot_wait_for_itself)
+  ; ( "a delayed request runs once, after its delay"
+    , `Quick
+    , test_delayed_request_runs_after_its_delay
+    )
+  ; ( "a delayed request is not postponed by a later one"
+    , `Quick
+    , test_delayed_request_is_not_postponed
+    )
+  ; ( "a delayed request made after its run queues the next one"
+    , `Quick
+    , test_delayed_request_after_its_run_queues_the_next
+    )
   ]

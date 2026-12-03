@@ -1357,6 +1357,15 @@ let server_init () =
                 Helpers.update_vswitch_controller ~__context
                   ~host:(Helpers.get_localhost ~__context)
             )
+          ; (* Before the storage step below, which asks for the host's enable:
+               the GPU partitioning state that needs no GPU lock, so that an
+               enabled host shows it *)
+            ( "Write the GPU partitioning state that needs no GPU lock"
+            , [Startup.NoExnRaising]
+            , fun () ->
+                Xapi_host.write_gpu_partitioning_at_start ~__context
+                  ~after_boot:!Xapi_globs.on_system_boot
+            )
           ; ( "initialising storage"
             , [Startup.NoExnRaising]
             , fun () ->
@@ -1548,9 +1557,7 @@ let server_init () =
                unbinds, and xapi's start must not wait for that *)
             ( "Sync the GPU partitioning status of the host"
             , [Startup.NoExnRaising; Startup.OnThread]
-            , fun () ->
-                Xapi_host.sync_gpu_partitioning ~__context
-                  ~after_boot:!Xapi_globs.on_system_boot
+            , fun () -> Xapi_host.sync_gpu_partitioning ~__context
             )
           ; ( "writing init complete"
             , []

@@ -14,7 +14,7 @@
 
 (** The waits of one lock, each bounded by a monotonic deadline, with a
     back-off from 10 to 50 ms. A wait is refused as [`Stuck] when a thread of
-    a holder stays in one wait in the kernel through a window of 2 s, and as
+    a holder stays in one wait in the kernel through a window of 7 s, and as
     [`Busy], without waiting, while a holder of another process that
     outlasted a whole wait less than 20 s ago still holds. *)
 

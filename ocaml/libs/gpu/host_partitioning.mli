@@ -12,10 +12,14 @@
  * GNU Lesser General Public License for more details.
  *)
 
-(** Why GPU partitioning is not wanted on a host. The constructor names, in
+(** Why GPU partitioning is not active on a host. The constructor names, in
     lower case, are the values of the XenAPI field
     Host.gpu_partitioning_reason: renaming a constructor changes the XenAPI. *)
-type reason = No_partitionable_gpu | Forced_off | Pool_disabled
+type reason =
+  | No_partitionable_gpu
+  | Forced_off
+  | Pool_disabled
+  | Helper_unavailable
 
 val token : reason -> string
 (** The value clients see in Host.gpu_partitioning_reason: the constructor's
@@ -43,7 +47,9 @@ val desired :
      partitionable_gpu:(unit -> bool)
   -> forced:(unit -> forced)
   -> pool_enabled:(unit -> bool)
+  -> helper_available:(unit -> bool)
   -> (unit, reason) result
 (** [Ok ()] if the host should partition its GPUs, or else the reason of the
-    first check that fails. The checks run in this order, most specific to the
-    host first, and none runs after one fails. *)
+    first check that fails. The checks run in this order, and none runs after
+    one fails: the host's GPUs and its own setting, then the pool's setting,
+    then the helper, looked for only where the others allow partitioning. *)

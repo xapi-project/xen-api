@@ -646,6 +646,44 @@ let gpu ~__context ~host ?(vendor_id = "10de") ?(driver_name = "nvidia")
   in
   Test_common.make_pgpu ~__context ~host ~pCI ~partition_mode ()
 
+(* Under the GPU lock, a lock object that the helper finds unsafe is
+   repaired, and the helper runs again *)
+let a_locked_read_repairs_an_unsafe_lock () =
+  let dir = Test_common.unused_path () in
+  let lock = Gpu_lock.create ~dir ~engaged:(Fun.const true) () in
+  let replies =
+    Queue.of_seq
+      (List.to_seq [(77, failed (Known Lock_unsafe)); (0, partitions)])
+  in
+  let run (_ : string list) =
+    let exit, reply = Queue.pop replies in
+    Ok {exit= Some exit; stdout= lines [reply]}
+  in
+  let {probe; _} = Gpu_partition_helper.read_card_locked ~lock ~run card in
+  (probe, Partition_mode.(to_api (of_observations (axes probe))))
+  |> Alcotest.check reading "read, after the repair" partitioned
+
+(* The start's card read leaves out a GPU whose PCI record is gone, rather
+   than fail on it, and still reads the others *)
+let a_gpu_whose_pci_record_is_gone_is_not_read () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let gone = gpu ~__context ~host "0000:27:00.0" in
+  let kept = gpu ~__context ~host "0000:41:00.0" in
+  Db.PCI.destroy ~__context ~self:(Db.PGPU.get_PCI ~__context ~self:gone) ;
+  let asked = ref [] in
+  let read_card bdf =
+    asked := bdf :: !asked ;
+    failwith "not read"
+  in
+  let (_ : API.ref_PGPU list) =
+    Gpu_partition_helper.read_cards_at_start ~__context ~host ~read_card
+  in
+  Alcotest.(check (pair (list string) (list string)))
+    "GPUs read; partition modes"
+    (["0000:41:00.0"], ["not_checked"; "unknown"])
+    (!asked, partition_modes ~__context [gone; kept])
+
 (* A start-up read of three GPUs bound to nvidia, the middle one failing, beside
    GPUs it must not ask *)
 let read_at_start () =
@@ -676,8 +714,8 @@ let read_at_start () =
   let answered = ref 0 in
   let written = ref [] in
   let run args =
-    let read = List.filter (( <> ) "unknown") (modes cards) in
-    written := (!answered, List.length read) :: !written ;
+    let read = List.filter (( <> ) "disabled") (modes cards) in
+    written := (List.length !written, List.length read) :: !written ;
     asked := args :: !asked ;
     let answer =
       List.assoc (List.find (String.starts_with ~prefix:"--id=") args) answers
@@ -685,18 +723,20 @@ let read_at_start () =
     incr answered ;
     Ok {exit= Some 0; stdout= lines [answer]}
   in
-  Gpu_partition_helper.(
-    read_cards_at_start ~__context ~host
-      ~read_card:(read_card ~run ~lock_args:no_lock_args)
-  ) ;
+  let (_ : API.ref_PGPU list) =
+    Gpu_partition_helper.(
+      read_cards_at_start ~__context ~host
+        ~read_card:(read_card ~run ~lock_args:no_lock_args)
+    )
+  in
   let asked = List.sort (List.compare String.compare) !asked in
   (List.rev !written, asked, modes cards, modes others)
 
-let each_card_is_unknown_until_its_answer_is_written () =
+let each_card_keeps_its_stored_mode_until_its_answer_is_written () =
   let written, _, _, _ = read_at_start () in
   Alcotest.(check (list (pair int int)))
-    "before each read, the cards already answered are written"
-    (List.map (fun (answered, _) -> (answered, answered)) written)
+    "before each read, only the cards already read have changed"
+    (List.map (fun (reads, _) -> (reads, reads)) written)
     written
 
 let only_this_hosts_gpus_bound_to_nvidia_are_asked () =
@@ -745,10 +785,12 @@ let read_failing ?(stored = [`enabled; `disabled; `enable_on_reboot]) reply =
   in
   let asked = ref 0 in
   let run _ = incr asked ; reply in
-  Gpu_partition_helper.(
-    read_cards_at_start ~__context ~host
-      ~read_card:(read_card ~run ~lock_args:no_lock_args)
-  ) ;
+  let (_ : API.ref_PGPU list) =
+    Gpu_partition_helper.(
+      read_cards_at_start ~__context ~host
+        ~read_card:(read_card ~run ~lock_args:no_lock_args)
+    )
+  in
   (!asked, partition_modes ~__context cards)
 
 let every_read_fails name reason asked =
@@ -778,21 +820,61 @@ let the_start_up_read_records_the_partitions_it_reads () =
   let host = Helpers.get_localhost ~__context in
   let self = gpu ~__context ~host card in
   let run _ = Ok {exit= Some 0; stdout= lines [partitions]} in
-  Gpu_partition_helper.(
-    read_cards_at_start ~__context ~host
-      ~read_card:(read_card ~run ~lock_args:no_lock_args)
-  ) ;
+  let (_ : API.ref_PGPU list) =
+    Gpu_partition_helper.(
+      read_cards_at_start ~__context ~host
+        ~read_card:(read_card ~run ~lock_args:no_lock_args)
+    )
+  in
   Db.PGPU.get_partitions ~__context ~self
   |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
   |> Alcotest.(check (list string)) "the GPU's rows" ["MIG 1g.24gb"]
+
+(* Three GPUs, the middle one stored as divided: its read finds the GPU lock
+   busy, the others answer *)
+let a_read_refused_at_the_lock_wait_writes_nothing_and_is_reported () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let cards =
+    List.map2
+      (fun pci_id partition_mode -> gpu ~__context ~host ~partition_mode pci_id)
+      nvidia_bdfs
+      [`disabled; `enabled; `disabled]
+  in
+  let busy = List.nth nvidia_bdfs 1 in
+  let run args =
+    if List.mem ("--id=" ^ busy) args then
+      Ok {exit= Some 75; stdout= lines [failed (Known Lock_timeout)]}
+    else
+      Ok {exit= Some 0; stdout= lines [none_carved]}
+  in
+  let unread =
+    Gpu_partition_helper.(
+      read_cards_at_start ~__context ~host
+        ~read_card:(read_card ~run ~lock_args:no_lock_args)
+    )
+  in
+  let middle = List.nth cards 1 in
+  Alcotest.(check (pair (list bool) string))
+    "the GPU not read is the middle one; its partition mode" ([true], "enabled")
+    ( List.map (( = ) middle) unread
+    , Db.PGPU.get_partition_mode ~__context ~self:middle
+      |> API.partition_mode_to_string
+    )
 
 let starting_up =
   Alcotest.
     [
       test_case "a helper that cannot run is not started" `Quick
         a_helper_that_cannot_run_is_not_started
-    ; test_case "each card is unknown until its answer is written" `Quick
-        each_card_is_unknown_until_its_answer_is_written
+    ; test_case "a locked read repairs a lock the helper found unsafe" `Quick
+        a_locked_read_repairs_an_unsafe_lock
+    ; test_case "a GPU whose PCI record is gone is not read" `Quick
+        a_gpu_whose_pci_record_is_gone_is_not_read
+    ; test_case "each card keeps its stored mode until its answer is written"
+        `Quick each_card_keeps_its_stored_mode_until_its_answer_is_written
+    ; test_case "a read refused at its lock wait writes nothing and is reported"
+        `Quick a_read_refused_at_the_lock_wait_writes_nothing_and_is_reported
     ; test_case "only this host's GPUs bound to nvidia are asked" `Quick
         only_this_hosts_gpus_bound_to_nvidia_are_asked
     ; test_case "a failed read costs only its card" `Quick

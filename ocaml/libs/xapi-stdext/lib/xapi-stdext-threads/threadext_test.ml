@@ -203,10 +203,104 @@ let tls_tests =
   ; ("thread local storage", `Quick, test_storage_locality)
   ]
 
+module Log_backoff = Xapi_stdext_threads.Threadext.Log_backoff
+
+(* A log line on a clock of the test's own, at [minute] minutes. Returns a
+   function that logs one line, and the lines written *)
+let log_backoff minute =
+  let now () =
+    Mtime.of_uint64_ns (Int64.mul 60_000_000_000L (Int64.of_int !minute))
+  in
+  let written = ref [] in
+  let t = Log_backoff.create_with_clock now in
+  let log () =
+    Log_backoff.log t
+      ~write:(fun line -> written := line :: !written)
+      "line %d" 1
+  in
+  (log, fun () -> List.rev !written)
+
+let test_log_backoff_first_line_at_once () =
+  let minute = ref 0 in
+  let log, written = log_backoff minute in
+  log () ;
+  Alcotest.(check (list string)) "written" ["line 1"] (written ())
+
+let test_log_backoff_line_within_the_hour_is_not_written () =
+  let minute = ref 0 in
+  let log, written = log_backoff minute in
+  log () ;
+  minute := 59 ;
+  log () ;
+  Alcotest.(check (list string)) "written" ["line 1"] (written ())
+
+let test_log_backoff_line_after_the_hour_counts_the_skipped () =
+  let minute = ref 0 in
+  let log, written = log_backoff minute in
+  log () ;
+  minute := 30 ;
+  log () ;
+  minute := 59 ;
+  log () ;
+  minute := 60 ;
+  log () ;
+  Alcotest.(check (list string))
+    "written"
+    ["line 1"; "line 1 (similar lines not written since the last one: 2)"]
+    (written ())
+
+let test_log_backoff_hour_runs_from_the_last_written_line () =
+  let minute = ref 0 in
+  let log, written = log_backoff minute in
+  log () ;
+  minute := 60 ;
+  log () ;
+  minute := 119 ;
+  log () ;
+  Alcotest.(check int) "written" 2 (List.length (written ()))
+
+let test_log_backoff_skipped_line_is_not_formatted () =
+  let minute = ref 0 in
+  let now () =
+    Mtime.of_uint64_ns (Int64.mul 60_000_000_000L (Int64.of_int !minute))
+  in
+  let t = Log_backoff.create_with_clock now in
+  let formats = ref 0 in
+  let pp () () = incr formats ; "x" in
+  let log () = Log_backoff.log t ~write:ignore "%a" pp () in
+  log () ;
+  log () ;
+  Alcotest.(check int) "formatted" 1 !formats
+
+let log_backoff_tests =
+  [
+    ( "first line is written at once"
+    , `Quick
+    , test_log_backoff_first_line_at_once
+    )
+  ; ( "a line within the hour is not written"
+    , `Quick
+    , test_log_backoff_line_within_the_hour_is_not_written
+    )
+  ; ( "the line after the hour counts the lines skipped"
+    , `Quick
+    , test_log_backoff_line_after_the_hour_counts_the_skipped
+    )
+  ; ( "the hour runs from the last line written"
+    , `Quick
+    , test_log_backoff_hour_runs_from_the_last_written_line
+    )
+  ; ( "a line that is not written is not formatted"
+    , `Quick
+    , test_log_backoff_skipped_line_is_not_formatted
+    )
+  ]
+
 let () =
   Alcotest.run "Threadext"
     [
       ("Delay", tests)
     ; ("mutex_execute_within", mutex_tests)
     ; ("ThreadRuntimeContext", tls_tests)
+    ; ("Log_backoff", log_backoff_tests)
     ]

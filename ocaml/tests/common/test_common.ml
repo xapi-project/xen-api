@@ -17,6 +17,17 @@ open API
 (* A directory to use for temporary files. *)
 let working_area = Filename.(concat (get_temp_dir_name ()) "xapi-test")
 
+(* A new path that no earlier run of the tests used. It is made in /dev/shm
+   when there is one, as the GPU lock's own tests do: the lock counts a holder
+   whose descriptors it cannot read, so a directory on a busy disk would see
+   the locks that other programs hold on that disk. *)
+let unused_path () =
+  let temp_dir =
+    List.find Sys.file_exists ["/dev/shm"; Filename.get_temp_dir_name ()]
+  in
+  let path = Filename.temp_file ~temp_dir "gpu-lock-test" "" in
+  Sys.remove path ; path
+
 let make_uuid () = Uuidx.(to_string (make ()))
 
 let assert_raises_api_error (code : string) ?(args : string list option)

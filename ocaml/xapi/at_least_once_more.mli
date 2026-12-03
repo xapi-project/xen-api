@@ -53,3 +53,9 @@ val await : timeout:Mtime.Span.t option -> waitable -> int -> waited
     [timeout] if given. A caller that holds [lock] is not answered before
     [timeout], as each run needs [lock]. Raises [Invalid_argument] if called
     by a run of the same operation, which would wait for itself *)
+
+val again_after : waitable -> Mtime.Span.t -> unit
+(** As {!request}, without waiting, after the delay. While one is queued,
+    another call does nothing, so later calls never postpone it. If the run
+    cannot start, the request is made again after the same delay. The job needs
+    the scheduler's loop, which xapi starts *)

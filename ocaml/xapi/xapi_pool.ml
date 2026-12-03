@@ -4718,8 +4718,8 @@ let call_apply_gpu_partitioning ~rpc ~session_id ~self:host =
 
 (* The value is stored first: a host that does not apply it now applies it at
    its next xapi start, or when the setting is set again, and a busy one also
-   when the evaluation that its call waited for ends. The hosts are called in
-   parallel, so that hosts that stay busy cost one wait, not one each *)
+   when the evaluation that its call waited for ends, and one whose evaluation
+   failed retries it in a minute. The hosts are called in parallel, so that hosts that stay busy cost one wait, not one each *)
 let set_gpu_partitioning ~__context ~self ~value =
   with_lock set_gpu_partitioning_m (fun () ->
       if Xapi_pgpu.gpu_partitioning_on value then (

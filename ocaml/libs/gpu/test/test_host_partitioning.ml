@@ -15,12 +15,13 @@
 (* Each row: the checks of the desired state, most specific first; a check
    after a failed one must not run. *)
 let gpu_partitioning_desired
-    (name, partitionable_gpu, forced, pool_enabled, expected) =
+    (name, partitionable_gpu, forced, pool_enabled, helper_available, expected)
+    =
   let test () =
     Alcotest.(check (result unit string))
       name expected
       Gpu.Host_partitioning.(
-        desired ~partitionable_gpu ~forced ~pool_enabled
+        desired ~partitionable_gpu ~forced ~pool_enabled ~helper_available
         |> Result.map_error token
       )
   in
@@ -51,11 +52,13 @@ let tests =
       , Fun.const false
       , not_run
       , not_run
+      , not_run
       , Error "no_partitionable_gpu"
       )
     ; ( "desired: a partitionable GPU, forced off on the host"
       , Fun.const true
       , Fun.const Gpu.Host_partitioning.Forced
+      , not_run
       , not_run
       , Error "forced_off"
       )
@@ -63,11 +66,13 @@ let tests =
       , Fun.const true
       , Fun.const Gpu.Host_partitioning.Not_forced
       , Fun.const false
+      , not_run
       , Error "pool_disabled"
       )
-    ; ( "desired: a partitionable GPU, the pool switch on"
+    ; ( "desired: a partitionable GPU, the pool switch on, a helper"
       , Fun.const true
       , Fun.const Gpu.Host_partitioning.Not_forced
+      , Fun.const true
       , Fun.const true
       , Ok ()
       )

@@ -98,6 +98,9 @@ let inode path = (Unix.stat path).st_ino
 let not_engaged () =
   let path, lock = world ~engaged:false () in
   check "ran unlocked, unbounded" true (bounds_seen lock = (0, None, "ended")) ;
+  let helper ~lock_args:_ = Alcotest.fail "a helper ran" in
+  check "no helper: refused" true
+    (says "not in use" (L.delegate lock (Read card) ~timeout:(ms 0) helper)) ;
   check "nothing made" false (Sys.file_exists (Filename.dirname path))
 
 let bounds_where_engaged () =
@@ -166,6 +169,62 @@ let refusal_counts_holders () =
   let refusal = run ~timeout:(ms 0) lock in
   Unix.close other ;
   check "counted" true (says "; holders: 1 " refusal)
+
+let described r = Result.map_error L.describe r
+
+(* A helper given these replies in turn, run through the lock: the options of
+   each run, the outcome (a refusal as its text), and whether a lock object
+   was made *)
+let delegated (path, lock) replies =
+  let replies = Queue.of_seq (List.to_seq replies) in
+  let runs = ref [] in
+  let helper ~lock_args =
+    runs := lock_args :: !runs ;
+    Queue.pop replies
+  in
+  let outcome = L.delegate lock (Read card) ~timeout:(ms 250) helper in
+  (List.rev !runs, described outcome, Sys.file_exists path)
+
+(* a helper takes the lock itself, given the lock file and the wait in ms; a
+   lock object it finds unsafe is repaired once, then it runs again; a busy
+   refusal does not count the holders (the lock's directory is made first, so
+   that a census could) *)
+let delegation_rows =
+  let row (name, replies, runs, outcome, made) =
+    Alcotest.test_case name `Quick @@ fun () ->
+    let path, lock = world () in
+    Unix.mkdir (Filename.dirname path) 0o700 ;
+    let options = ["--lock-file=" ^ path; "--lock-timeout=250"] in
+    Alcotest.(check (triple (list (list string)) (result unit string) bool))
+      "the options of each run, the outcome, a lock object made"
+      (List.init runs (Fun.const options), outcome, made)
+      (delegated (path, lock) replies)
+  in
+  List.map row
+    [
+      ( "a helper takes the lock itself, repaired once if unsafe"
+      , [Error `Lock_unsafe; Ok ()]
+      , 2
+      , Ok ()
+      , true
+      )
+    ; ( "a helper that finds the lock unsafe twice is refused"
+      , [Error `Lock_unsafe; Error `Lock_unsafe]
+      , 2
+      , Error
+          "the GPU lock is unusable: the helper found it unsafe twice; \
+           holders: 0 (see the host's log or gpu-lock-cli status)"
+      , true
+      )
+    ; ( "a helper's lock timeout is a busy refusal, holders not counted"
+      , [Error `Lock_timeout]
+      , 1
+      , Error
+          "the GPU lock stayed busy: read 0000:3b:00.0; holders: unknown (see \
+           the host's log or gpu-lock-cli status)"
+      , false
+      )
+    ]
 
 let comm () = String.trim (Unixext.string_of_file "/proc/self/comm")
 
@@ -281,6 +340,47 @@ let key_written (before, key) () =
   check "written, read back" true
     (set before = Ok () && set key = Ok () && read_key_now lock = Ok (Some key))
 
+(* with one descriptor free, a step's check of the lock it took cannot open a
+   file: refused, the step must hold nothing, so the key reads at once after
+   it. Skipped where the open-file limit is too high to fill *)
+let at_the_file_limit step () =
+  let _, lock = world () in
+  check "pending" true (L.Gate.set_key lock ~timeout:(ms 300) L.Pending = Ok ()) ;
+  let null () = Unix.openfile "/dev/null" [O_RDONLY; O_CLOEXEC] 0 in
+  let spare = null () in
+  let rec fill n fds =
+    match null () with
+    | fd when n > 0 ->
+        fill (n - 1) (fd :: fds)
+    | fd ->
+        List.iter Unix.close (spare :: fd :: fds) ;
+        Alcotest.skip ()
+    | exception Unix.(Unix_error (EMFILE, _, _)) ->
+        fds
+  in
+  let fds = fill 65536 [] in
+  Unix.close spare ;
+  let finally () = List.iter Unix.close fds in
+  let refused = Fun.protect ~finally (fun () -> step lock) in
+  Alcotest.(check (pair bool (result (option pass) string)))
+    "refused, naming the open, then the key read at once"
+    (true, Ok (Some L.Pending))
+    (says "unusable: open: " refused, described (read_key_now lock))
+
+(* the steps that refuse there: the key's write and read, an ensure, and the
+   repair after a helper finds the lock unsafe *)
+let file_limit_rows =
+  let row name step = Alcotest.test_case name `Quick (at_the_file_limit step) in
+  let unsafe ~lock_args:_ = Error `Lock_unsafe in
+  [
+    row "the key's write" (fun l -> L.Gate.set_key l ~timeout:(ms 300) L.On)
+  ; row "the key's read" read_key_now
+  ; row "an ensure" (L.Gate.ensure ~timeout:(ms 300))
+  ; row "a helper's repair" (fun l ->
+        L.delegate l (Read card) ~timeout:(ms 300) unsafe
+    )
+  ]
+
 let pci = Xcp_pci.string_of_address card
 
 (* a sysfs in a new world's directory where the count file of the device named
@@ -326,7 +426,7 @@ let () =
       , List.map
           (fun (name, f) -> Alcotest.test_case name `Quick f)
           [
-            ("not engaged: no lock, no directory, no bounds", not_engaged)
+            ("not engaged: no lock, directory, bounds or helper", not_engaged)
           ; ("engaged: bounded work", bounds_where_engaged)
           ; ("busy until the wait ends, then free", busy_then_free)
           ; ("the same blocker fails fast", same_blocker_fails_fast)
@@ -341,6 +441,8 @@ let () =
           ; ("key pending written over off", key_written (L.Off, L.Pending))
           ]
       )
+    ; ("refused at the open-file limit", file_limit_rows)
+    ; ("delegate", delegation_rows)
     ; ("unbind lock", unbind_lock_rows)
     ; ("num_vfs", num_vfs_rows @ [num_vfs_err])
     ]

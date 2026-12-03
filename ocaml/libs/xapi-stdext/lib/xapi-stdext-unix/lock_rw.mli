@@ -16,7 +16,8 @@
     them: readers hold {!Shared}, writers {!Exclusive}. {!S.acquire} gives a
     ['mode held] of the object a key names, and {!S.release} ends it. Writers
     have no priority: the caller's {!waiter} bounds each wait. Take keys in a
-    fixed order, as nothing detects deadlock. *)
+    fixed order, as nothing detects deadlock. Another program takes holds on
+    the same objects through {!S.rendezvous}. *)
 
 type shared = [`Shared]
 
@@ -78,6 +79,10 @@ type holder = {
   ; file: string
   ; d_threads: int list  (** its threads waiting in the kernel (state D) *)
 }
+
+(** How another program takes a hold on the same object itself; another
+    primitive adds a case *)
+type rendezvous = Lock_file of string  (** the path, for flock(2) *)
 
 (** One object at a time stands behind a key, and a hold is bound to the object
     it took. *)
@@ -147,4 +152,8 @@ module type S = sig
 
   val fds_for_child : _ held -> Unix.file_descr list
   (** What a forked child keeps open so that the hold lasts while it runs. *)
+
+  val rendezvous : t -> string -> rendezvous
+  (** [rendezvous t key]: where another program takes a hold on the object
+      [key] names. It creates nothing. *)
 end

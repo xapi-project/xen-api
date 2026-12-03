@@ -2250,9 +2250,10 @@ let _ =
   error Api_errors.set_gpu_partitioning_partially_failed ["hosts"]
     ~doc:
       "The pool's GPU partitioning setting is stored, but these hosts did not \
-       apply it now. A host that was busy applies it shortly after, without a \
-       new call; another host applies it at its next xapi start, or when the \
-       setting is set again."
+       apply it now. A host that was busy applies it shortly after, and a host \
+       whose attempt failed retries it in a minute, both without a new call; \
+       another host applies it at its next xapi start, or when the setting is \
+       set again."
     () ;
 
   error Api_errors.gpu_partitioning_status_not_reported ["hosts"]
