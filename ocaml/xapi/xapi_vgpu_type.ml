@@ -180,10 +180,9 @@ let is_mig_backed ~__context ~self =
 
 let create ~__context ~vendor_name ~model_name ~framebuffer_size ~max_heads
     ~max_resolution_x ~max_resolution_y ~size ~internal_config ~implementation
-    ~identifier ~experimental ~compatible_model_names_in_vm
+    ~identifier ~uuid ~experimental ~compatible_model_names_in_vm
     ~compatible_model_names_on_pgpu ~partition_slices ~partition_max_vgpus =
   let ref = Ref.make () in
-  let uuid = Uuidx.(to_string (make ())) in
   (* Currently Nvidia has only one type of vGPU in the VM and on pGPU
    * We just check the compatilbe list, if it is not empty, then it just
    * compatible with self.
@@ -212,6 +211,23 @@ let create ~__context ~vendor_name ~model_name ~framebuffer_size ~max_heads
     (Ref.string_of ref) vendor_name model_name ;
   ref
 
+(* The order in which the GPU syncs' lookup and the database GC's merge take
+   rows of one identifier: a row that a PGPU lists, whose fields a host's sync
+   wrote, before one that no PGPU lists; then the smallest reference. Hosts
+   that sync their GPUs at the same time can each create such a row. Later
+   versions must keep the order, as hosts on two versions share the rows *)
+let kept_first ~supported_on rows =
+  let unlisted (_, r) = supported_on r = [] in
+  List.sort
+    (fun ((a, _) as x) ((b, _) as y) ->
+      match Bool.compare (unlisted x) (unlisted y) with
+      | 0 ->
+          Ref.compare a b
+      | c ->
+          c
+    )
+    rows
+
 let find_and_update ~__context vgpu_type =
   let identifier_string = Identifier.to_string vgpu_type.identifier in
   let fail () =
@@ -226,8 +242,13 @@ let find_and_update ~__context vgpu_type =
       )
   in
   (* First try to look up by identifier. *)
-  match Db.VGPU_type.get_internal_records_where ~__context ~expr:new_expr with
-  | [(vgpu_type_ref, rc)] ->
+  match
+    Db.VGPU_type.get_internal_records_where ~__context ~expr:new_expr
+    |> kept_first ~supported_on:(fun rc ->
+        rc.Db_actions.vGPU_type_supported_on_PGPUs
+    )
+  with
+  | (vgpu_type_ref, rc) :: _ ->
       (* If looking up by identifier succeeds, update that VGPU_type's vendor_name
          		 * and model_name. *)
       if vgpu_type.vendor_name <> rc.Db_actions.vGPU_type_vendor_name then
@@ -263,10 +284,10 @@ let find_and_update ~__context vgpu_type =
     | _ ->
         fail ()
   )
-  | _ ->
-      fail ()
 
-let find_or_create ~__context vgpu_type =
+(* Callers use find_or_create. make_uuid is called at most once, when a row is
+   created, so a host that finds the type makes no database call for a uuid *)
+let find_or_create_with ~__context ~make_uuid vgpu_type =
   let implementation = Identifier.to_implementation vgpu_type.identifier in
   match find_and_update ~__context vgpu_type with
   | Some (vgpu_type_ref, rc) ->
@@ -337,7 +358,7 @@ let find_or_create ~__context vgpu_type =
           ~value:partition_max_vgpus ;
       vgpu_type_ref
   | None ->
-      create ~__context ~vendor_name:vgpu_type.vendor_name
+      create ~__context ~uuid:(make_uuid ()) ~vendor_name:vgpu_type.vendor_name
         ~model_name:vgpu_type.model_name
         ~framebuffer_size:vgpu_type.framebuffer_size
         ~max_heads:vgpu_type.max_heads
@@ -350,6 +371,31 @@ let find_or_create ~__context vgpu_type =
         ~compatible_model_names_on_pgpu:vgpu_type.compatible_model_names_on_pgpu
         ~partition_slices:vgpu_type.partition_slices
         ~partition_max_vgpus:vgpu_type.partition_max_vgpus
+
+(* A new row's uuid is derived from its pool's uuid and its type's identifier,
+   so every host of the pool derives the same one, and the database refuses a
+   second row with one uuid: of hosts on this version that miss the lookup at
+   once, one creates the row and the others find it when they look again. If
+   they still find none, as when a row of another type holds the uuid, the row
+   gets a random uuid, as it does before the pool's row exists, at a
+   coordinator's first start. Later versions must derive it the same way, as
+   hosts on two versions share the rows *)
+let find_or_create ~__context vgpu_type =
+  let identifier = Identifier.to_string vgpu_type.identifier in
+  let random () = Uuidx.(to_string (make ())) in
+  let derived () =
+    match Db.Pool.get_all ~__context with
+    | [] ->
+        random ()
+    | pool :: _ ->
+        let pool_uuid = Db.Pool.get_uuid ~__context ~self:pool in
+        Uuidx.(to_string (Hash.string (pool_uuid ^ "/" ^ identifier)))
+  in
+  try find_or_create_with ~__context ~make_uuid:derived vgpu_type
+  with Db_exn.Uniqueness_constraint_violation ("VGPU_type", "uuid", taken) ->
+    info "%s: uuid %s of VGPU_type %s is taken: looking the type up again"
+      __FUNCTION__ taken identifier ;
+    find_or_create_with ~__context ~make_uuid:random vgpu_type
 
 module Passthrough = struct
   let find_or_create_supported_types ~__context ~pci:_ ~is_system_display_device

@@ -103,6 +103,10 @@ let start_database_engine ~__context () =
     (Database.register_callback "events" Eventgen.database_callback) ;
   debug "Performing initial DB GC" ;
   Db_gc.single_pass () ;
+  (* Delete the VGPU type copies that the pass emptied, as the next pass would:
+     the GPU sync below fails if its lookup by vendor and model finds copies *)
+  Db_lock.with_lock (fun () -> Db_gc_util.gc_VGPU_types ~__context
+  ) ;
   (* Make sure all 'my' database records exist and are up to date *)
   Dbsync.setup ~__context ;
   ignore (Db_gc.start_db_gc_thread ()) ;
