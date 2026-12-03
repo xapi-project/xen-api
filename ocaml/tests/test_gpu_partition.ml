@@ -517,18 +517,19 @@ let make_row ~__context card =
 (* The observation of a GPU whose helper writes [replies], with the VF count
    that [num_vfs] answers, by default 16 *)
 let observe ?(exit = 0) ?(num_vfs = fun _ -> Ok (Some 16)) replies =
-  Gpu_partition_helper.observe_card ~num_vfs
-    ~read_card:(fun bdf ->
-      Gpu_partition_probe.decode
-        (Gpu_partition_probe.request ~page_size:4096 bdf)
-        (Ok
-           {
-             Gpu_partition_probe.exit= Some exit
-           ; stdout= Test_gpu_partition_helper.lines replies
-           }
-        )
-    )
-    (Xcp_pci.address_of_string Test_gpu_partition_helper.card)
+  Test_gpu_partition_helper.ok_or_fail
+  @@ Gpu_partition_helper.observe_card ~num_vfs
+       ~read_card:(fun bdf ->
+         Gpu_partition_probe.decode
+           (Gpu_partition_probe.request ~page_size:4096 bdf)
+           (Ok
+              {
+                Gpu_partition_probe.exit= Some exit
+              ; stdout= Test_gpu_partition_helper.lines replies
+              }
+           )
+       )
+       (Xcp_pci.address_of_string Test_gpu_partition_helper.card)
 
 let vfs count _ = Ok count
 
@@ -737,9 +738,10 @@ let test_destroy_unreadable () =
                  )
                  (Error Helper_crashed)
                |> fun reply ->
-               Gpu_partition_helper.observe_card ~num_vfs:(vfs (Some 16))
-                 ~read_card:(fun _ -> reply)
-                 (Xcp_pci.address_of_string Test_gpu_partition_helper.card)
+               Test_gpu_partition_helper.ok_or_fail
+               @@ Gpu_partition_helper.observe_card ~num_vfs:(vfs (Some 16))
+                    ~read_card:(fun _ -> reply)
+                    (Xcp_pci.address_of_string Test_gpu_partition_helper.card)
            )
           )
         ~hold:holds

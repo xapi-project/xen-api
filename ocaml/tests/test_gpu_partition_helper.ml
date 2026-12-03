@@ -1099,17 +1099,24 @@ let summary (seen : (unit, unit) Gpu_partition_helper.observation) =
         ""
   )
 
+let ok_or_fail = function
+  | Ok observation ->
+      observation
+  | Error why ->
+      Alcotest.fail why
+
 (* The observation of the GPU at [card] with [vfs] VFs, whose helper writes
    [replies] *)
 let observed ?(exit = 0) ~vfs replies =
-  Gpu_partition_helper.observe_card
-    ~num_vfs:(fun _ -> Ok vfs)
-    ~read_card:(fun bdf ->
-      decode
-        (request ~page_size:4096 bdf)
-        (Ok {exit= Some exit; stdout= lines replies})
-    )
-    (Xcp_pci.address_of_string card)
+  ok_or_fail
+  @@ Gpu_partition_helper.observe_card
+       ~num_vfs:(fun _ -> Ok vfs)
+       ~read_card:(fun bdf ->
+         decode
+           (request ~page_size:4096 bdf)
+           (Ok {exit= Some exit; stdout= lines replies})
+       )
+       (Xcp_pci.address_of_string card)
 
 let observes name ?exit ~vfs replies expected =
   Alcotest.test_case name `Quick @@ fun () ->
@@ -1117,18 +1124,42 @@ let observes name ?exit ~vfs replies expected =
   |> summary
   |> Alcotest.(check (pair string string)) "state, reason" expected
 
-let a_vf_count_that_cannot_be_read_raises_before_the_gpu_is_read () =
+let a_vf_count_that_cannot_be_read_is_an_error_before_the_gpu_is_read () =
   match
     Gpu_partition_helper.observe_card
       ~num_vfs:(fun _ -> Error "unreadable")
       ~read_card:(fun _ -> Alcotest.fail "the GPU was read")
       (Xcp_pci.address_of_string card)
   with
-  | (_ : (unit, unit) Gpu_partition_helper.observation) ->
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
       Alcotest.fail "the GPU was observed"
-  | exception Api_errors.Server_error (code, args) ->
-      Alcotest.(check string) "error" Api_errors.internal_error code ;
-      Alcotest.(check (list string)) "text" ["unreadable"] args
+  | Error why ->
+      Alcotest.(check string) "text" "the GPU could not be read: unreadable" why
+
+let a_vf_count_that_cannot_be_read_the_second_time_is_an_error () =
+  let counts = ref [Ok (Some 0); Error "unreadable again"] in
+  let num_vfs _ =
+    match !counts with
+    | count :: rest ->
+        counts := rest ;
+        count
+    | [] ->
+        Alcotest.fail "the VF count was read a third time"
+  in
+  match
+    Gpu_partition_helper.observe_card ~num_vfs
+      ~read_card:(fun bdf ->
+        decode
+          (request ~page_size:4096 bdf)
+          (Ok {exit= Some 0; stdout= lines [none_carved]})
+      )
+      (Xcp_pci.address_of_string card)
+  with
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
+      Alcotest.fail "the GPU was observed"
+  | Error why ->
+      Alcotest.(check string)
+        "text" "the GPU could not be read: unreadable again" why
 
 let a_vf_count_that_changes_between_the_reads_is_a_contradiction () =
   let counts = ref [Some 0; Some 16] in
@@ -1140,13 +1171,14 @@ let a_vf_count_that_changes_between_the_reads_is_a_contradiction () =
     | [] ->
         Alcotest.fail "the VF count was read a third time"
   in
-  Gpu_partition_helper.observe_card ~num_vfs
-    ~read_card:(fun bdf ->
-      decode
-        (request ~page_size:4096 bdf)
-        (Ok {exit= Some 0; stdout= lines [none_carved]})
-    )
-    (Xcp_pci.address_of_string card)
+  ok_or_fail
+  @@ Gpu_partition_helper.observe_card ~num_vfs
+       ~read_card:(fun bdf ->
+         decode
+           (request ~page_size:4096 bdf)
+           (Ok {exit= Some 0; stdout= lines [none_carved]})
+       )
+       (Xcp_pci.address_of_string card)
   |> summary
   |> Alcotest.(check (pair string string)) "state, reason" ("Contradiction", "")
 
@@ -1168,8 +1200,11 @@ let observing =
       [failed (Known Lock_timeout)]
       ("Mode_unreadable", "lock_timeout")
   ; Alcotest.test_case
-      "a VF count that cannot be read raises before the GPU is read" `Quick
-      a_vf_count_that_cannot_be_read_raises_before_the_gpu_is_read
+      "a VF count that cannot be read is an error before the GPU is read" `Quick
+      a_vf_count_that_cannot_be_read_is_an_error_before_the_gpu_is_read
+  ; Alcotest.test_case
+      "a VF count that cannot be read the second time is an error" `Quick
+      a_vf_count_that_cannot_be_read_the_second_time_is_an_error
   ; Alcotest.test_case
       "a VF count that changes between the reads is a contradiction" `Quick
       a_vf_count_that_changes_between_the_reads_is_a_contradiction

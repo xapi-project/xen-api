@@ -176,10 +176,9 @@ val destroy :
     - it does not, and VMs use the row: [GPU_PARTITION_IN_USE_BY_VM];
     - it does not, and no VM does: the row is deleted, and the partitions of
       the read that this row kept from being recorded are recorded now;
-    - the GPU could not be read, or its observation contradicts itself or
-      cannot tell whether the GPU has partitions:
+    - the GPU could not be read (its VF count included), or its observation
+      contradicts itself or cannot tell whether the GPU has partitions:
       [GPU_PARTITION_HELPER_UNAVAILABLE];
-    - the GPU's VF count cannot be read: an internal error;
     - the hold stays busy: [OTHER_OPERATION_IN_PROGRESS].
 
     A VGPU's partition reference to the deleted row is not cleared here: it

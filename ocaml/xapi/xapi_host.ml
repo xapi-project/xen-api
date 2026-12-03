@@ -2929,7 +2929,7 @@ let read_gpu ~__context ~lock ~card =
     )
   with
   | result ->
-      result
+      Result.join result
   | exception Gpu_lock.Refused refusal ->
       Error ("the GPU lock is not engaged: " ^ Gpu_lock.describe refusal)
 

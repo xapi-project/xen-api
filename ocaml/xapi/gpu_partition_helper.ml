@@ -179,23 +179,24 @@ let observe_card ?num_vfs ~read_card card =
   let num_vfs =
     Option.value num_vfs ~default:(fun pci -> Gpu_lock.num_vfs ~err pci)
   in
+  let ( let* ) = Result.bind in
   let read_vfs () =
-    match num_vfs bdf with
-    | Ok count ->
-        count
-    | Error msg ->
-        Helpers.internal_error ~log_err:true "%s" msg
+    num_vfs bdf
+    |> Result.map_error (fun msg ->
+        D.warn "%s: %s" __FUNCTION__ msg ;
+        "the GPU could not be read: " ^ msg
+    )
   in
-  let vfs = read_vfs () in
+  let* vfs = read_vfs () in
   let reply = read_card bdf in
   let probe = reply.Gpu_partition_probe.probe in
   (* The mode that Xapi_pgpu.update_partition_mode stores for this reply *)
   let mode =
     Gpu.Partition_mode.of_observations (Gpu_partition_probe.axes probe)
   in
-  let again = read_vfs () in
+  let* again = read_vfs () in
   let state =
-    if again <> vfs then (
+    if not (Option.equal Int.equal again vfs) then (
       let count = Option.fold ~none:"none" ~some:string_of_int in
       D.warn "%s: GPU %s: the VF count changed from %s to %s while it was read"
         __FUNCTION__ bdf (count vfs) (count again) ;
@@ -203,4 +204,4 @@ let observe_card ?num_vfs ~read_card card =
     ) else
       Gpu.Gpu_partition_order.observe ~vfs ~mode (partitions_of_probe probe)
   in
-  {reply; state}
+  Ok {reply; state}
