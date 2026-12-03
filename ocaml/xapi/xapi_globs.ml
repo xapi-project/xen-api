@@ -926,6 +926,11 @@ let gpu_lock_engaged_file =
 let gpu_partitioning_forced_off_file =
   ref "/var/xapi/gpu-partitioning-forced-off"
 
+(* How long a call that stored a GPU partitioning change waits for the run
+   that applies it, which can wait tens of seconds for the GPU lock's holders.
+   Past it the call fails as busy, and that run still applies the change *)
+let gpu_partitioning_apply_timeout = ref Mtime.Span.(2 * min)
+
 let igd_passthru_vendor_whitelist = ref []
 
 let gvt_g_whitelist = ref "/etc/gvt-g-whitelist"

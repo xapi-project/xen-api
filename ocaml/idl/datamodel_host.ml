@@ -2129,9 +2129,11 @@ let emergency_disable_gpu_partitioning =
        setting, and apply it now. It is kept across restarts, and also if \
        applying it now fails. In emergency mode, or before xapi's start has \
        synchronised the pool database, the call only stores the change, which \
-       applies when xapi has finished its start. Otherwise, while the pool \
-       coordinator cannot be reached, the call waits for it, as calls that \
-       need the pool database do."
+       applies when xapi has finished its start. Otherwise the call waits up \
+       to 120 seconds for the change to be applied; if it is not applied by \
+       then, for example while the pool coordinator cannot be reached, the \
+       call fails with OTHER_OPERATION_IN_PROGRESS, and the change is still \
+       applied later without a new call."
     ~allowed_roles:_R_LOCAL_ROOT_ONLY ()
 
 let emergency_reenable_gpu_partitioning =
@@ -2142,9 +2144,11 @@ let emergency_reenable_gpu_partitioning =
        follows the pool's setting again, and apply it now. It is kept, also if \
        applying it now fails. In emergency mode, or before xapi's start has \
        synchronised the pool database, the call only stores the change, which \
-       applies when xapi has finished its start. Otherwise, while the pool \
-       coordinator cannot be reached, the call waits for it, as calls that \
-       need the pool database do."
+       applies when xapi has finished its start. Otherwise the call waits up \
+       to 120 seconds for the change to be applied; if it is not applied by \
+       then, for example while the pool coordinator cannot be reached, the \
+       call fails with OTHER_OPERATION_IN_PROGRESS, and the change is still \
+       applied later without a new call."
     ~allowed_roles:_R_LOCAL_ROOT_ONLY ()
 
 let apply_updates =

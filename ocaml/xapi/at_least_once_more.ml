@@ -75,3 +75,98 @@ let again (x : manager) =
         ()
       )
   )
+
+type waited =
+  | Not_finished
+  | Finished of (unit, exn * Printexc.raw_backtrace) result
+
+type waitable = {
+    f: operation
+  ; name: string
+  ; lock: Mutex.t  (** held by each run *)
+  ; m: Mutex.t  (** protects the fields below; never held to take [lock] *)
+  ; mutable requested: int  (** the newest request's number *)
+  ; mutable finished: int  (** the newest request that an ended run covers *)
+  ; mutable outcome: (unit, exn * Printexc.raw_backtrace) result
+        (** the outcome of that run *)
+  ; mutable runner: int option  (** the thread serving the requests, if any *)
+}
+
+let make_waitable ~lock name f =
+  {
+    f
+  ; name
+  ; lock
+  ; m= Mutex.create ()
+  ; requested= 0
+  ; finished= 0
+  ; outcome= Ok ()
+  ; runner= None
+  }
+
+(* A run reads the newest request's number once it holds [x.lock], before the
+   operation reads anything, so it covers every request made before *)
+let rec serve x =
+  let fn = __FUNCTION__ in
+  let covered, outcome =
+    with_lock x.lock @@ fun () ->
+    let covered = with_lock x.m (fun () -> x.requested) in
+    debug "%s: %s covers requests up to %d" fn x.name covered ;
+    match x.f () with
+    | () ->
+        (covered, Ok ())
+    | exception e ->
+        let bt = Printexc.get_raw_backtrace () in
+        warn "%s: %s raised %s" fn x.name (Printexc.to_string e) ;
+        (covered, Error (e, bt))
+  in
+  let more =
+    with_lock x.m (fun () ->
+        x.finished <- covered ;
+        x.outcome <- outcome ;
+        let pending = x.requested > covered in
+        if not pending then x.runner <- None ;
+        pending
+    )
+  in
+  if more then serve x
+
+let request x =
+  with_lock x.m (fun () ->
+      x.requested <- x.requested + 1 ;
+      ( match x.runner with
+      | Some (_ : int) ->
+          ()
+      | None ->
+          (* set once the thread exists: if it cannot start, the next request
+             starts one *)
+          x.runner <- Some (Thread.id (Thread.create serve x))
+      ) ;
+      x.requested
+  )
+
+let await ~timeout x n =
+  let self = Some (Thread.id (Thread.self ())) in
+  if with_lock x.m (fun () -> Option.equal Int.equal x.runner self) then
+    invalid_arg (x.name ^ ": a run cannot wait for itself") ;
+  let stop =
+    match timeout with
+    | None ->
+        Fun.const false
+    | Some duration ->
+        let timer = Clock.Timer.start ~duration in
+        fun () -> Clock.Timer.has_expired timer
+  in
+  let ended () =
+    with_lock x.m (fun () ->
+        if x.finished >= n then
+          Ok x.outcome
+        else
+          Error ()
+    )
+  in
+  match Xapi_stdext_threads.Threadext.retry ~stop ended with
+  | Ok outcome ->
+      Finished outcome
+  | Error () ->
+      Not_finished

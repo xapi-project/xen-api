@@ -27,3 +27,29 @@ val make : string -> operation -> manager
 
 val again : manager -> unit
 (** Signal the manager that some external factor has changed and therefore the background operation needs re-execution *)
+
+(** The outcome of {!await} *)
+type waited =
+  | Not_finished  (** no run that covers the request has ended in time *)
+  | Finished of (unit, exn * Printexc.raw_backtrace) result
+      (** the outcome of the latest run, which covers the request *)
+
+(** A background operation whose callers can wait for the run that covers
+    their request *)
+type waitable
+
+val make_waitable : lock:Mutex.t -> string -> operation -> waitable
+(** Each run takes [lock], then covers every request made so far; requests
+    made while it runs share one more run *)
+
+val request : waitable -> int
+(** Asks for a run without waiting, and returns the request's number. Raises
+    if no thread can be started; the request is then served with the next
+    one. A request made by the operation itself would make it run again and
+    again *)
+
+val await : timeout:Mtime.Span.t option -> waitable -> int -> waited
+(** Waits until a run that covers the request has ended, for at most
+    [timeout] if given. A caller that holds [lock] is not answered before
+    [timeout], as each run needs [lock]. Raises [Invalid_argument] if called
+    by a run of the same operation, which would wait for itself *)
