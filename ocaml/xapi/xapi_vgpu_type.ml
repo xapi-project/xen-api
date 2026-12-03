@@ -18,11 +18,7 @@ module D = Debug.Make (struct let name = "xapi_vgpu_type" end)
 
 open D
 
-let ( *** ) = Int64.mul
-
 let ( /// ) = Int64.div
-
-let ( +++ ) = Int64.add
 
 let ( --- ) = Int64.sub
 
@@ -525,6 +521,7 @@ module Vendor_nvidia = struct
     ; max_y: int64
     ; file_path: string
     ; type_id: string
+    ; type_name: string  (** the name attribute *)
     ; compatible_model_names_in_vm: string list
     ; compatible_model_names_on_pgpu: string list
     ; partition_slices: int64 option  (** <gpuInstanceSize> *)
@@ -546,8 +543,6 @@ module Vendor_nvidia = struct
   let pt_when_vgpu = true
 
   let whitelist_file () = !Xapi_globs.nvidia_whitelist
-
-  let device_id_of_conf conf = conf.identifier.Identifier.pdev_id
 
   let get_host_driver_version () =
     try
@@ -855,6 +850,7 @@ module Vendor_nvidia = struct
             ; max_y
             ; file_path
             ; type_id
+            ; type_name= name
             ; compatible_model_names_in_vm
             ; compatible_model_names_on_pgpu
             ; partition_slices
@@ -886,23 +882,37 @@ module Vendor_nvidia = struct
         (Printexc.get_backtrace ()) ;
       []
 
+  (* A vGPU type is named by the PCI-id database, from its subsystem id. A
+     type the database does not list, such as a partition-backed type that
+     the driver's PCI-id file leaves out, comes back with no name or as
+     libpci's placeholder "Device <subsystem id>", and takes the name its
+     manifest entry gives it instead. Any other PCI-id name is kept, so a
+     type the database names keeps its name. *)
+  let model_name_of ~vsubdev_id ~type_name pci_name =
+    let placeholder = Printf.sprintf "Device %04x" vsubdev_id in
+    match pci_name with
+    | Some name when name <> "" && name <> placeholder ->
+        name
+    | (Some _ | None) when type_name <> "" ->
+        debug "Pci.lookup_subsystem_device_name: no name for %04x, using %S"
+          vsubdev_id type_name ;
+        type_name
+    | Some name ->
+        name
+    | None ->
+        debug "Pci.lookup_subsystem_device_name: empty string" ;
+        ""
+
   let vgpu_type_of_conf pci_access vendor_name _ conf =
     let open Identifier in
     debug
       "Pci.lookup_subsystem_device_name: vendor=%04x device=%04x subdev=%04x"
       vendor_id conf.identifier.vdev_id conf.identifier.vsubdev_id ;
-    let default v =
-      match v with
-      | Some v ->
-          v
-      | None ->
-          debug "Pci.lookup_subsystem_device_name: empty string" ;
-          ""
-    in
     let model_name =
       Pci.lookup_subsystem_device_name pci_access vendor_id
         conf.identifier.vdev_id vendor_id conf.identifier.vsubdev_id
-      |> default
+      |> model_name_of ~vsubdev_id:conf.identifier.vsubdev_id
+           ~type_name:conf.type_name
     in
     Some
       {
