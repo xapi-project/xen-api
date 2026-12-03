@@ -351,6 +351,8 @@ let prototyped_of_message = function
       Some "25.7.0"
   | "Repository", "introduce_bundle" ->
       Some "24.23.0"
+  | "PGPU", "scan" ->
+      Some "26.24.0-next"
   | "PCI", "get_dom0_access_status" ->
       Some "24.14.0"
   | "PCI", "enable_dom0_access" ->

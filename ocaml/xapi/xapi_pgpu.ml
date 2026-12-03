@@ -39,27 +39,30 @@ let calculate_max_capacities ~__context ~pCI:_ ~size ~supported_VGPU_types =
 let is_nvidia_vendor id =
   id = Xapi_pci.id_of_int Xapi_vgpu_type.Nvidia.vendor_id
 
-(* By PCI vendor, not by the driver bound now: a pass-through start unbinds a
-   card from its driver. A GPU's row can outlive its PCI record until the next
-   GPU sync, which may be held back: such a GPU is not counted. *)
-let has_nvidia_gpu ~__context ~host =
-  Db.Host.get_PGPUs ~__context ~self:host
-  |> List.exists (fun self ->
-      let pci = Db.PGPU.get_PCI ~__context ~self in
-      Db.is_valid_ref __context pci
-      && is_nvidia_vendor (Db.PCI.get_vendor_id ~__context ~self:pci)
-  )
-
-(* As in has_nvidia_gpu, a GPU whose PCI record is gone is left out *)
-let nvidia_cards ~__context ~host =
+(* The host's GPUs with their PCI records. A GPU's row can outlive its PCI
+   record until the next GPU sync, which may be held back: such a GPU is left
+   out. *)
+let gpus_with_pci ~__context ~host =
   Db.Host.get_PGPUs ~__context ~self:host
   |> List.filter_map (fun self ->
       let pci = Db.PGPU.get_PCI ~__context ~self in
       if Db.is_valid_ref __context pci then
-        Some (self, Db.PCI.get_record ~__context ~self:pci)
+        Some (self, pci)
       else
         None
   )
+
+(* By PCI vendor, not by the driver bound now: a pass-through start unbinds a
+   card from its driver *)
+let has_nvidia_gpu ~__context ~host =
+  gpus_with_pci ~__context ~host
+  |> List.exists (fun (_, pci) ->
+      is_nvidia_vendor (Db.PCI.get_vendor_id ~__context ~self:pci)
+  )
+
+let nvidia_cards ~__context ~host =
+  gpus_with_pci ~__context ~host
+  |> List.map (fun (self, pci) -> (self, Db.PCI.get_record ~__context ~self:pci))
   |> List.filter (fun (_, pci) -> is_nvidia_vendor pci.API.pCI_vendor_id)
 
 let fetch_compatibility_metadata ~__context ~pgpu_pci =
@@ -114,26 +117,31 @@ let create ~__context ~pCI ~gPU_group ~host ~other_config ~supported_VGPU_types
     (Ref.string_of host) ;
   pgpu
 
-let sync_pci_hidden ~__context ~pgpu ~pci =
-  (* Determine whether dom0 can access the GPU. On boot, we determine
-     	 * this from the boot config and put the result in the database.
-     	 * Otherwise, we determine this from the database. *)
-  if !Xapi_globs.on_system_boot then (
-    let is_pci_hidden = Pciops.is_pci_hidden ~__context pci in
-    let dom0_access =
-      if is_pci_hidden then
-        `disabled
-      else
-        `enabled
-    in
-    Db.PGPU.set_dom0_access ~__context ~self:pgpu ~value:dom0_access ;
-    is_pci_hidden
-  ) else
+(* Reads from the boot configuration whether dom0 is denied a PCI device;
+   the unit tests, which cannot run the program it runs, replace it *)
+let read_pci_hidden = ref Pciops.is_pci_hidden
+
+let sync_pci_hidden ~__context ~dom0_access_from ~pgpu ~pci =
+  (* Whether dom0 can access the GPU: read from the boot configuration and
+     stored, or read from the database *)
+  match dom0_access_from with
+  | `Boot_config ->
+      let is_pci_hidden = !read_pci_hidden ~__context pci in
+      let dom0_access =
+        if is_pci_hidden then
+          `disabled
+        else
+          `enabled
+      in
+      Db.PGPU.set_dom0_access ~__context ~self:pgpu ~value:dom0_access ;
+      is_pci_hidden
+  | `Database -> (
     match Db.PGPU.get_dom0_access ~__context ~self:pgpu with
     | `disabled | `enable_on_reboot ->
         true
     | `enabled | `disable_on_reboot ->
         false
+  )
 
 let is_local_pgpu ~__context (_, pci_rec) =
   let localhost = Helpers.get_localhost ~__context in
@@ -143,9 +151,15 @@ let is_local_pgpu ~__context (_, pci_rec) =
          (int_of_id pci_rec.Db_actions.pCI_class_id)
      )
   && pci_rec.Db_actions.pCI_physical_function = Ref.null
+  (* a VF whose link to its PF is not set: a PCI re-read running now has not
+     set it yet, or found no PF *)
+  && not
+       Xapi_pci_helpers.PCIcache.(
+         is_virtual (make ()) pci_rec.Db_actions.pCI_pci_id
+       )
 
 (* Makes DB match reality for pgpus on local host *)
-let update_gpus ~__context =
+let update_gpus ~__context ~dom0_access_from =
   let host = Helpers.get_localhost ~__context in
   let system_display_device = Xapi_pci.get_system_display_device () in
   let existing_pgpus =
@@ -172,7 +186,9 @@ let update_gpus ~__context =
       let rf, rc =
         List.find (fun (_, rc) -> rc.API.pGPU_PCI = pci) existing_pgpus
       in
-      let is_pci_hidden = sync_pci_hidden ~__context ~pgpu:rf ~pci in
+      let is_pci_hidden =
+        sync_pci_hidden ~__context ~dom0_access_from ~pgpu:rf ~pci
+      in
       (* Now we've determined whether the PCI is hidden, we can work out the
          list of supported VGPU types. *)
       let supported_VGPU_types =
@@ -215,9 +231,8 @@ let update_gpus ~__context =
       populate_compatibility_metadata ~__context ~pgpu:rf ~pgpu_pci:pci ;
       (rf, rc)
     with Not_found ->
-      (* If a new PCI has appeared then we know this is a system boot.
-         We determine whether dom0 can access the device by looking in the
-         boot config. *)
+      (* A GPU without a PGPU record has no stored dom0 access: read it from
+         the boot configuration, whatever [dom0_access_from] says *)
       let is_pci_hidden = Pciops.is_pci_hidden ~__context pci in
       let supported_VGPU_types =
         Xapi_vgpu_type.find_or_create_supported_types ~__context ~pci
@@ -343,30 +358,138 @@ type sync_result = [`Synced | `Held_back]
 
 let start_sync : sync_result option Atomic.t = Atomic.make None
 
+(* The sync, run with update_gpus_m held. [dom0_access_from] says where each
+   known GPU's dom0 access is read from: the boot configuration at the first
+   start after a boot, the database otherwise *)
+let sync_gpus_nolock ~__context ~dom0_access_from : sync_result =
+  let host = Helpers.get_localhost ~__context in
+  if sync_held_back ~__context ~host then
+    `Held_back
+  else (
+    update_gpus ~__context ~dom0_access_from ;
+    (* Only a sync that refreshed the records lets the GPUs be read, and only
+       the start's held-back sync stores [`Held_back] *)
+    Atomic.set start_sync (Some `Synced) ;
+    `Synced
+  )
+
 let sync_gpus ~__context () : sync_result =
   let host = Helpers.get_localhost ~__context in
   let fn = __FUNCTION__ in
-  with_lock update_gpus_m @@ fun () ->
-  (* stored under the lock, so that an older sync's result never replaces a
-     newer one's *)
-  let stored result =
-    Atomic.set start_sync (Some result) ;
-    result
+  let dom0_access_from =
+    if !Xapi_globs.on_system_boot then
+      `Boot_config
+    else
+      `Database
   in
-  if sync_held_back ~__context ~host then (
-    info
-      "%s: held back: this host's versions (%s) are behind the pool's newest \
-       (%s). Its GPU records are not refreshed, nor its GPUs read, until a \
-       start at the newest version: finish this host's upgrade"
-      fn
-      (versions_of ~__context host)
-      (Helpers.Checks.RPU.max_version_in_pool ~__context
-      |> Helpers.Checks.versions_string_of
+  with_lock update_gpus_m @@ fun () ->
+  match sync_gpus_nolock ~__context ~dom0_access_from with
+  | `Synced ->
+      `Synced
+  | `Held_back ->
+      info
+        "%s: held back: this host's versions (%s) are behind the pool's newest \
+         (%s). Its shared GPU records are not refreshed, nor its GPUs read, \
+         until a start at the newest version: finish this host's upgrade"
+        fn
+        (versions_of ~__context host)
+        (Helpers.Checks.RPU.max_version_in_pool ~__context
+        |> Helpers.Checks.versions_string_of
+        ) ;
+      (* At the first start after a boot, store each GPU's dom0 access from the
+         boot configuration: it is this host's own, not a record that hosts
+         share, and the boot may have applied a change that waited for it. A
+         GPU whose PCI record is gone is left to a later sync *)
+      ( match dom0_access_from with
+      | `Boot_config ->
+          gpus_with_pci ~__context ~host
+          |> List.iter (fun (pgpu, pci) ->
+              Helpers.log_exn_continue
+                (Printf.sprintf
+                   "%s: reading the dom0 access of GPU %s from the boot \
+                    configuration"
+                   fn
+                   (Db.PGPU.get_uuid ~__context ~self:pgpu)
+                )
+                (fun pci ->
+                  let (_ : bool) =
+                    sync_pci_hidden ~__context ~dom0_access_from ~pgpu ~pci
+                  in
+                  ()
+                )
+                pci
+          )
+      | `Database ->
+          ()
       ) ;
-    stored `Held_back
-  ) else (
-    update_gpus ~__context ; stored `Synced
+      (* stored under the lock, so that an older sync's result never replaces a
+         newer one's *)
+      Atomic.set start_sync (Some `Held_back) ;
+      `Held_back
+
+(* PGPU.scan. A run takes update_gpus_m, then covers every call made before
+   it started, so calls that wait together share one sync. A run stores its
+   result before it ends, so a call that its run covers reads that result or
+   a later one *)
+let scan_result : sync_result option Atomic.t = Atomic.make None
+
+(* Set by tests: the RPC of each run's context *)
+let scan_test_rpc = ref None
+
+let scan_sync =
+  let name = "PGPU.scan sync" in
+  At_least_once_more.make_waitable ~lock:update_gpus_m name (fun () ->
+      Server_helpers.exec_with_new_task name (fun __context ->
+          Option.iter (Context.set_test_rpc __context) !scan_test_rpc ;
+          (* Not yet: where the sync is not held back, re-read the host's PCI
+             devices as the start does (Xapi_pci.update_pcis), under a lock
+             shared with its other callers, so that a scan finds new GPUs *)
+          let result =
+            sync_gpus_nolock ~__context ~dom0_access_from:`Database
+          in
+          Atomic.set scan_result (Some result)
+      )
   )
+
+let scan_within ~__context ~timeout =
+  let n = At_least_once_more.request scan_sync in
+  match At_least_once_more.await ~timeout scan_sync n with
+  | Finished (Ok ()) -> (
+    match Atomic.get scan_result with
+    | Some `Synced ->
+        ()
+    | Some `Held_back ->
+        raise Api_errors.(Server_error (not_supported_during_upgrade, []))
+    | None ->
+        failwith "PGPU.scan: a finished sync stored no result"
+  )
+  | Finished (Error (e, bt)) ->
+      Printexc.raise_with_backtrace e bt
+  | Not_finished ->
+      let host = Helpers.get_localhost ~__context in
+      raise
+        Api_errors.(
+          Server_error
+            (other_operation_in_progress, ["host"; Ref.string_of host])
+        )
+
+let scan ~apply ~__context ~host:_ ~with_gpu_partitioning =
+  let limit =
+    Clock.Timer.start ~duration:!Xapi_globs.gpu_partitioning_apply_timeout
+  in
+  let time_left () =
+    match Clock.Timer.remaining limit with
+    | Remaining span ->
+        span
+    | Expired (_ : Mtime.Span.t) ->
+        Mtime.Span.zero
+  in
+  scan_within ~__context ~timeout:(Some (time_left ())) ;
+  match with_gpu_partitioning with
+  | `no ->
+      ()
+  | `yes ->
+      apply ~__context ~timeout:(time_left ())
 
 let update_group_enabled_VGPU_types ~__context ~self =
   let group = Db.PGPU.get_GPU_group ~__context ~self in

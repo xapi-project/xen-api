@@ -2876,8 +2876,8 @@ let engage_gpu_lock ~__context ~lock ~key_pending =
   |> Result.map_error (refused "the key stays pending")
 
 (* Reads the GPUs, each through a helper that takes the GPU lock itself, once
-   this start's GPU sync has refreshed their records, and returns the GPUs not
-   read. Callers hold gpu_partitioning_m, so no other evaluation runs
+   a GPU sync of this host has refreshed their records, and returns the GPUs
+   not read. Callers hold gpu_partitioning_m, so no other evaluation runs
    meanwhile *)
 let read_gpus ~__context ~lock ~self ~read =
   match Atomic.get Xapi_pgpu.start_sync with
@@ -2888,7 +2888,9 @@ let read_gpus ~__context ~lock ~self ~read =
              Gpu_partition_helper.(read_card_locked ~lock ~run:run_helper)
         )
   | Some `Held_back | None ->
-      Error "this start's GPU sync was held back, or has not run"
+      Error
+        "this start's GPU sync was held back, or has not run; a successful xe \
+         pgpu-scan on this host lets its GPUs be read"
 
 let gpu_uuids ~__context gpus =
   String.concat ", "
@@ -3207,6 +3209,39 @@ let sync_gpu_partitioning ~__context =
     apply_gpu_partitioning_within ~__context ~timeout:None
   in
   ()
+
+(* PGPU.scan's answer to how the evaluation ended. A leave held by GPUs fails
+   with a fixed text and the GPUs' uuids: the pool switch and the emergency
+   force-off succeed on it *)
+let scan_answer ~__context = function
+  | Done ->
+      ()
+  | Held gpus ->
+      let reason =
+        match gpus with
+        | [] ->
+            "no GPU of this host could be read. Run the scan again."
+        | gpus ->
+            Printf.sprintf
+              "the GPUs %s may still be divided. Stop the VMs that use them, \
+               then run the scan again."
+              (String.concat ", "
+                 (List.map (fun self -> Db.PGPU.get_uuid ~__context ~self) gpus)
+              )
+      in
+      raise
+        Api_errors.(
+          Server_error
+            ( operation_not_allowed
+            , [Printf.sprintf "GPU partitioning is not applied yet: %s" reason]
+            )
+        )
+  | Retried cause ->
+      raise_not_applied ~self:(Helpers.get_localhost ~__context) cause
+
+let apply_gpu_partitioning_by ~__context ~timeout =
+  apply_gpu_partitioning_within ~__context ~timeout:(Some timeout)
+  |> scan_answer ~__context
 
 (* The pool's setting is stored before the coordinator calls each host, so
    the call carries no value: the host re-evaluates from the stored state *)

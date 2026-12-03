@@ -418,6 +418,220 @@ let test_sync_gpus_one_version_synced () =
   |> sync_result
   |> Alcotest.(check string) "synced" "synced"
 
+(* What [f] leaves in Xapi_pgpu.start_sync, read as text, when [before] was
+   stored first; the value is cleared before and after *)
+let start_sync_after ?(before = None) f =
+  let stored () = Atomic.get Xapi_pgpu.start_sync |> Option.map sync_result in
+  Atomic.set Xapi_pgpu.start_sync before ;
+  Fun.protect
+    ~finally:(fun () -> Atomic.set Xapi_pgpu.start_sync None)
+    (fun () ->
+      let (_ : 'a) = f () in
+      stored ()
+    )
+
+let test_sync_gpus_start_stores_held_back () =
+  let __context, _, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  start_sync_after (fun () -> Xapi_pgpu.sync_gpus ~__context ())
+  |> Alcotest.(check (option string)) "stored" (Some "held back")
+
+let test_sync_gpus_start_stores_synced () =
+  let __context, _, _ = pool_of_two ~gpu_partitioning:`enabled in
+  Context.set_test_rpc __context (Mock_rpc.rpc __context) ;
+  start_sync_after (fun () -> Xapi_pgpu.sync_gpus ~__context ())
+  |> Alcotest.(check (option string)) "stored" (Some "synced")
+
+(*--- Xapi_pgpu.scan ---*)
+
+(* Gives each sync of the scan [rpc] while [f] runs *)
+let with_scan_rpc rpc f =
+  Xapi_pgpu.scan_test_rpc := Some rpc ;
+  Fun.protect ~finally:(fun () -> Xapi_pgpu.scan_test_rpc := None) f
+
+(* Answers the GPU group updates that a sync makes when the host has GPU
+   rows; [during] runs first, while the sync holds its lock *)
+let sync_rpc ~during __context call =
+  during () ;
+  match call.Rpc.name with
+  | "GPU_group.update_enabled_VGPU_types"
+  | "GPU_group.update_supported_VGPU_types" ->
+      Rpc.{success= true; contents= Rpc.String ""; is_notification= false}
+  | _ ->
+      Mock_rpc.rpc __context call
+
+(* A GPU of a vendor with no vGPU types of its own: passthrough only *)
+let make_gpu ~__context ~host ~dom0_access =
+  let pCI = T.make_pci ~__context ~host ~class_id:"0300" ~vendor_id:"1234" () in
+  T.make_pgpu ~__context ~pCI ~host ~dom0_access ()
+
+(* A scan that must not apply GPU partitioning: [apply] fails if it is called *)
+let scan ~__context ~host =
+  Xapi_pgpu.scan
+    ~apply:(fun ~__context:_ ~timeout:_ -> Alcotest.fail "apply was called")
+    ~__context ~host ~with_gpu_partitioning:`no
+
+let test_scan_behind_host_refused () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  Alcotest.check_raises "refused"
+    Api_errors.(Server_error (not_supported_during_upgrade, []))
+    (fun () -> scan ~__context ~host:master)
+
+(* Another sync holds the lock longer than the call waits; the sync that
+   covers the call still runs once the lock is free *)
+let test_scan_lock_held () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
+  Xapi_stdext_threads.Threadext.Mutex.execute Xapi_pgpu.update_gpus_m (fun () ->
+      Alcotest.check_raises "busy"
+        Api_errors.(
+          Server_error
+            (other_operation_in_progress, ["host"; Ref.string_of master])
+        )
+        (fun () ->
+          Xapi_pgpu.scan_within ~__context ~timeout:(Some Mtime.Span.(20 * ms))
+        )
+  ) ;
+  Xapi_pgpu.scan_within ~__context ~timeout:None
+
+(* A call reads the result of the sync that covers it: the host falls behind
+   while the first sync runs, so the next call's sync is held back *)
+let test_scan_reads_its_sync () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  let during () = ahead ~__context other in
+  let (_ : API.ref_PGPU) =
+    make_gpu ~__context ~host:master ~dom0_access:`enabled
+  in
+  with_scan_rpc (sync_rpc ~during __context) @@ fun () ->
+  scan ~__context ~host:master ;
+  Alcotest.check_raises "held back"
+    Api_errors.(Server_error (not_supported_during_upgrade, []))
+    (fun () -> scan ~__context ~host:master)
+
+(* At the first start after a boot, the start reads dom0 access from the boot
+   configuration; a scan keeps the stored value, here a change pending until
+   the next boot *)
+let test_scan_keeps_dom0_access () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  with_scan_rpc (sync_rpc ~during:ignore __context) @@ fun () ->
+  let self = make_gpu ~__context ~host:master ~dom0_access:`disable_on_reboot in
+  let on_system_boot = !Xapi_globs.on_system_boot in
+  Xapi_globs.on_system_boot := true ;
+  Fun.protect
+    ~finally:(fun () -> Xapi_globs.on_system_boot := on_system_boot)
+    (fun () -> scan ~__context ~host:master) ;
+  Db.PGPU.get_dom0_access ~__context ~self
+  |> API.pci_dom0_access_to_string
+  |> Alcotest.(check string) "kept" "disable_on_reboot"
+
+(* A scan whose sync refreshes the records lets the GPUs be read, also where
+   the start's sync was held back *)
+let test_scan_ends_the_read_hold () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
+  start_sync_after ~before:(Some `Held_back) (fun () ->
+      scan ~__context ~host:master
+  )
+  |> Alcotest.(check (option string)) "stored" (Some "synced")
+
+(* A refused scan changes nothing the start stored *)
+let test_scan_refused_stores_nothing () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  start_sync_after (fun () ->
+      Alcotest.check_raises "refused"
+        Api_errors.(Server_error (not_supported_during_upgrade, []))
+        (fun () -> scan ~__context ~host:master)
+  )
+  |> Alcotest.(check (option string)) "stored" None
+
+(* A scan with [with_gpu_partitioning] whose [apply] is [apply] *)
+let scan_with ~apply ~with_gpu_partitioning ~__context ~host =
+  Xapi_pgpu.scan ~apply ~__context ~host ~with_gpu_partitioning
+
+(* The sync is done when [apply] is called *)
+let test_scan_yes_applies_after_sync () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  let seen = ref "not called" in
+  let apply ~__context:_ ~timeout:_ =
+    seen :=
+      Option.fold ~none:"nothing" ~some:sync_result
+        (Atomic.get Xapi_pgpu.start_sync)
+  in
+  with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
+  start_sync_after ~before:(Some `Held_back) (fun () ->
+      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+  )
+  |> Alcotest.(check (option string)) "stored" (Some "synced") ;
+  Alcotest.(check string) "stored when applied" "synced" !seen
+
+let test_scan_no_applies_nothing () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  let calls = ref 0 in
+  let apply ~__context:_ ~timeout:_ = incr calls in
+  with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
+  scan_with ~apply ~with_gpu_partitioning:`no ~__context ~host:master ;
+  Alcotest.(check int) "calls" 0 !calls
+
+(* A host behind the pool's newest version stores nothing and applies nothing *)
+let test_scan_held_back_yes_applies_nothing () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let calls = ref 0 in
+  let apply ~__context:_ ~timeout:_ = incr calls in
+  Alcotest.check_raises "refused"
+    Api_errors.(Server_error (not_supported_during_upgrade, []))
+    (fun () ->
+      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+    ) ;
+  Alcotest.(check int) "calls" 0 !calls
+
+(* The sync and the application share one limit: the application gets what
+   the sync left of it *)
+let test_scan_yes_gets_the_time_left () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  let limit = Mtime.Span.(10 * s) in
+  let given = ref limit in
+  let apply ~__context:_ ~timeout = given := timeout in
+  let during () = Thread.delay 0.05 in
+  let before = !Xapi_globs.gpu_partitioning_apply_timeout in
+  Xapi_globs.gpu_partitioning_apply_timeout := limit ;
+  Fun.protect
+    ~finally:(fun () -> Xapi_globs.gpu_partitioning_apply_timeout := before)
+    (fun () ->
+      with_scan_rpc (sync_rpc ~during __context) @@ fun () ->
+      let (_ : API.ref_PGPU) =
+        make_gpu ~__context ~host:master ~dom0_access:`enabled
+      in
+      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+    ) ;
+  Alcotest.(check bool)
+    "less than the limit" true
+    (Mtime.Span.is_shorter !given ~than:limit)
+
+(* What [apply] raises reaches the caller, after the sync *)
+let test_scan_apply_error_reaches_the_caller () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  let error = Api_errors.(Server_error (operation_not_allowed, ["reason"])) in
+  let apply ~__context:_ ~timeout:_ = raise error in
+  with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
+  start_sync_after (fun () ->
+      Alcotest.check_raises "raised" error (fun () ->
+          scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+      )
+  )
+  |> Alcotest.(check (option string)) "synced anyway" (Some "synced")
+
+(* Pool operators may run it; the role below them may not *)
+let test_scan_roles () =
+  let names = List.map (fun p -> p.Db_actions.role_name_label) in
+  Alcotest.(check (pair bool bool))
+    "pool-operator, vm-power-admin" (true, false)
+    ( List.mem "pgpu.scan" (names Rbac_static.permissions_of_role_pool_operator)
+    , List.mem "pgpu.scan" (names Rbac_static.permissions_of_role_vm_power_admin)
+    )
+
 (* A held-back sync keeps the row of a GPU that has left the PCI scan, whose
    PCI record the start has removed *)
 let test_has_nvidia_gpu_pci_gone () =
@@ -428,6 +642,151 @@ let test_has_nvidia_gpu_pci_gone () =
   Db.PCI.destroy ~__context ~self:pCI ;
   Xapi_pgpu.has_nvidia_gpu ~__context ~host
   |> Alcotest.(check bool) "not counted" false
+
+let test_nvidia_cards_pci_gone () =
+  let __context = T.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let make_nvidia_gpu () =
+    let pCI = T.make_pci ~__context ~host ~vendor_id:"10de" () in
+    (pCI, T.make_pgpu ~__context ~pCI ~host ())
+  in
+  let kept_pci, kept = make_nvidia_gpu () in
+  let gone_pci, (_ : API.ref_PGPU) = make_nvidia_gpu () in
+  Db.PCI.destroy ~__context ~self:gone_pci ;
+  Xapi_pgpu.nvidia_cards ~__context ~host
+  |> List.map (fun (self, pci) -> (Ref.string_of self, pci.API.pCI_uuid))
+  |> Alcotest.(check (list (pair string string)))
+       "only the GPU with a PCI record"
+       [(Ref.string_of kept, Db.PCI.get_uuid ~__context ~self:kept_pci)]
+
+(* Runs this host's GPU sync at the first start after a boot, or at another
+   start, with [read] as the read of the boot configuration; then restores
+   both *)
+let at_start ~__context ~after_boot ~read =
+  let on_system_boot = !Xapi_globs.on_system_boot in
+  let read_pci_hidden = !Xapi_pgpu.read_pci_hidden in
+  Xapi_globs.on_system_boot := after_boot ;
+  Xapi_pgpu.read_pci_hidden := read ;
+  Fun.protect
+    ~finally:(fun () ->
+      Xapi_globs.on_system_boot := on_system_boot ;
+      Xapi_pgpu.read_pci_hidden := read_pci_hidden
+    )
+    (fun () -> Xapi_pgpu.sync_gpus ~__context ())
+
+(* A read of the boot configuration that says every device is hidden, and
+   records the PCI devices it read *)
+let recording_read () =
+  let read = ref [] in
+  let record ~__context:_ pci =
+    read := Ref.string_of pci :: !read ;
+    true
+  in
+  (record, read)
+
+let fails_to_read ~__context:_ _ =
+  failwith "the boot configuration is unreadable"
+
+let dom0_access ~__context self =
+  API.pci_dom0_access_to_string (Db.PGPU.get_dom0_access ~__context ~self)
+
+(* Held back at the first start after a boot, with [read] as the read of the
+   boot configuration: the GPU's stored dom0 access is [expected] *)
+let held_back_after_boot ~read ~expected () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let self = make_gpu ~__context ~host:master ~dom0_access:`disable_on_reboot in
+  let result = at_start ~__context ~after_boot:true ~read in
+  Alcotest.(check (pair string string))
+    "held back, the stored value" ("held back", expected)
+    (sync_result result, dom0_access ~__context self)
+
+(* Held back at the first start after a boot, the start stores the dom0 access
+   that the boot applied: here a change that waited for it *)
+let test_sync_gpus_held_back_after_boot_reads =
+  held_back_after_boot ~read:(fun ~__context:_ _ -> true) ~expected:"disabled"
+
+(* Held back at the first start after a boot, the start stores the dom0 access
+   that the boot applied: here the boot left the GPU to dom0 *)
+let test_sync_gpus_held_back_after_boot_left_to_dom0 =
+  held_back_after_boot ~read:(fun ~__context:_ _ -> false) ~expected:"enabled"
+
+let test_sync_gpus_held_back_after_boot_pci_gone () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let self = make_gpu ~__context ~host:master ~dom0_access:`enabled in
+  Db.PCI.destroy ~__context ~self:(Db.PGPU.get_PCI ~__context ~self) ;
+  let read, pcis_read = recording_read () in
+  let result = at_start ~__context ~after_boot:true ~read in
+  Alcotest.(check (pair string (list string)))
+    "held back, the devices read" ("held back", [])
+    (sync_result result, !pcis_read)
+
+(* A read that fails is logged and the start goes on *)
+let test_sync_gpus_held_back_after_boot_read_fails =
+  held_back_after_boot ~read:fails_to_read ~expected:"disable_on_reboot"
+
+(* The first read fails, whichever GPU it is for; the other GPU is still
+   read *)
+let test_sync_gpus_held_back_after_boot_one_read_fails () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let gpus =
+    List.init 2 (fun _ ->
+        make_gpu ~__context ~host:master ~dom0_access:`disable_on_reboot
+    )
+  in
+  let reads = ref 0 in
+  let read ~__context pci =
+    incr reads ;
+    if !reads = 1 then
+      fails_to_read ~__context pci
+    else
+      true
+  in
+  let (_ : Xapi_pgpu.sync_result) =
+    at_start ~__context ~after_boot:true ~read
+  in
+  Alcotest.(check (list string))
+    "the stored values"
+    ["disable_on_reboot"; "disabled"]
+    (List.map (dom0_access ~__context) gpus |> List.sort String.compare)
+
+let test_sync_gpus_held_back_not_after_boot () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let (_ : API.ref_PGPU) =
+    make_gpu ~__context ~host:master ~dom0_access:`disable_on_reboot
+  in
+  let read, pcis_read = recording_read () in
+  let result = at_start ~__context ~after_boot:false ~read in
+  Alcotest.(check (pair string (list string)))
+    "held back, the devices read" ("held back", [])
+    (sync_result result, !pcis_read)
+
+(* Not held back, the first start after a boot stores the dom0 access that the
+   boot applied: here a change that waited for it *)
+let test_sync_gpus_synced_after_boot_reads () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  Context.set_test_rpc __context (sync_rpc ~during:ignore __context) ;
+  let self = make_gpu ~__context ~host:master ~dom0_access:`disable_on_reboot in
+  let result =
+    at_start ~__context ~after_boot:true ~read:(fun ~__context:_ _ -> true)
+  in
+  Alcotest.(check (pair string string))
+    "synced, the stored value" ("synced", "disabled")
+    (sync_result result, dom0_access ~__context self)
+
+let test_sync_gpus_held_back_after_boot_other_host () =
+  let __context, _, other = pool_of_two ~gpu_partitioning:`enabled in
+  ahead ~__context other ;
+  let self = make_gpu ~__context ~host:other ~dom0_access:`disable_on_reboot in
+  let read, pcis_read = recording_read () in
+  let result = at_start ~__context ~after_boot:true ~read in
+  Alcotest.(check (triple string (list string) string))
+    "held back, the devices read, the other host's stored value"
+    ("held back", [], "disable_on_reboot")
+    (sync_result result, !pcis_read, dom0_access ~__context self)
 
 let test_sync_held_back =
   [
@@ -471,10 +830,93 @@ let test_sync_held_back =
     , `Quick
     , test_sync_gpus_one_version_synced
     )
+  ; ( "sync_gpus: a held-back start stores that it was held back"
+    , `Quick
+    , test_sync_gpus_start_stores_held_back
+    )
+  ; ( "sync_gpus: a synced start stores that it synced"
+    , `Quick
+    , test_sync_gpus_start_stores_synced
+    )
+  ; ( "sync_gpus: held back after a boot, dom0 access is read"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_reads
+    )
+  ; ( "sync_gpus: held back after a boot, a GPU left to dom0 is stored enabled"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_left_to_dom0
+    )
+  ; ( "sync_gpus: held back after a boot, a GPU without a PCI record is not read"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_pci_gone
+    )
+  ; ( "sync_gpus: held back after a boot, a failed read keeps the stored value"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_read_fails
+    )
+  ; ( "sync_gpus: held back after a boot, a failed read does not stop the others"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_one_read_fails
+    )
+  ; ( "sync_gpus: held back, not after a boot, dom0 access is not read"
+    , `Quick
+    , test_sync_gpus_held_back_not_after_boot
+    )
+  ; ( "sync_gpus: synced at the first start after a boot, dom0 access is read"
+    , `Quick
+    , test_sync_gpus_synced_after_boot_reads
+    )
+  ; ( "sync_gpus: held back after a boot, another host's GPU is not read"
+    , `Quick
+    , test_sync_gpus_held_back_after_boot_other_host
+    )
   ; ( "has_nvidia_gpu: a GPU whose PCI record is gone is not counted"
     , `Quick
     , test_has_nvidia_gpu_pci_gone
     )
+  ; ( "nvidia_cards: a GPU whose PCI record is gone is left out"
+    , `Quick
+    , test_nvidia_cards_pci_gone
+    )
+  ; ("scan: a behind host refuses it", `Quick, test_scan_behind_host_refused)
+  ; ("scan: the lock not free in time, busy", `Quick, test_scan_lock_held)
+  ; ( "scan: a call reads its own sync's result"
+    , `Quick
+    , test_scan_reads_its_sync
+    )
+  ; ( "scan: after a boot, dom0 access is kept as stored"
+    , `Quick
+    , test_scan_keeps_dom0_access
+    )
+  ; ( "scan: a sync that refreshes the records lets the GPUs be read"
+    , `Quick
+    , test_scan_ends_the_read_hold
+    )
+  ; ( "scan: a refused scan stores nothing"
+    , `Quick
+    , test_scan_refused_stores_nothing
+    )
+  ; ( "scan: with GPU partitioning, it applies after the sync"
+    , `Quick
+    , test_scan_yes_applies_after_sync
+    )
+  ; ( "scan: without GPU partitioning, it applies nothing"
+    , `Quick
+    , test_scan_no_applies_nothing
+    )
+  ; ( "scan: a behind host refuses it and applies nothing"
+    , `Quick
+    , test_scan_held_back_yes_applies_nothing
+    )
+  ; ( "scan: the application gets the time that the sync left"
+    , `Quick
+    , test_scan_yes_gets_the_time_left
+    )
+  ; ( "scan: what the application raises reaches the caller"
+    , `Quick
+    , test_scan_apply_error_reaches_the_caller
+    )
+  ; ("scan: pool operators only", `Quick, test_scan_roles)
   ]
 
 let test =

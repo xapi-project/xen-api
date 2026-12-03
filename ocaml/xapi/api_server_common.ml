@@ -101,7 +101,14 @@ module Actions = struct
   module Secret = Xapi_secret
   module Tunnel = Xapi_tunnel
   module PCI = Xapi_pci
-  module PGPU = Xapi_pgpu
+
+  module PGPU = struct
+    include Xapi_pgpu
+
+    (* Xapi_pgpu cannot name Xapi_host, which names Xapi_pgpu *)
+    let scan = scan ~apply:Xapi_host.apply_gpu_partitioning_by
+  end
+
   module GPU_group = Xapi_gpu_group
   module VGPU = Xapi_vgpu
   module VGPU_type = Xapi_vgpu_type

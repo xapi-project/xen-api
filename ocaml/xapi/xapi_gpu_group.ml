@@ -92,7 +92,15 @@ let union_type_lists ~type_lists =
   in
   VGPU_type_set.elements union_set
 
+(* Each recompute holds the database lock from its first read to its write, so
+   that no PGPU list written meanwhile, by a host's GPU sync or by the database
+   GC, is lost from the group's list. The GC holds this lock for its whole pass
+   and recomputes groups in it, and the lock is re-entrant; a mutex of its own
+   would be taken in the opposite order to the GC's, and could deadlock. Runs
+   on the pool coordinator, as all its callers do; nothing in it may call
+   another host or wait for another thread, whose writes would wait for it *)
 let update_enabled_VGPU_types ~__context ~self =
+  Xapi_database.Db_lock.with_lock @@ fun () ->
   let pgpus = Db.GPU_group.get_PGPUs ~__context ~self in
   let enabled_VGPU_types =
     (fun type_lists -> union_type_lists ~type_lists)
@@ -104,6 +112,7 @@ let update_enabled_VGPU_types ~__context ~self =
   Db.GPU_group.set_enabled_VGPU_types ~__context ~self ~value:enabled_VGPU_types
 
 let update_supported_VGPU_types ~__context ~self =
+  Xapi_database.Db_lock.with_lock @@ fun () ->
   let pgpus = Db.GPU_group.get_PGPUs ~__context ~self in
   let supported_VGPU_types =
     (fun type_lists -> union_type_lists ~type_lists)

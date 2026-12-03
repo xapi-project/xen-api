@@ -71,5 +71,46 @@ let test_supported_enabled_types () =
   Alcotest.(check (list (Alcotest_comparators.ref ())))
     "GPU group still has enabled types after GC" [] group_enabled_types
 
+(* A writer changes a PGPU's list and recomputes the group's list while a
+   recompute of that group is under way. The test holds the database lock, as
+   the database GC does for its whole pass, while the recompute starts; the
+   group's list ends with the change *)
+let recompute_after_a_writer ~update ~set ~get () =
+  let __context = Test_common.make_test_database () in
+  let a = Xapi_vgpu_type.find_or_create ~__context k100 in
+  let b = Xapi_vgpu_type.find_or_create ~__context k140q in
+  let self = Test_common.make_gpu_group ~__context () in
+  let pgpu =
+    Test_common.make_pgpu ~__context ~gPU_group:self ~supported_VGPU_types:[a]
+      ~enabled_VGPU_types:[a] ()
+  in
+  let thread =
+    Xapi_database.Db_lock.with_lock (fun () ->
+        let thread = Thread.create (fun () -> update ~__context ~self) () in
+        Thread.delay 0.05 ;
+        set ~__context ~self:pgpu ~value:[a; b] ;
+        update ~__context ~self ;
+        thread
+    )
+  in
+  Thread.join thread ;
+  Alcotest.(check (slist (Alcotest_comparators.ref ()) Ref.compare))
+    "the group's list" [a; b] (get ~__context ~self)
+
 let test =
-  [("test_supported_enabled_types", `Quick, test_supported_enabled_types)]
+  [
+    ("test_supported_enabled_types", `Quick, test_supported_enabled_types)
+  ; ( "enabled_types_recomputed_after_a_writer"
+    , `Quick
+    , recompute_after_a_writer ~update:Xapi_gpu_group.update_enabled_VGPU_types
+        ~set:Db.PGPU.set_enabled_VGPU_types
+        ~get:Db.GPU_group.get_enabled_VGPU_types
+    )
+  ; ( "supported_types_recomputed_after_a_writer"
+    , `Quick
+    , recompute_after_a_writer
+        ~update:Xapi_gpu_group.update_supported_VGPU_types
+        ~set:Db.PGPU.set_supported_VGPU_types
+        ~get:Db.GPU_group.get_supported_VGPU_types
+    )
+  ]

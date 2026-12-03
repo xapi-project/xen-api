@@ -667,6 +667,67 @@ let test_apply_leg_evaluation_failed () =
     )
     (fun () -> Xapi_host.apply_gpu_partitioning ~__context ~host:self)
 
+(* PGPU.scan's answer to each way that an evaluation ends *)
+let test_scan_answer_done () =
+  let __context = make_test_database () in
+  Xapi_host.scan_answer ~__context Xapi_host.Done
+
+let held_gpu_uuid ~__context =
+  let host = Helpers.get_localhost ~__context in
+  let pCI = make_pci ~__context ~host ~vendor_id:"10de" () in
+  let self = make_pgpu ~__context ~pCI ~host () in
+  (self, Db.PGPU.get_uuid ~__context ~self)
+
+let test_scan_answer_held_names_the_gpu () =
+  let __context = make_test_database () in
+  let self, uuid = held_gpu_uuid ~__context in
+  Alcotest.check_raises "held"
+    Api_errors.(
+      Server_error
+        ( operation_not_allowed
+        , [
+            Printf.sprintf
+              "GPU partitioning is not applied yet: the GPUs %s may still be \
+               divided. Stop the VMs that use them, then run the scan again."
+              uuid
+          ]
+        )
+    )
+    (fun () -> Xapi_host.scan_answer ~__context (Xapi_host.Held [self]))
+
+let test_scan_answer_held_no_gpu_read () =
+  let __context = make_test_database () in
+  Alcotest.check_raises "held"
+    Api_errors.(
+      Server_error
+        ( operation_not_allowed
+        , [
+            "GPU partitioning is not applied yet: no GPU of this host could be \
+             read. Run the scan again."
+          ]
+        )
+    )
+    (fun () -> Xapi_host.scan_answer ~__context (Xapi_host.Held []))
+
+(* The cause is the evaluation's, as the busy error words it for the pool
+   switch's call *)
+let test_scan_answer_retried () =
+  let __context = make_test_database () in
+  let self = Helpers.get_localhost ~__context in
+  Alcotest.check_raises "retried"
+    Api_errors.(
+      Server_error
+        ( other_operation_in_progress
+        , [
+            "host"
+          ; Ref.string_of self
+          ; "apply_gpu_partitioning, failed: a cause"
+          ; "OpaqueRef:NULL"
+          ]
+        )
+    )
+    (fun () -> Xapi_host.scan_answer ~__context (Xapi_host.Retried "a cause"))
+
 (* An evaluation still waits for xenopsd at the call's limit: the busy error
    names no task, as that evaluation's task is not in the database. The
    running evaluation is one on the test's own GPU lock, whose key is off, so
@@ -1058,6 +1119,19 @@ let gpu_partitioning_tests =
        names no task"
     , `Quick
     , test_apply_leg_evaluation_still_running
+    )
+  ; ("scan answer: done is success", `Quick, test_scan_answer_done)
+  ; ( "scan answer: a leave held by a GPU names it"
+    , `Quick
+    , test_scan_answer_held_names_the_gpu
+    )
+  ; ( "scan answer: a leave held with no GPU read says so"
+    , `Quick
+    , test_scan_answer_held_no_gpu_read
+    )
+  ; ( "scan answer: a retried evaluation is OTHER_OPERATION_IN_PROGRESS"
+    , `Quick
+    , test_scan_answer_retried
     )
   ; ( "force-off: the file forces an NVIDIA GPU off"
     , `Quick

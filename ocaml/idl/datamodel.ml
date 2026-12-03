@@ -7599,6 +7599,72 @@ module PGPU = struct
       ~result:(pci_dom0_access, "The accessibility of this PGPU from dom0")
       ~allowed_roles:_R_POOL_OP ()
 
+  let scan =
+    call ~name:"scan" ~lifecycle:[]
+      ~doc:
+        "Synchronise the host's PGPU records with its GPUs, as the toolstack's \
+         start does, even where the start is configured to skip it. Each \
+         PGPU's dom0_access is kept as stored. PCI devices are not read again, \
+         so a GPU without a PCI record, such as one added since the toolstack \
+         started, is not found until a toolstack restart. Run it on one host \
+         at a time: where the hosts' GPU drivers differ, the VGPU type records \
+         they share follow the host synchronised last. If hosts that \
+         synchronise at the same time create one VGPU type twice, the pool \
+         coordinator merges the two records within a few minutes, and running \
+         VMs keep running; a scan that fails meanwhile can be run again. If a \
+         PGPU then supports that VGPU type without enabling it, and no \
+         administrator disabled it on that PGPU, enable it with \
+         PGPU.add_enabled_VGPU_types. A change to the enabled VGPU types of \
+         one of the host's PGPUs made while a scan runs can be lost. Calls \
+         that arrive while a synchronisation of the host runs share the next \
+         one; a call whose synchronisation has not ended within 2 minutes \
+         fails, and that synchronisation still runs. While the pool's GPU \
+         partitioning is enabled, a host behind the pool's newest version \
+         refuses it and changes nothing. Unless with_gpu_partitioning is no, \
+         the scan then applies the stored GPU partitioning setting to the \
+         host, within the same 2 minutes. It fails with OPERATION_NOT_ALLOWED \
+         while a GPU that may still be divided keeps the host from leaving \
+         partitioning, and with OTHER_OPERATION_IN_PROGRESS if the application \
+         failed, which is retried within a minute, or has not ended within the \
+         2 minutes; the synchronisation has been done in each case."
+      ~versioned_params:
+        [
+          {
+            param_type= Ref _host
+          ; param_name= "host"
+          ; param_doc= "The host whose GPUs are synchronised"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= None
+          }
+        ; {
+            param_type=
+              Enum
+                ( "pgpu_scan_partitioning"
+                , [
+                    ( "yes"
+                    , "Apply the stored GPU partitioning setting to the host \
+                       after the synchronisation"
+                    )
+                  ; ("no", "Only synchronise the host's PGPU records")
+                  ]
+                )
+          ; param_name= "with_gpu_partitioning"
+          ; param_doc=
+              "If 'yes', apply the stored GPU partitioning setting to the host \
+               after the synchronisation. If 'no', only synchronise the PGPU \
+               records. Defaults to 'yes'"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= Some (VEnum "yes")
+          }
+        ]
+      ~errs:
+        [
+          Api_errors.not_supported_during_upgrade
+        ; Api_errors.other_operation_in_progress
+        ; Api_errors.operation_not_allowed
+        ]
+      ~allowed_roles:_R_POOL_OP ()
+
   let t =
     create_obj ~name:_pgpu ~descr:"A physical GPU (pGPU)" ~doccomments:[]
       ~gen_constructor_destructor:false ~gen_events:true ~in_db:true
@@ -7612,6 +7678,7 @@ module PGPU = struct
         ; get_remaining_capacity
         ; enable_dom0_access
         ; disable_dom0_access
+        ; scan
         ]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None

@@ -3572,6 +3572,29 @@ let rec cmdtable_data : (string * cmd_spec) list =
       ; flags= []
       }
     )
+  ; ( "pgpu-scan"
+    , {
+        reqd= ["host-uuid"]
+      ; optn= ["with-gpu-partitioning"]
+      ; help=
+          "Synchronise the host's PGPU records with its GPUs, without a \
+           toolstack restart. GPUs added since the toolstack started may need \
+           a restart to be found, and a change to enabled VGPU types made \
+           while a scan runs can be lost. Scan one host at a time and, where \
+           hosts' GPU drivers differ, a host with the newest driver last. A \
+           VGPU type that two hosts create at once is listed twice until the \
+           pool coordinator removes the extra one, within a few minutes; a \
+           scan that fails meanwhile can be run again. If a PGPU then lists \
+           the type in 'supported-VGPU-types' but not in 'enabled-VGPU-types', \
+           and no administrator disabled it on that PGPU, run 'xe \
+           pgpu-param-add uuid=<pgpu-uuid> param-name=enabled-VGPU-types \
+           param-key=<vgpu-type-uuid>'. Unless with-gpu-partitioning=no, the \
+           scan then applies the stored GPU partitioning setting to the host, \
+           within the same 2 minutes."
+      ; implementation= No_fd Cli_operations.pgpu_scan
+      ; flags= []
+      }
+    )
   ; ( "lvhd-enable-thin-provisioning"
     , {
         reqd= ["sr-uuid"; "initial-allocation"; "allocation-quantum"]
