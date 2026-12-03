@@ -8135,6 +8135,14 @@ module GPU_partition = struct
             "scheduled_VGPUs"
             "List of VGPUs that have reserved this partition but are not yet \
              running on it"
+        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VInt (-1L))) "placement_start"
+            "The start of this partition's placement on the pGPU, in the \
+             vendor's placement units; -1 if not known"
+        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VInt (-1L))) "placement_size"
+            "The length of this partition's placement on the pGPU, in the same \
+             units; -1 if not known"
         ]
       ()
 end
@@ -8969,6 +8977,7 @@ let expose_get_all_messages_for =
   ; _gpu_group
   ; _vgpu
   ; _vgpu_type
+  ; _gpu_partition
   ; _dr_task
   ; _pvs_site
   ; _pvs_server

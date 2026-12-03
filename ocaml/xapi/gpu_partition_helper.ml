@@ -74,6 +74,12 @@ let read_cards ~__context ~read_card cards =
     in
     Xapi_pgpu.update_partition_mode ~__context ~self
       (Gpu_partition_probe.axes answer) ;
+    ( try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self answer
+      with e ->
+        D.log_backtrace e ;
+        D.warn "%s: GPU %s: recording its partitions failed: %s" __FUNCTION__
+          bdf (Printexc.to_string e)
+    ) ;
     D.info "%s: GPU %s: partition_mode %s%s" __FUNCTION__ bdf
       (API.partition_mode_to_string
          (Db.PGPU.get_partition_mode ~__context ~self)

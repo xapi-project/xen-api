@@ -263,9 +263,15 @@ let without_member key =
 
 (* What xapi reads from a reply: its case and the partition mode read from it *)
 let reading : (Gpu_partition_probe.t * API.partition_mode) Alcotest.testable =
+  let instance (gi : Wire.Geometry.gpu_instance) =
+    Printf.sprintf " %d %s at %d:%d" gi.gi_id gi.profile_name gi.placement.start
+      gi.placement.size
+  in
   let describe = function
-    | Partitions {mode; _} ->
-        "partitions " ^ Partition_mode.string_of_mode mode
+    | Partitions {mode; gpu_instances} ->
+        "partitions "
+        ^ Partition_mode.string_of_mode mode
+        ^ String.concat "," (List.map instance gpu_instances)
     | None_carved {mode; _} ->
         "none carved " ^ Partition_mode.string_of_mode mode
     | Unreadable {reason; _} ->
@@ -293,7 +299,15 @@ let reads name ?asked ?exit replies expected =
 let reads_output name ?exit stdout expected =
   Alcotest.test_case name `Quick (read_as ?exit stdout expected)
 
-let partitioned = (Partitions {mode= Enabled}, `enabled)
+let partitioned =
+  (Partitions {mode= Enabled; gpu_instances= [gpu_instance]}, `enabled)
+
+(* A card divided into these GPU instances *)
+let with_instances gpu_instances =
+  with_geometry Wire.Geometry.Profiles_status.Ok (Value gpu_instances)
+    partitions
+
+let second = {gpu_instance with gi_id= 2; placement= {start= 1; size= 1}}
 
 let unknown_because reason = (Unreadable {mode= None; reason}, `unknown)
 
@@ -405,6 +419,35 @@ let decoding =
   ; reads "a reply for another card is refused" ~asked:"0000:27:00.0"
       [partitions] refused
   ; reads "partitions without a GPU instance are refused" [later_page] refused
+  ; reads "a GPU instance whose name the helper flags is refused"
+      [with_instances [{gpu_instance with name_status= Some (Known Invalid)}]]
+      refused
+  ; reads
+      "a GPU instance whose name the helper flags is refused when the MIG mode \
+       is unknown"
+      [
+        with_probe ~reason:(Value (Known Mode_unknown)) (Known Unreadable)
+          (with_mig (mig_mode Unknown Enabled)
+             (with_instances
+                [{gpu_instance with name_status= Some (Known Invalid)}]
+             )
+          )
+      ]
+      refused
+  ; reads "a GPU instance whose name is not valid XML text is refused"
+      [with_instances [{gpu_instance with profile_name= "MIG 1g.24gb\x01"}]]
+      refused
+  ; reads "a GPU instance with an empty placement is refused"
+      [with_instances [{gpu_instance with placement= {start= 0; size= 0}}]]
+      refused
+  ; reads "a GPU instance placed before the GPU's start is refused"
+      [with_instances [{gpu_instance with placement= {start= -1; size= 1}}]]
+      refused
+  ; reads "a GPU instance that ends past the largest integer is refused"
+      [
+        with_instances [{gpu_instance with placement= {start= max_int; size= 1}}]
+      ]
+      refused
   ; reads "none carved with MIG on and the profiles unread is refused"
       [with_geometry Error (Value []) mig_on_none_carved]
       refused
@@ -505,6 +548,11 @@ let decoding =
          {partitions with device= Value (device "0000:27:00.0")}
       )
       refused
+  ; reads "the GPU instances of every page are read"
+      [page ~count:2 1 partitions; page ~count:2 2 (with_instances [second])]
+      ( Partitions {mode= Enabled; gpu_instances= [gpu_instance; second]}
+      , `enabled
+      )
   ; reads "a later page whose geometry carries only profiles is read"
       [
         page ~count:2 1 partitions
@@ -724,6 +772,20 @@ let a_reason_of_the_host_does_not_copy_the_first_gpus_mode () =
     (1, ["enabled"; "unknown"; "unknown"])
     (asked, List.sort String.compare modes)
 
+(* A GPU's rows come from the same answer as its partition mode *)
+let the_start_up_read_records_the_partitions_it_reads () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let self = gpu ~__context ~host card in
+  let run _ = Ok {exit= Some 0; stdout= lines [partitions]} in
+  Gpu_partition_helper.(
+    read_cards_at_start ~__context ~host
+      ~read_card:(read_card ~run ~lock_args:no_lock_args)
+  ) ;
+  Db.PGPU.get_partitions ~__context ~self
+  |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
+  |> Alcotest.(check (list string)) "the GPU's rows" ["MIG 1g.24gb"]
+
 let starting_up =
   Alcotest.
     [
@@ -751,6 +813,8 @@ let starting_up =
         "library too old, a reason of the host: the GPUs not asked do not take \
          the first GPU's mode"
         `Quick a_reason_of_the_host_does_not_copy_the_first_gpus_mode
+    ; test_case "the start-up read records the partitions it reads" `Quick
+        the_start_up_read_records_the_partitions_it_reads
     ]
 
 let asking_no_section_adds_no_sections_argument () =

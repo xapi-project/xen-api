@@ -37,7 +37,15 @@ val host_wide : reason -> bool
 
 (** Readers match the cases as [{mode; _}]: later fields are added, not edited *)
 type t =
-  | Partitions of {mode: Gpu.Partition_mode.mode}
+  | Partitions of {
+        mode: Gpu.Partition_mode.mode
+      ; gpu_instances:
+          Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance list
+            (** those of every page, in order. Each has a name that the
+                helper does not flag and that is valid XML text,
+                and a placement on the GPU; a reply with any other is
+                unreadable, whatever its case *)
+    }
   | None_carved of {mode: Gpu.Partition_mode.mode}
       (** can be divided, is not *)
   | Unreadable of {mode: Gpu.Partition_mode.mode option; reason: reason}

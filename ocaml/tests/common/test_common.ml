@@ -492,8 +492,10 @@ let make_vgpu ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
   ref
 
 let make_gpu_partition ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
-    ?(pGPU = Ref.null) ?(profile = "") ?(vendor_slot_id = 0L) () =
-  Db.GPU_partition.create ~__context ~ref ~uuid ~pGPU ~profile ~vendor_slot_id ;
+    ?(pGPU = Ref.null) ?(profile = "") ?(vendor_slot_id = 0L)
+    ?(placement_start = -1L) ?(placement_size = -1L) () =
+  Db.GPU_partition.create ~__context ~ref ~uuid ~pGPU ~profile ~vendor_slot_id
+    ~placement_start ~placement_size ;
   ref
 
 let make_vgpu_type ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())

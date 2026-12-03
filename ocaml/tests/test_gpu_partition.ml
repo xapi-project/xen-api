@@ -347,6 +347,49 @@ let test_clear_at_fleet_scale () =
   Alcotest.(check int)
     "every live reference is kept" (n - expected_cleared) kept
 
+(* -- the partitions of a card that is gone ------------------------------ *)
+
+(* After PGPUs, so that a gone host's cards are gone in the same pass; and
+   after the references to their partitions are cleared, so that no row is
+   destroyed while a VGPU still references it *)
+let around_the_sweep = ["PGPUs"; "VGPU partition refs"; "GPU_partitions"]
+
+let test_sweep_is_scheduled () =
+  Alcotest.(check (list string))
+    "the garbage collector's subtasks around the sweep" around_the_sweep
+    (List.filter
+       (fun name -> List.mem name around_the_sweep)
+       (List.map fst Db_gc_util.gc_subtask_list)
+    )
+
+let test_sweep_destroys_the_partitions_of_a_card_gone () =
+  let __context = Test_common.make_test_database () in
+  let gone = make_card ~__context () in
+  let kept = make_card ~__context () in
+  Db.PGPU.destroy ~__context ~self:gone.pgpu ;
+  Db_gc_util.gc_GPU_partitions ~__context ;
+  Alcotest.(check (pair bool bool))
+    "whether the partitions of the card gone and of the card kept are rows"
+    (false, true)
+    ( Db.is_valid_ref __context gone.partition
+    , Db.is_valid_ref __context kept.partition
+    )
+
+let test_sweep_destroys_a_referenced_row_in_one_pass () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let self = make_bound ~__context card P.Resident in
+  Db.PGPU.destroy ~__context ~self:card.pgpu ;
+  List.iter
+    (fun (name, gc) -> if List.mem name around_the_sweep then gc ~__context)
+    Db_gc_util.gc_subtask_list ;
+  Alcotest.(check (pair bool (resolution ())))
+    "whether the row exists, and what the VGPU's reference resolves to"
+    (false, P.Unbound)
+    ( Db.is_valid_ref __context card.partition
+    , P.resolve_ref ~__context ~self P.Resident ~on_host:card.host
+    )
+
 (* -- what the lifecycle writes ------------------------------------------ *)
 
 let pick partition ~__context:_ ~self:_ = Some partition
@@ -466,6 +509,15 @@ let test =
     , test_clear_leaves_the_rest_alone
     )
   ; ("clear_destroyed_refs: fleet scale", `Quick, test_clear_at_fleet_scale)
+  ; ("gc_GPU_partitions: run by the GC", `Quick, test_sweep_is_scheduled)
+  ; ( "gc_GPU_partitions: destroys only the partitions of a card that is gone"
+    , `Quick
+    , test_sweep_destroys_the_partitions_of_a_card_gone
+    )
+  ; ( "gc_GPU_partitions: a gone card's row a VGPU references goes in one pass"
+    , `Quick
+    , test_sweep_destroys_a_referenced_row_in_one_pass
+    )
   ; ( "Reserve: refuses a partition on another card"
     , `Quick
     , test_reserve_refuses_another_card
