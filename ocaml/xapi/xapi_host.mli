@@ -731,7 +731,7 @@ val read_gpu :
     sync has refreshed the GPU records, as {!read_gpus} requires. [Error] says
     why the GPU was not read: the sync was held back or has not run, or the GPU
     lock is not engaged. A read that ran and failed is [Ok] of an unreadable
-    reply. Raises an internal error when the GPU's VF count cannot be read.
+    reply. [Error] also says when the GPU's VF count cannot be read.
     Callers hold the lock of {!with_gpu_partitioning_hold}. *)
 
 (* Below exposed only for ease of testing *)

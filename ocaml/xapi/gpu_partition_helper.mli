@@ -75,13 +75,12 @@ val observe_card :
      ?num_vfs:(string -> (int option, string) result)
   -> read_card:(string -> Gpu_partition_probe.reply)
   -> Xcp_pci.address
-  -> ('c, 'd) observation
+  -> (('c, 'd) observation, string) result
 (** Reads the VF count of the GPU at a PCI address with [num_vfs], by default
     [Gpu_lock.num_vfs], then [read_card]'s answer for it, then the VF count
     again: a count that differs between the two reads gives a [Contradiction]
     state, and a warning that names both counts. It takes no GPU lock, and
     must not run while the caller holds the host's GPU lock, which [read_card]
-    may take. Raises an internal error when the VF
-    count cannot be read, as a VF enable does, and lets through what
-    [read_card] raises: a caller that observes several GPUs catches that for
-    each GPU, as [read_cards_at_start] does *)
+    may take. Returns [Error] with the reason when either VF count cannot be
+    read, and lets through what [read_card] raises: a caller that observes
+    several GPUs catches that for each GPU, as [read_cards_at_start] does *)
