@@ -1210,4 +1210,293 @@ let observing =
       a_vf_count_that_changes_between_the_reads_is_a_contradiction
   ]
 
-let test = starting_up @ decoding @ asking @ answering @ observing
+(* The helper's version reply and its reply to the command that removes a
+   partition, as the helper writes them *)
+module Write_wire = Gpumon_interface.Partition_helper.V1_1
+
+let written_by typ r = Rpcmarshal.marshal typ r |> Jsonrpc.to_string
+
+let implementation : Wire.Envelope.implementation =
+  {name= "gpu-partition-helper"; version= "1"; backend= Known Nvml}
+
+let library driver_version : Wire.Envelope.nullable_library =
+  Value {name= "libnvidia-ml"; version= "13"; driver_version}
+
+let destroy_verb = "mig --destroy-instance"
+
+let version_reply ?(verbs = [destroy_verb])
+    ?(status = Wire.Version.Verb_status.Supported) library : Wire.Version.reply
+    =
+  {
+    schema= "gpu-partition-helper"
+  ; schema_version= Wire.schema_version
+  ; page= None
+  ; implementation
+  ; command= ["--version"]
+  ; status= Known Wire.Envelope.Status.Ok
+  ; error= Null
+  ; library
+  ; device= Null
+  ; lock= Null
+  ; data=
+      Wire.Version.make_data ~schema_versions:[Wire.schema_version]
+        ~verbs:
+          (List.map
+             (fun command ->
+               {
+                 Wire.Version.command
+               ; status= Known status
+               ; max_duration_ms= None
+               }
+             )
+             verbs
+          )
+        ~page_encodings:["identity"] ()
+  }
+
+let ran ?(exit = 0) stdout : run_result = Ok {exit= Some exit; stdout}
+
+let version_run ?verbs ?status library =
+  ran
+    (written_by Wire.Version.typ_of_reply (version_reply ?verbs ?status library))
+
+let write_error kind : Write_wire.Write.nullable_error =
+  Value
+    {
+      kind= Known kind
+    ; message= "the helper's words"
+    ; library_call= Null
+    ; symbol= Null
+    ; schema_majors= None
+    }
+
+let write_reply ?(error = Wire.Member.Null) ?report () : Write_wire.Write.reply
+    =
+  {
+    schema= "gpu-partition-helper"
+  ; schema_version= Wire.schema_version
+  ; page= None
+  ; implementation
+  ; command= ["mig"; "--destroy-instance"]
+  ; status= Known Wire.Envelope.Status.Ok
+  ; error
+  ; library= Null
+  ; device= Value (device card)
+  ; lock= Null
+  ; data= {report}
+  }
+
+let report result : Write_wire.Write.report =
+  {
+    result= Known result
+  ; partition= Value {profile_id= 47; placement= {start= 0; size= 1}}
+  }
+
+let destroy_run ?exit ?error ?report () =
+  ran ?exit
+    (written_by Write_wire.Write.typ_of_reply (write_reply ?error ?report ()))
+
+let refusal_name = function Ok () -> "ok" | Error r -> refusal_reason r
+
+let checks_write_verb name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "verdict" expected
+    (refusal_name (check_write_verb run))
+
+let destroy_outcome_name = function
+  | Ok Reported ->
+      "reported"
+  | Ok (Refused r) ->
+      "refused " ^ refusal_reason r
+  | Ok (Incomplete _) ->
+      "incomplete"
+  | Ok (Unknown_outcome _) ->
+      "unknown"
+  | Error `Lock_timeout ->
+      "lock_timeout"
+  | Error `Lock_unsafe ->
+      "lock_unsafe"
+
+let decodes_destroy name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "outcome" expected
+    (destroy_outcome_name (decode_destroy run))
+
+let destroy_arguments_name_the_card_and_the_partition () =
+  Alcotest.(check (list string))
+    "arguments"
+    ["mig"; "--id=" ^ card; "--destroy-instance"; "--expect=47:4"; "--schema=0"]
+    (destroy_args ~bdf:card ~profile_id:47 ~start:4)
+
+(* destroy_instance_locked against a lock and a helper that answers each run
+   with the next of [replies]; gives the outcome and the runs made *)
+let locked_destroy ~engaged replies =
+  let dir = Test_common.unused_path () in
+  let lock = Gpu_lock.create ~dir ~engaged:(Fun.const engaged) () in
+  let left = ref replies and runs = ref 0 in
+  let run (_ : string list) =
+    incr runs ;
+    match !left with
+    | reply :: rest ->
+        left := rest ;
+        reply
+    | [] ->
+        Alcotest.fail "the helper ran more often than expected"
+  in
+  let outcome =
+    Gpu_partition_helper.destroy_instance_locked ~lock ~run card ~profile_id:47
+      ~start:0
+  in
+  (destroy_outcome_name (Ok outcome), !runs)
+
+let locked_destroy_is name ~engaged replies expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check (pair string int))
+    "outcome and runs" expected
+    (locked_destroy ~engaged replies)
+
+let writing =
+  [
+    checks_write_verb "a helper that lists the verb on driver 595.80 may write"
+      (version_run (library "595.80"))
+      "ok"
+  ; checks_write_verb "a later driver may write"
+      (version_run (library "600.1"))
+      "ok"
+  ; checks_write_verb "a driver of three parts at the floor may write"
+      (version_run (library "595.80.1"))
+      "ok"
+  ; checks_write_verb "a driver below the floor is refused"
+      (version_run (library "595.79"))
+      "driver_too_old"
+  ; checks_write_verb "a driver compared as numbers, not as text, is refused"
+      (version_run (library "59.100"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version that is not numbers is refused"
+      (version_run (library "abc"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version in hexadecimal is refused"
+      (version_run (library "0x253.0x50"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version with an underscore is refused"
+      (version_run (library "595.8_0"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version in binary is refused"
+      (version_run (library "0b1001010011.0b1010000"))
+      "driver_too_old"
+  ; checks_write_verb "a reply with no library is refused" (version_run Null)
+      "driver_too_old"
+  ; checks_write_verb "a helper that does not list the verb is refused"
+      (version_run ~verbs:["mig --geometry"] (library "595.80"))
+      "no_write_verb"
+  ; checks_write_verb "a verb that is withdrawn is refused"
+      (version_run ~status:Withdrawn (library "595.80"))
+      "no_write_verb"
+  ; checks_write_verb "a helper that is absent is refused" (Error Helper_absent)
+      "no_write_verb"
+  ; checks_write_verb "a helper that timed out is not one lacking the command"
+      (Error Caller_timeout) "helper_refused"
+  ; checks_write_verb "a version reply that is not JSON is refused"
+      (ran "not json") "no_write_verb"
+  ; checks_write_verb "a version run that fails is refused" (ran ~exit:1 "")
+      "no_write_verb"
+  ; Alcotest.test_case "the destroy arguments name the card and the partition"
+      `Quick destroy_arguments_name_the_card_and_the_partition
+  ; decodes_destroy "a destroyed partition is reported"
+      (destroy_run ~report:(report Destroyed) ())
+      "reported"
+  ; decodes_destroy "an absent partition is reported"
+      (destroy_run ~report:(report Absent) ())
+      "reported"
+  ; decodes_destroy "an exit of 0 with no report is unknown" (destroy_run ())
+      "unknown"
+  ; decodes_destroy "a refusal for a partition that is not the one named"
+      (destroy_run ~exit:2 ~error:(write_error (Write Expect_mismatch)) ())
+      "refused expect_mismatch"
+  ; decodes_destroy "a refusal for a vGPU on the partition is in use"
+      (destroy_run ~exit:2 ~error:(write_error (Write Vgpu_resident)) ())
+      "refused in_use_on_card"
+  ; decodes_destroy "a busy partition is in use"
+      (destroy_run ~exit:75 ~error:(write_error (Common In_use)) ())
+      "refused in_use_on_card"
+  ; decodes_destroy
+      "an error of the helper's own, not of the card, is not in use"
+      (destroy_run ~exit:2 ~error:(write_error (Common Usage)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a lock timeout is the lock's refusal"
+      (destroy_run ~exit:75 ~error:(write_error (Common Lock_timeout)) ())
+      "lock_timeout"
+  ; decodes_destroy "an unsafe lock is the lock's refusal"
+      (destroy_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ())
+      "lock_unsafe"
+  ; decodes_destroy "a gate key that is not on refuses the write"
+      (destroy_run ~exit:77 ~error:(write_error (Common Gate_key_not_on)) ())
+      "refused no_write_verb"
+  ; decodes_destroy "a missing permission is the helper's refusal"
+      (destroy_run ~exit:77 ~error:(write_error (Common No_permission)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a withdrawn command refuses the write"
+      (destroy_run ~exit:2 ~error:(write_error (Common Withdrawn)) ())
+      "refused no_write_verb"
+  ; decodes_destroy "a compute instance destroyed with its GPU instance kept"
+      (destroy_run ~exit:3 ~error:(write_error (Write Ci_destroyed_gi_kept)) ())
+      "incomplete"
+  ; decodes_destroy
+      "a card that refuses the call, exit 1, is the helper's refusal"
+      (destroy_run ~exit:1 ~error:(write_error (Common Invalid_state)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a usage error, exit 64, is the helper's refusal"
+      (destroy_run ~exit:64 ~error:(write_error (Common Usage)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a library that is absent, exit 69, is the helper's refusal"
+      (destroy_run ~exit:69 ~error:(write_error (Common Library_absent)) ())
+      "refused helper_refused"
+  ; decodes_destroy "an internal error, exit 70, is unknown"
+      (destroy_run ~exit:70 ~error:(write_error (Common Internal)) ())
+      "unknown"
+  ; decodes_destroy "an unusable card, exit 4, is unknown"
+      (destroy_run ~exit:4 ~error:(write_error (Common Gpu_lost)) ())
+      "unknown"
+  ; decodes_destroy "a helper killed by a signal is unknown"
+      (Ok {exit= None; stdout= ""})
+      "unknown"
+  ; decodes_destroy "output that is not JSON after exit 0 is unknown"
+      (ran "not json") "unknown"
+  ; decodes_destroy "a helper that is absent refuses the write"
+      (Error Helper_absent) "refused no_write_verb"
+  ; decodes_destroy "a helper that timed out is unknown" (Error Caller_timeout)
+      "unknown"
+  ; locked_destroy_is "a locked destroy runs the command under the lock"
+      ~engaged:true
+      [
+        version_run (library "595.80"); destroy_run ~report:(report Destroyed) ()
+      ]
+      ("reported", 2)
+  ; locked_destroy_is "a locked destroy repairs a lock the helper found unsafe"
+      ~engaged:true
+      [
+        version_run (library "595.80")
+      ; destroy_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ()
+      ; destroy_run ~report:(report Destroyed) ()
+      ]
+      ("reported", 3)
+  ; locked_destroy_is "a locked destroy with the gate key off is refused"
+      ~engaged:true
+      [
+        version_run (library "595.80")
+      ; destroy_run ~exit:77 ~error:(write_error (Common Gate_key_not_on)) ()
+      ]
+      ("refused no_write_verb", 2)
+  ; locked_destroy_is "a locked destroy without the lock engaged runs nothing"
+      ~engaged:false
+      [version_run (library "595.80")]
+      ("refused gpu_lock_refused", 1)
+  ; locked_destroy_is "a locked destroy is not run when the verb is missing"
+      ~engaged:true
+      [version_run ~verbs:["mig --geometry"] (library "595.80")]
+      ("refused no_write_verb", 1)
+  ]
+
+let test = starting_up @ decoding @ asking @ answering @ observing @ writing

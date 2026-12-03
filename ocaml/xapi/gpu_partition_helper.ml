@@ -79,6 +79,28 @@ let read_card_locked ~lock ~run bdf =
   | Error refusal, None ->
       raise (Gpu_lock.Refused refusal)
 
+(* The helper takes the host GPU lock itself, exclusive, for the one verb that
+   removes the partition. Before that, its version reply says whether it has
+   the verb and the driver is new enough, which reads no card and takes no
+   lock. A lock that cannot be got, or is not engaged, is a refusal: nothing
+   ran *)
+let destroy_instance_locked ~lock ~run bdf ~profile_id ~start =
+  let open Gpu_partition_probe in
+  match check_write_verb (run (version_args @ no_lock_args)) with
+  | Error refusal ->
+      Refused refusal
+  | Ok () -> (
+      let destroy ~lock_args =
+        decode_destroy (run (destroy_args ~bdf ~profile_id ~start @ lock_args))
+      in
+      let card = Gpu_lock.Destroy_instance (Xcp_pci.address_of_string bdf) in
+      match Gpu_lock.delegate lock card ~timeout:lock_timeout destroy with
+      | Ok outcome ->
+          outcome
+      | Error refusal ->
+          Refused (Lock_refused (Gpu_lock.describe refusal))
+    )
+
 let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host
   |> List.filter (fun (_, pci) -> pci.API.pCI_driver_name = "nvidia")

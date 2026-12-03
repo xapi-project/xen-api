@@ -35,7 +35,10 @@ type local =
   | Vf_disable of Xcp_pci.address
 
 (** Work done by a helper program, which takes the lock itself. *)
-type helper = Read of Xcp_pci.address  (** of a card's state: shared *)
+type helper =
+  | Read of Xcp_pci.address  (** of a card's state: shared *)
+  | Destroy_instance of Xcp_pci.address
+      (** of one GPU instance of a card: exclusive *)
 
 (** Why the lock was not taken, and how many held it, never who: a refusal's
     text reaches clients, so the holders are named only in the log. *)
