@@ -1074,6 +1074,229 @@ let values =
       )
     ]
 
+(* Minor version 1.1: the reply of a command that changes the GPU *)
+module V1_1 = Gpumon_interface.Partition_helper.V1_1
+module Write = V1_1.Write
+module Write_kind = V1_1.Write_kind
+
+(* The names of an enumeration as the writer spells them: the constructor
+   names in lower case, read from the typ of the enumeration *)
+let lower_names variants =
+  List.map
+    (fun (Rpc.Types.BoxedTag {Rpc.Types.tname; _}) ->
+      String.lowercase_ascii tname
+    )
+    variants
+
+let write_kind_names =
+  match Write_kind.typ_of_known with
+  | Rpc.Types.Variant {variants; _} ->
+      lower_names variants
+  | Rpc.Types.Basic _ | Rpc.Types.Struct _ | Rpc.Types.Abstract _ ->
+      Alcotest.fail "the typ of the write kinds is not a variant"
+
+let kind_names_of_1_0 =
+  match Kind.typ_of_known with
+  | Rpc.Types.Variant {variants; _} ->
+      lower_names variants
+  | Rpc.Types.Basic _ | Rpc.Types.Struct _ | Rpc.Types.Abstract _ ->
+      Alcotest.fail "the typ of the kinds of 1.0 is not a variant"
+
+(* A value compared as the wire text it is written as *)
+let on_the_wire typ =
+  Alcotest.testable
+    (fun ppf v -> Fmt.string ppf (json (Rpcmarshal.marshal typ v)))
+    ( = )
+
+let error_kind = on_the_wire Write.Error_kind.typ_of
+
+let report = on_the_wire Write.typ_of_report
+
+(* How a string reads as the kind of a write reply's error *)
+let error_kind_reads value (expected : Write.Error_kind.t) () =
+  ok (Rpcmarshal.unmarshal Write.Error_kind.typ_of (Rpc.String value))
+  |> Alcotest.check error_kind value expected
+
+(* The write kinds and the kinds of 1.0 do not overlap: each reads as Unknown
+   with the other's type, and the type's own reads as Known *)
+let write_kind_names_are_disjoint_from_1_0_kinds () =
+  List.iter
+    (fun name -> reads Kind.typ_of name ~known:false ())
+    write_kind_names ;
+  List.iter
+    (fun name -> reads Write_kind.typ_of name ~known:true ())
+    write_kind_names ;
+  List.iter
+    (fun name -> reads Write_kind.typ_of name ~known:false ())
+    kind_names_of_1_0 ;
+  List.iter
+    (fun name -> reads Kind.typ_of name ~known:true ())
+    kind_names_of_1_0
+
+(* A reader of Envelope.Core, which a write reply's error also satisfies,
+   keeps the write kind it does not know as the string it read *)
+let core_reader_reads_a_write_kind_as_unknown () =
+  let wire =
+    {|{"schema":"gpu-partition-helper","schema_version":[0,0],"status":"error","error":{"kind":"vgpu_resident","message":"a vGPU runs"}}|}
+  in
+  match
+    ok (Rpcmarshal.unmarshal Envelope.Core.typ_of (Jsonrpc.of_string wire))
+  with
+  | {error= Value {kind= Member.Unknown kind; _}; _} ->
+      Alcotest.(check string) "kind" "vgpu_resident" kind
+  | _ ->
+      Alcotest.fail "the write kind did not read as Unknown"
+
+let write_reply ?(error = Member.Null) ?(status = Envelope.Status.Ok) report :
+    Write.reply =
+  {
+    schema= partitions.schema
+  ; schema_version= partitions.schema_version
+  ; page= None
+  ; implementation= partitions.implementation
+  ; command= ["mig"; "--id=0000:c4:00.0"; "--destroy-instance"]
+  ; status= Known status
+  ; error
+  ; library= partitions.library
+  ; device= partitions.device
+  ; lock= partitions.lock
+  ; data= {report}
+  }
+
+let write_error kind : Write.nullable_error =
+  Value
+    {
+      kind
+    ; message= "refused"
+    ; library_call= Null
+    ; symbol= Null
+    ; schema_majors= None
+    }
+
+let destroyed : Write.report =
+  {
+    result= Known Write.Outcome.Destroyed
+  ; partition= Value {profile_id= 19; placement= {start= 4; size= 1}}
+  }
+
+let absent : Write.report =
+  {result= Known Write.Outcome.Absent; partition= Null}
+
+let write_cases =
+  [
+    ( "a write reply that destroyed an instance reads back as written"
+    , write_reply (Some destroyed)
+    , []
+    )
+  ; ( "a write reply that found the instance absent reads back as written"
+    , write_reply (Some absent)
+    , []
+    )
+  ; ( "a write reply with an outcome of a later minor reads back as written"
+    , write_reply (Some {absent with result= Unknown "reduced"})
+    , []
+    )
+  ; ( "a write reply with a write kind in error reads back as written"
+    , write_reply ~status:Envelope.Status.Error
+        ~error:
+          (write_error (Known (Write.Error_kind.Write Write_kind.Vgpu_resident)))
+        None
+    , []
+    )
+  ; ( "a partly done write reply, the compute instance destroyed and the GPU \
+       instance kept, reads back as written"
+    , write_reply ~status:Envelope.Status.Error
+        ~error:
+          (write_error
+             (Known (Write.Error_kind.Write Write_kind.Ci_destroyed_gi_kept))
+          )
+        None
+    , []
+    )
+  ; ( "a write reply with a kind of 1.0 in error reads back as written"
+    , write_reply ~status:Envelope.Status.Error
+        ~error:(write_error (Known (Write.Error_kind.Common Kind.Lock_timeout)))
+        None
+    , []
+    )
+  ; ( "a write reply with a kind that is unknown in error reads back as written"
+    , write_reply ~status:Envelope.Status.Error
+        ~error:(write_error (Unknown "caller_timeout"))
+        None
+    , []
+    )
+  ]
+
+(* The report as it is written, whatever a reader of 1.1 makes of it *)
+let report_on_the_wire (report : Write.report) wire () =
+  Alcotest.(check string)
+    "report"
+    (json (Jsonrpc.of_string wire))
+    (json (Rpcmarshal.marshal Write.typ_of_report report))
+
+let report_reads wire (expected : Write.report) () =
+  ok (Rpcmarshal.unmarshal Write.typ_of_report (Jsonrpc.of_string wire))
+  |> Alcotest.check report wire expected
+
+(* A helper of 1.0 has no write command, but its failure replies carry the same
+   members: a reader of 1.1 reads them, with no report *)
+let write_reply_reads_a_1_0_helper_failure () =
+  let failure = {lock_timeout with data= Probe.make_data ()} in
+  let reply =
+    ok
+      (Rpcmarshal.unmarshal Write.typ_of_reply
+         (Rpcmarshal.marshal Probe.typ_of_reply failure)
+      )
+  in
+  let kind =
+    match reply.Write.error with Value {kind; _} -> Some kind | Null -> None
+  in
+  Alcotest.(check (option error_kind))
+    "kind" (Some (Known (Write.Error_kind.Common Kind.Lock_timeout))) kind ;
+  Alcotest.(check (option report)) "report" None reply.Write.data.Write.report
+
+let write_values =
+  [
+    ( "write_kind_names_are_disjoint_from_1_0_kinds"
+    , write_kind_names_are_disjoint_from_1_0_kinds
+    )
+  ; ( "write_reply_reads_a_1_0_kind_in_error"
+    , error_kind_reads "lock_timeout"
+        (Known (Write.Error_kind.Common Kind.Lock_timeout))
+    )
+  ; ( "write_reply_reads_a_write_kind_in_error"
+    , error_kind_reads "ci_destroyed_gi_kept"
+        (Known (Write.Error_kind.Write Write_kind.Ci_destroyed_gi_kept))
+    )
+  ; ( "write_reply_reads_an_unknown_kind_as_unknown"
+    , error_kind_reads "caller_timeout" (Unknown "caller_timeout")
+    )
+  ; ( "write_reply_reads_a_wrong_case_kind_as_unknown"
+    , error_kind_reads "Vgpu_resident" (Unknown "Vgpu_resident")
+    )
+  ; ( "core_reader_reads_a_write_kind_as_unknown"
+    , core_reader_reads_a_write_kind_as_unknown
+    )
+  ; ( "report_destroyed_wire_text"
+    , report_on_the_wire destroyed
+        {|{"result":"destroyed","partition":{"profile_id":19,"placement":{"start":4,"size":1}}}|}
+    )
+  ; ( "report_absent_wire_text"
+    , report_on_the_wire absent {|{"result":"absent","partition":null}|}
+    )
+  ; ( "report_reads_an_unknown_result_as_unknown"
+    , report_reads {|{"result":"reduced","partition":null}|}
+        {absent with result= Unknown "reduced"}
+    )
+  ; ( "report_reads_a_wrong_case_result_as_unknown"
+    , report_reads {|{"result":"Destroyed","partition":null}|}
+        {absent with result= Unknown "Destroyed"}
+    )
+  ; ( "write_reply_reads_a_1_0_helper_failure"
+    , write_reply_reads_a_1_0_helper_failure
+    )
+  ]
+
 let tests =
   !C.implementation
   @ !T.implementation
@@ -1081,3 +1304,9 @@ let tests =
   @ List.map (case Version.typ_of_reply) version_cases
   @ samples
   @ List.map (fun (name, test) -> (name, `Quick, test)) values
+  @ List.map
+      (fun (name, reply, edits) ->
+        case Write.typ_of_reply (name, reply, edits, Kept)
+      )
+      write_cases
+  @ List.map (fun (name, test) -> (name, `Quick, test)) write_values
