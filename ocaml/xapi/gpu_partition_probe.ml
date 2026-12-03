@@ -296,8 +296,10 @@ let case_of_probe ~gpu_instances ~(error : Wire.Envelope.Core.nullable_error)
     when mig_on && gpu_instances <> [] ->
       Ok (Partitions {mode; gpu_instances})
   | Some {result= Known Probe.Case.None_carved; _}, Some mode
-    when (not mig_on) || profiles = Some (Known Wire.Geometry.Profiles_status.Ok)
-    ->
+    when gpu_instances = []
+         && ((not mig_on)
+            || profiles = Some (Known Wire.Geometry.Profiles_status.Ok)
+            ) ->
       Ok (None_carved {mode})
   | Some {result= Known Probe.Case.Not_applicable; _}, _
     when capable = Some (Value false) ->

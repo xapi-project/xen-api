@@ -2921,13 +2921,15 @@ let read_gpu ~__context ~lock ~card =
   in
   match
     when_start_synced (fun () ->
-        Gpu_partition_helper.(read_card_locked ~lock ~run:run_helper) bdf
+        Gpu_partition_helper.(
+          observe_card
+            ~read_card:(read_card_locked ~lock ~run:run_helper)
+            (Xcp_pci.address_of_string bdf)
+        )
     )
   with
-  | Ok reply ->
-      Ok reply.Gpu_partition_probe.probe
-  | Error _ as e ->
-      e
+  | result ->
+      result
   | exception Gpu_lock.Refused refusal ->
       Error ("the GPU lock is not engaged: " ^ Gpu_lock.describe refusal)
 

@@ -77,10 +77,11 @@ val observe_card :
   -> Xcp_pci.address
   -> ('c, 'd) observation
 (** Reads the VF count of the GPU at a PCI address with [num_vfs], by default
-    [Gpu_lock.num_vfs], then [read_card]'s answer for it: two reads, so a VF
-    count that changes between them is not seen. It
-    takes no GPU lock, and must not run while the caller holds the host's GPU
-    lock, which [read_card] may take. Raises an internal error when the VF
+    [Gpu_lock.num_vfs], then [read_card]'s answer for it, then the VF count
+    again: a count that differs between the two reads gives a [Contradiction]
+    state, and a warning that names both counts. It takes no GPU lock, and
+    must not run while the caller holds the host's GPU lock, which [read_card]
+    may take. Raises an internal error when the VF
     count cannot be read, as a VF enable does, and lets through what
     [read_card] raises: a caller that observes several GPUs catches that for
     each GPU, as [read_cards_at_start] does *)

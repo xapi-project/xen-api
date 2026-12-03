@@ -726,12 +726,13 @@ val read_gpu :
      __context:Context.t
   -> lock:Gpu_lock.t
   -> card:API.ref_PGPU
-  -> (Gpu_partition_probe.t, string) result
-(** What a read of the one GPU [card] finds, when this start's GPU sync has
-    refreshed the GPU records, as {!read_gpus} requires. [Error] says why the
-    GPU was not read: the sync was held back or has not run, or the GPU lock
-    is not engaged. A read that ran and failed is [Ok] of an unreadable
-    reply. Callers hold the lock of {!with_gpu_partitioning_hold}. *)
+  -> (('c, 'd) Gpu_partition_helper.observation, string) result
+(** What an observation of the one GPU [card] finds, when this start's GPU
+    sync has refreshed the GPU records, as {!read_gpus} requires. [Error] says
+    why the GPU was not read: the sync was held back or has not run, or the GPU
+    lock is not engaged. A read that ran and failed is [Ok] of an unreadable
+    reply. Raises an internal error when the GPU's VF count cannot be read.
+    Callers hold the lock of {!with_gpu_partitioning_hold}. *)
 
 (* Below exposed only for ease of testing *)
 
