@@ -40,6 +40,20 @@ val read_card_locked :
     through {!read_cards_at_start} then finds the GPU unreadable, as when the
     helper crashes. *)
 
+val destroy_instance_locked :
+     lock:Gpu_lock.t
+  -> run:(string list -> Gpu_partition_probe.run_result)
+  -> string
+  -> profile_id:int
+  -> start:int
+  -> Gpu_partition_probe.destroy_outcome
+(** Removes the GPU instance of a profile and placement from the GPU at a PCI
+    address. [run] first lists the helper's commands, to find that it has the
+    remove command and a driver that allows it; the command itself then runs
+    with [lock]'s lock arguments: the helper takes the host GPU lock, exclusive,
+    waiting up to 10 s for it. A lock that is not got, or not engaged, is
+    [Refused (Lock_refused _)]: nothing ran. *)
+
 val read_cards_of_host :
      __context:Context.t
   -> host:API.ref_host
