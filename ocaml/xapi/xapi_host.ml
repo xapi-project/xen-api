@@ -2979,6 +2979,39 @@ let gpu_uuids ~__context gpus =
   String.concat ", "
     (List.map (fun self -> Db.PGPU.get_uuid ~__context ~self) gpus)
 
+(* How many evaluations in a row may find a GPU busy or not settled while it is
+   drained before it is held with an error log. An evaluation that asks for
+   another runs a minute later, so the cap is about five minutes *)
+let gpu_drain_attempt_cap = 5
+
+let gpu_drain_attempts = Xapi_gpu_drain.new_attempts ()
+
+(* The drain of one GPU that may still be divided. Callers hold
+   gpu_partitioning_m, and the mode command runs with gpumon off the GPU: the
+   hold, then gpumon, then the helper's GPU lock, which is the order of a VM
+   start that does not take the hold *)
+let drain_gpu ~held ~__context ~lock ~card =
+  Xapi_gpu_drain.drain_card
+    ~occupied:(fun () -> Xapi_gpu_drain.card_occupied ~__context ~card)
+    ~observe:(fun () -> read_gpu ~held ~__context ~lock ~card)
+    ~destroy:(fun
+        {
+          Gpumon_interface.Partition_helper.V1_0.Geometry.profile_id
+        ; placement
+        ; _
+        }
+      ->
+      destroy_instance_on_gpu ~held ~__context ~lock ~card ~profile_id
+        ~start:placement.start
+    )
+    ~mode_off:(fun () ->
+      Xapi_gpumon.with_gpumon_stopped ~timeout:!Xapi_globs.gpumon_stop_timeout
+        (fun () ->
+          set_mig_mode_on_gpu ~held ~__context ~lock ~card ~enable:false
+      )
+    )
+    ~record:(Xapi_gpu_drain.record ~__context ~card)
+
 (* The GPUs that may still be divided, or whose state is not known *)
 let gpus_that_may_be_divided ~__context ~self =
   let may_be_divided gpu =
@@ -3078,10 +3111,32 @@ let leave ~held:witness ~__context ~lock ~retry ~self ~reason ~status
             )
       | [], [] ->
           release ()
-      | [], (_ :: _ as gpus) ->
-          held
-            ("GPUs that may still be divided: " ^ gpu_uuids ~__context gpus)
-            gpus
+      | [], (_ :: _ as gpus) -> (
+          let waits =
+            List.filter_map
+              (fun card ->
+                drain_gpu ~held:witness ~__context ~lock ~card
+                |> Xapi_gpu_drain.settle ~cap:gpu_drain_attempt_cap
+                     gpu_drain_attempts ~card
+                |> function
+                | Xapi_gpu_drain.Wait why ->
+                    Some why
+                | Xapi_gpu_drain.Done | Xapi_gpu_drain.Held _ ->
+                    None
+              )
+              gpus
+          in
+          let left = gpus_that_may_be_divided ~__context ~self in
+          match Xapi_gpu_drain.next ~left ~waits with
+          | Xapi_gpu_drain.Release ->
+              release ()
+          | Xapi_gpu_drain.Retry_for why ->
+              retried ("GPUs not drained yet: " ^ why)
+          | Xapi_gpu_drain.Hold_left ->
+              held
+                ("GPUs that may still be divided: " ^ gpu_uuids ~__context left)
+                left
+        )
     )
   in
   match state with
@@ -3114,6 +3169,7 @@ let evaluate_gpu_partitioning ~held ~__context ~lock ~retry =
     let self = Helpers.get_localhost ~__context in
     match gpu_partitioning_wanted ~__context ~self with
     | Ok () -> (
+        Xapi_gpu_drain.reset_attempts gpu_drain_attempts ;
         let entered =
           match read_gpu_lock_state ~lock with
           | Ok Fully_on ->
@@ -3153,8 +3209,18 @@ let evaluate_gpu_partitioning ~held ~__context ~lock ~retry =
     | Error reason ->
         (* first, before the key is read, which can wait or be refused *)
         let status = write_not_wanted ~__context ~self reason in
-        leave ~held ~__context ~lock ~retry ~self ~reason ~status
-          (read_gpu_lock_state ~lock)
+        let outcome =
+          leave ~held ~__context ~lock ~retry ~self ~reason ~status
+            (read_gpu_lock_state ~lock)
+        in
+        (* the counts are of one leave: the passes that retry it *)
+        ( match outcome with
+        | Retried _ ->
+            ()
+        | Done | Held _ ->
+            Xapi_gpu_drain.reset_attempts gpu_drain_attempts
+        ) ;
+        outcome
   with e ->
     retried ~detail:(": " ^ Printexc.to_string e) "an unexpected error"
 

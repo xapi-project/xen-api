@@ -106,6 +106,11 @@ type ('c, 'd) observation = {
       result
 }
 
+val record_probe :
+  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
+(** Writes the GPU's partition_mode and its partition rows from what was read;
+    a failure to write the rows is logged and does not escape *)
+
 val observe_card :
      ?num_vfs:(string -> (int option, string) result)
   -> read_card:(string -> Gpu_partition_probe.reply)

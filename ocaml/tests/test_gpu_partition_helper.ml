@@ -1112,10 +1112,10 @@ let ok_or_fail = function
 
 (* The observation of the GPU at [card] with [vfs] VFs, whose helper writes
    [replies] *)
-let observed ?(exit = 0) ~vfs replies =
+let observed ?(exit = 0) ?num_vfs ~vfs replies =
   ok_or_fail
   @@ Gpu_partition_helper.observe_card
-       ~num_vfs:(fun _ -> Ok vfs)
+       ~num_vfs:(Option.value num_vfs ~default:(fun _ -> Ok vfs))
        ~read_card:(fun bdf ->
          decode
            (request ~page_size:4096 bdf)

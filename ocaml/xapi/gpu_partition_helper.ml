@@ -154,6 +154,15 @@ let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host
   |> List.filter (fun (_, pci) -> pci.API.pCI_driver_name = "nvidia")
 
+let record_probe ~__context ~self probe =
+  Xapi_pgpu.update_partition_mode ~__context ~self
+    (Gpu_partition_probe.axes probe) ;
+  try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self probe
+  with e ->
+    D.log_backtrace e ;
+    D.warn "%s: GPU %s: recording its partitions failed: %s" __FUNCTION__
+      (Ref.string_of self) (Printexc.to_string e)
+
 (* A GPU whose read waited for the GPU lock in vain was not read: nothing is
    written for it, and the other GPUs are still read. After a host-wide
    failure, the GPUs not yet read get its reason without a read; not its mode,
@@ -180,14 +189,7 @@ let read_cards ~__context ~read_card cards =
         D.info "%s: GPU %s: not read, the GPU lock stayed busy" __FUNCTION__ bdf ;
         (host_wide, self :: unread)
     | _ ->
-        Xapi_pgpu.update_partition_mode ~__context ~self
-          (Gpu_partition_probe.axes answer) ;
-        ( try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self answer
-          with e ->
-            D.log_backtrace e ;
-            D.warn "%s: GPU %s: recording its partitions failed: %s"
-              __FUNCTION__ bdf (Printexc.to_string e)
-        ) ;
+        record_probe ~__context ~self answer ;
         D.info "%s: GPU %s: partition_mode %s%s" __FUNCTION__ bdf
           (API.partition_mode_to_string
              (Db.PGPU.get_partition_mode ~__context ~self)
