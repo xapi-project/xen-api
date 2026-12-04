@@ -228,4 +228,47 @@ let applying =
         another_gpus_identical_division_gets_its_own_rows
     ]
 
-let test = planning @ applying
+(* The rows and the names of the messages after [read] of a GPU on the
+   test's host, holding [rows] rows first, as [recording] says *)
+let recorded ?(rows = 0) recording read =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let self = Test_common.make_pgpu ~__context ~host () in
+  for i = 1 to rows do
+    let (_ : API.ref_GPU_partition) =
+      Test_common.make_gpu_partition ~__context ~pGPU:self
+        ~profile:"MIG 2g.48gb"
+        ~placement_start:(Int64.of_int (10 * i))
+        ~placement_size:2L ()
+    in
+    ()
+  done ;
+  let sent = ref [] in
+  let send ~msg:(name, _) ~cls:_ ~obj_uuid:_ ~body:_ = sent := name :: !sent in
+  R.apply_manual ~send ~recording ~__context ~self read ;
+  (List.length (Db.PGPU.get_partitions ~__context ~self), List.rev !sent)
+
+let records name ?rows recording read expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check (pair int (list string)))
+    "rows after the read; messages" expected
+    (recorded ?rows recording read)
+
+let messaging =
+  let read = divided [instance 0; instance ~gi_id:2 1] in
+  [
+    records "a first recording says xapi now keeps them" R.Record read
+      (2, ["GPU_PARTITIONS_ADOPTED"])
+  ; records "a GPU that had rows records quietly" ~rows:1 R.Record read (3, [])
+  ; records "a read that adopts leaves the message to adoption" R.Record_quietly
+      read (2, [])
+  ; records "withheld partitions are named, and no row is made" R.Withhold read
+      (0, ["GPU_PARTITIONS_WITHHELD"])
+  ; records "nothing to withhold sends nothing" R.Withhold
+      (None_carved {mode= Enabled})
+      (0, [])
+  ; records "a withholding read keeps the rows it has" ~rows:1 R.Withhold read
+      (1, ["GPU_PARTITIONS_WITHHELD"])
+  ]
+
+let test = planning @ applying @ messaging

@@ -80,7 +80,7 @@ let check_sent sent expected =
 
 let adopts_once () =
   let __context, host, self, sent, send = setup ~group:`adopted () in
-  let start = Xapi_pgpu_adoption.start ~__context ~self in
+  let start = Xapi_pgpu_adoption.start ~__context ~self ~may_adopt:true in
   Alcotest.(check bool) "adopts" true (Xapi_pgpu_adoption.adopts start) ;
   Xapi_pgpu_adoption.finish ~send ~__context start (g3 ()) ;
   check_own ~__context self "enabled" ;
@@ -103,7 +103,7 @@ let adopts_once () =
       Alcotest.fail "expected one message"
   ) ;
   (* the GPU's own value now overrides its group *)
-  let again = Xapi_pgpu_adoption.start ~__context ~self in
+  let again = Xapi_pgpu_adoption.start ~__context ~self ~may_adopt:true in
   Alcotest.(check bool)
     "a second read adopts" false
     (Xapi_pgpu_adoption.adopts again) ;
@@ -113,14 +113,14 @@ let adopts_once () =
 
 let mig_off_adopts_disabled () =
   let __context, _, self, sent, send = setup ~group:`adopted () in
-  let start = Xapi_pgpu_adoption.start ~__context ~self in
+  let start = Xapi_pgpu_adoption.start ~__context ~self ~may_adopt:true in
   Xapi_pgpu_adoption.finish ~send ~__context start mig_off ;
   check_own ~__context self "disabled" ;
   check_sent sent 1
 
 let unrepresentable_warns () =
   let __context, _, self, sent, send = setup ~group:`adopted () in
-  let start = Xapi_pgpu_adoption.start ~__context ~self in
+  let start = Xapi_pgpu_adoption.start ~__context ~self ~may_adopt:true in
   Xapi_pgpu_adoption.finish ~send ~__context start (g3 ~vfs:(Some 0) ()) ;
   check_own ~__context self "enabled" ;
   match !sent with
@@ -136,7 +136,7 @@ let unrepresentable_warns () =
    makes it resolve to enabled, and must not stop its adoption *)
 let partitions_recorded_during_the_read () =
   let __context, _, self, sent, send = setup ~group:`adopted () in
-  let start = Xapi_pgpu_adoption.start ~__context ~self in
+  let start = Xapi_pgpu_adoption.start ~__context ~self ~may_adopt:true in
   ignore (Test_common.make_gpu_partition ~__context ~pGPU:self () : _ Ref.t) ;
   Xapi_pgpu_adoption.finish ~send ~__context start (g3 ()) ;
   check_own ~__context self "enabled" ;
@@ -144,7 +144,7 @@ let partitions_recorded_during_the_read () =
 
 let own_value_set_during_the_read () =
   let __context, _, self, sent, send = setup ~group:`adopted () in
-  let start = Xapi_pgpu_adoption.start ~__context ~self in
+  let start = Xapi_pgpu_adoption.start ~__context ~self ~may_adopt:true in
   Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`disabled ;
   Xapi_pgpu_adoption.finish ~send ~__context start (g3 ()) ;
   check_own ~__context self "disabled" ;
@@ -153,15 +153,39 @@ let own_value_set_during_the_read () =
 let does_not_adopt name ?group ?own ?partition expected_own =
   Alcotest.test_case name `Quick @@ fun () ->
   let __context, _, self, sent, send = setup ?group ?own ?partition () in
-  let start = Xapi_pgpu_adoption.start ~__context ~self in
+  let start = Xapi_pgpu_adoption.start ~__context ~self ~may_adopt:true in
   Alcotest.(check bool) "adopts" false (Xapi_pgpu_adoption.adopts start) ;
   Xapi_pgpu_adoption.finish ~send ~__context start (g3 ()) ;
   check_own ~__context self expected_own ;
   check_sent sent 0
 
+(* Requests merge until an evaluation takes them, and a take leaves none *)
+let requests_merge_until_taken () =
+  let a = Ref.make () and b = Ref.make () in
+  let show = function
+    | None ->
+        "none"
+    | Some Xapi_host.All_gpus ->
+        "all"
+    | Some (Gpus l) ->
+        string_of_int (List.length l)
+  in
+  ignore (Xapi_host.take_adoption ()) ;
+  Xapi_host.request_adoption (Gpus [a]) ;
+  Xapi_host.request_adoption (Gpus [b; a]) ;
+  let two = show (Xapi_host.take_adoption ()) in
+  let none = show (Xapi_host.take_adoption ()) in
+  Xapi_host.request_adoption (Gpus [a]) ;
+  Xapi_host.request_adoption All_gpus ;
+  Xapi_host.request_adoption (Gpus [b]) ;
+  let all = show (Xapi_host.take_adoption ()) in
+  Alcotest.(check (list string))
+    "two GPUs, then none, then all" ["2"; "none"; "all"] [two; none; all]
+
 let test =
   [
-    ("adopts once", `Quick, adopts_once)
+    ("requests merge until taken", `Quick, requests_merge_until_taken)
+  ; ("adopts once", `Quick, adopts_once)
   ; ("MIG off adopts as disabled", `Quick, mig_off_adopts_disabled)
   ; ("a layout that cannot be kept warns", `Quick, unrepresentable_warns)
   ; ( "partitions recorded during the read"

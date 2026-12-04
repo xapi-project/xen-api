@@ -24,13 +24,38 @@
 (** What a read that may adopt a GPU resolved at its start *)
 type start
 
-val start : __context:Context.t -> self:API.ref_PGPU -> start
+val start : __context:Context.t -> self:API.ref_PGPU -> may_adopt:bool -> start
 (** Resolves the GPU's partition_mode_intent once, at the start of the read,
     before the read records the GPU's partitions: a GPU whose partitions are
-    recorded resolves to [enabled] afterwards, so it would never be adopted *)
+    recorded resolves to [enabled] afterwards, so it would never be adopted.
+    [may_adopt] says whether the read is one that adopts: one started by the
+    pool's GPU partitioning switch, the GPU group setter or a move of the GPU
+    into another group *)
 
 val adopts : start -> bool
-(** The GPU resolved to [adopted] at the start of the read *)
+(** The read adopts the GPU: it may adopt, and the GPU resolved to [adopted]
+    at its start *)
+
+(** What the read does with partitions made by hand that no row records *)
+type recording =
+  | Record  (** records them: the GPU resolved to [enabled] *)
+  | Record_and_adopt
+      (** records them, then adopts the GPU with {!finish}: {!adopts} *)
+  | Withhold
+      (** records none, and says so: the GPU resolved to [disabled], or to
+          [adopted] at a read that does not adopt. A GPU waiting for adoption
+          keeps its partitions unrecorded until a read adopts it, so that
+          recording them does not take it out of adoption for good *)
+
+val recording : start -> recording
+
+val observation :
+     vfs:(unit -> int option)
+  -> Gpu_partition_probe.reply
+  -> Gpu.Gpu_partition_adoption.observation option
+(** The observation of a decoded reply; [None] when the reply could not be
+    read. [vfs] reads the GPU's VF count, and is called only when the GPU is
+    divided *)
 
 val finish :
      ?send:

@@ -395,3 +395,5 @@ let sm_gc_no_space = addMessage "SM_GC_NO_SPACE" 3L
    made by hand on a GPU; sent as a warning when they cannot be kept as they
    are *)
 let gpu_partitions_adopted = addMessage "GPU_PARTITIONS_ADOPTED" 5L
+
+let gpu_partitions_withheld = addMessage "GPU_PARTITIONS_WITHHELD" 3L

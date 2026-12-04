@@ -87,21 +87,51 @@ let cards_bound_to_nvidia ~__context ~host =
    written for it, and the other GPUs are still read. After a host-wide
    failure, the GPUs not yet read get its reason without a read; not its mode,
    which was read on the GPU that failed. Returns the GPUs not read *)
-let read_cards ~__context ~read_card cards =
+(* Adopts the GPU of a read that adopts it, after its partitions are recorded.
+   A failure costs only the adoption: the GPU stays adopted, for the next read
+   that adopts it *)
+let adopt ~__context ~bdf start reply =
+  let vfs () =
+    match Gpu_lock.num_vfs bdf with
+    | Ok n ->
+        n
+    | Error why ->
+        D.warn "%s: GPU %s: its VF count is not known: %s" __FUNCTION__ bdf why ;
+        None
+  in
+  match Option.map (Xapi_pgpu_adoption.observation ~vfs) reply with
+  | Some (Some observation) -> (
+    try Xapi_pgpu_adoption.finish ~__context start observation
+    with e ->
+      D.log_backtrace e ;
+      D.warn "%s: GPU %s: adopting it failed: %s" __FUNCTION__ bdf
+        (Printexc.to_string e)
+  )
+  | Some None | None ->
+      D.info "%s: GPU %s: not adopted, the read found nothing to decide on"
+        __FUNCTION__ bdf
+
+let read_cards ~__context ~may_adopt ~read_card cards =
   let read (host_wide, unread) (self, pci) =
     let bdf = pci.API.pCI_pci_id in
-    let answer =
+    (* resolved before the read records anything, V1-R22 *)
+    let start =
+      Xapi_pgpu_adoption.start ~__context ~self ~may_adopt:(may_adopt self)
+    in
+    let reply, answer =
       match host_wide with
       | Some reason ->
-          Gpu_partition_probe.Unreadable {mode= None; reason}
+          (None, Gpu_partition_probe.Unreadable {mode= None; reason})
       | None -> (
         (* Any exception, even one before the helper runs, costs only this
            GPU; the warning names it *)
-        try (read_card bdf).Gpu_partition_probe.probe
+        try
+          let reply = read_card bdf in
+          (Some reply, reply.Gpu_partition_probe.probe)
         with e ->
           D.log_backtrace e ;
           D.warn "%s: GPU %s: %s" __FUNCTION__ bdf (Printexc.to_string e) ;
-          Unreadable {mode= None; reason= Xapi Helper_crashed}
+          (None, Unreadable {mode= None; reason= Xapi Helper_crashed})
       )
     in
     match (answer, host_wide) with
@@ -111,12 +141,25 @@ let read_cards ~__context ~read_card cards =
     | _ ->
         Xapi_pgpu.update_partition_mode ~__context ~self
           (Gpu_partition_probe.axes answer) ;
-        ( try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self answer
+        let recording =
+          match Xapi_pgpu_adoption.recording start with
+          | Record ->
+              Xapi_gpu_partition_reconcile.Record
+          | Record_and_adopt ->
+              Record_quietly
+          | Withhold ->
+              Withhold
+        in
+        ( try
+            Xapi_gpu_partition_reconcile.apply_manual ~recording ~__context
+              ~self answer
           with e ->
             D.log_backtrace e ;
             D.warn "%s: GPU %s: recording its partitions failed: %s"
               __FUNCTION__ bdf (Printexc.to_string e)
         ) ;
+        if Xapi_pgpu_adoption.adopts start then
+          adopt ~__context ~bdf start reply ;
         D.info "%s: GPU %s: partition_mode %s%s" __FUNCTION__ bdf
           (API.partition_mode_to_string
              (Db.PGPU.get_partition_mode ~__context ~self)
@@ -142,17 +185,18 @@ let read_cards ~__context ~read_card cards =
 
 (* Writes nothing before the reads, so that a leaving host's GPUs that reads
    proved clean stay so *)
-let read_cards_of_host ~__context ~host ~read_card =
-  read_cards ~__context ~read_card (cards_bound_to_nvidia ~__context ~host)
+let read_cards_of_host ~may_adopt ~__context ~host ~read_card =
+  read_cards ~__context ~may_adopt ~read_card
+    (cards_bound_to_nvidia ~__context ~host)
 
-let read_cards_at_start ~__context ~host ~read_card =
+let read_cards_at_start ~may_adopt ~__context ~host ~read_card =
   let cards = cards_bound_to_nvidia ~__context ~host in
   Db.Host.get_PGPUs ~__context ~self:host
   |> List.iter (fun self ->
       if not (List.mem_assoc self cards) then
         Xapi_pgpu.set_not_checked ~__context ~self
   ) ;
-  read_cards ~__context ~read_card cards
+  read_cards ~__context ~may_adopt ~read_card cards
 
 type ('c, 'd) observation = {
     reply: Gpu_partition_probe.reply

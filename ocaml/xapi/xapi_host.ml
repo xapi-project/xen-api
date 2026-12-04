@@ -2875,6 +2875,47 @@ let engage_gpu_lock ~__context ~lock ~key_pending =
   Gpu_lock.Gate.set_key lock ~timeout Gpu_lock.On
   |> Result.map_error (refused "the key stays pending")
 
+(* Which GPUs the next evaluation's reads may adopt: those of the calls that
+   adopt (V1-R20), the pool's GPU partitioning switch (all the host's GPUs),
+   the GPU group setter and a move of a GPU into another group (the GPUs they
+   name). Each evaluation takes the request when it begins, whether it reads
+   or not, so no later evaluation adopts for it: not a retry, which carries no
+   record of the call that started it, nor xapi's start *)
+type adoption = All_gpus | Gpus of API.ref_PGPU list
+
+let adoption_m = Mutex.create ()
+
+let adoption_requested : adoption option ref = ref None
+
+let merge_adoption a b =
+  match (a, b) with
+  | All_gpus, _ | _, All_gpus ->
+      All_gpus
+  | Gpus a, Gpus b ->
+      Gpus (List.sort_uniq compare (a @ b))
+
+let request_adoption a =
+  with_lock adoption_m (fun () ->
+      adoption_requested :=
+        Some (Option.fold ~none:a ~some:(merge_adoption a) !adoption_requested)
+  )
+
+let take_adoption () =
+  with_lock adoption_m (fun () ->
+      let a = !adoption_requested in
+      adoption_requested := None ;
+      a
+  )
+
+let may_adopt adoption gpu =
+  match adoption with
+  | None ->
+      false
+  | Some All_gpus ->
+      true
+  | Some (Gpus gpus) ->
+      List.mem gpu gpus
+
 (* Reads the GPUs, each through a helper that takes the GPU lock itself, once
    a GPU sync of this host has refreshed their records, and returns the GPUs
    not read. Callers hold gpu_partitioning_m, so no other evaluation runs
@@ -2982,7 +3023,8 @@ let leave ~__context ~lock ~retry ~self ~reason ~status
   let read_then_release () =
     match
       read_gpus ~__context ~lock ~self
-        ~read:Gpu_partition_helper.read_cards_of_host
+        ~read:
+          (Gpu_partition_helper.read_cards_of_host ~may_adopt:(may_adopt None))
     with
     | Error why ->
         held ("the GPUs are not read: " ^ why) []
@@ -3019,7 +3061,7 @@ let leave ~__context ~lock ~retry ~self ~reason ~status
 (* Callers hold gpu_partitioning_m. [retry] asks for the evaluation again in a
    minute; any failure that a later run may mend asks for it, and so does an
    exception, which ends the evaluation like any failure *)
-let evaluate_gpu_partitioning ~__context ~lock ~retry =
+let evaluate_gpu_partitioning ~__context ~lock ~retry ~adoption =
   let fn = __FUNCTION__ in
   let retried ?(detail = "") why =
     retry () ;
@@ -3053,7 +3095,10 @@ let evaluate_gpu_partitioning ~__context ~lock ~retry =
             write_gpu_partitioning ~__context ~self `active "" ;
             match
               read_gpus ~__context ~lock ~self
-                ~read:Gpu_partition_helper.read_cards_at_start
+                ~read:
+                  (Gpu_partition_helper.read_cards_at_start
+                     ~may_adopt:(may_adopt adoption)
+                  )
             with
             | Ok [] ->
                 Done
@@ -3141,10 +3186,13 @@ and gpu_partitioning_evaluation =
   lazy
     (let name = "GPU partitioning evaluation" in
      At_least_once_more.make_waitable ~lock:gpu_partitioning_m name (fun () ->
+         (* taken even by a run that does not evaluate, so that xapi's start
+            never adopts *)
+         let adoption = take_adoption () in
          if Atomic.get gpu_partitioning_started then
            Server_helpers.exec_with_new_task name (fun __context ->
                evaluate_gpu_partitioning ~__context ~lock:Xapi_pgpu.gpu_lock
-                 ~retry:retry_gpu_lock_switch
+                 ~retry:retry_gpu_lock_switch ~adoption
                |> Atomic.set gpu_partitioning_outcome
            )
          else
@@ -3159,7 +3207,7 @@ let () = ignore (Lazy.force gpu_partitioning_evaluation)
 (* A test's own GPU lock and retry can be given; production passes the host's *)
 let sync_gpu_partitioning_on ~lock ~retry ~__context =
   with_lock gpu_partitioning_m @@ fun () ->
-  evaluate_gpu_partitioning ~__context ~lock ~retry
+  evaluate_gpu_partitioning ~__context ~lock ~retry ~adoption:(take_adoption ())
 
 let apply_operation_type = "apply_gpu_partitioning"
 
@@ -3246,6 +3294,7 @@ let apply_gpu_partitioning_by ~__context ~timeout =
 (* The pool's setting is stored before the coordinator calls each host, so
    the call carries no value: the host re-evaluates from the stored state *)
 let apply_gpu_partitioning ~__context ~host =
+  request_adoption All_gpus ;
   match
     apply_gpu_partitioning_within ~__context
       ~timeout:(Some !Xapi_globs.gpu_partitioning_apply_timeout)

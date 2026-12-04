@@ -531,7 +531,8 @@ val sync_gpu_partitioning : __context:Context.t -> unit
     which can wait tens of seconds for the lock's holders and for xenopsd *)
 
 val apply_gpu_partitioning : __context:Context.t -> host:API.ref_host -> unit
-(** The coordinator's call to each host after the pool's setting is stored *)
+(** The coordinator's call to each host after the pool's setting is stored.
+    Its evaluation's reads may adopt each of the host's GPUs *)
 
 val emergency_disable_gpu_partitioning : __context:Context.t -> unit
 (** Writes the host's own setting that forces GPU partitioning off, then
@@ -720,6 +721,15 @@ val apply_gpu_partitioning_by :
 
 val scan_answer : __context:Context.t -> gpu_partitioning_outcome -> unit
 (** What {!apply_gpu_partitioning_by} makes of how the evaluation ended *)
+
+(** Which GPUs the next evaluation's reads may adopt *)
+type adoption = All_gpus | Gpus of API.ref_PGPU list
+
+val request_adoption : adoption -> unit
+(** Adds to the request that the next evaluation takes *)
+
+val take_adoption : unit -> adoption option
+(** Takes the request, leaving none *)
 
 val gpu_partitioning_m : Mutex.t
 (** Held by every evaluation of this host's GPU partitioning *)
