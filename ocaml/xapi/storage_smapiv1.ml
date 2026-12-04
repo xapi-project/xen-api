@@ -1188,10 +1188,90 @@ module SMAPIv1 : Server_impl = struct
         ~image_format:_ ~verify_dest:_ =
       assert false
 
-    let mirror _context ~dbg:_ ~sr:_ ~vdi:_ ~image_format:_ ~vm:_ ~dest:_ =
-      assert false
+    (* On SRs without VDI_MIRROR_NBD, [unsupported] answers without looking up
+       the VDI or running the SM. Unlike VDI.call_cbt_function, there is no SR
+       master redirect: the backend mirrors on the host that serves the VDI. *)
+    let call_mirror_function ~f_name ~dbg ~sr ~vdi
+        ?(unsupported = fun () -> raise (Storage_error (Unimplemented f_name)))
+        f =
+      with_dbg ~name:f_name ~dbg @@ fun di ->
+      let dbg = Debug_info.to_string di in
+      let declares_mirror_nbd =
+        Server_helpers.exec_with_new_task f_name ~subtask_of:(Ref.of_string dbg)
+          (fun __context ->
+            let self = Db.SR.get_by_uuid ~__context ~uuid:(s_of_sr sr) in
+            Smint.Feature.has_capability Smint.Feature.Vdi_mirror_nbd
+              (Sm.features_of_driver (Db.SR.get_type ~__context ~self))
+        )
+      in
+      if not declares_mirror_nbd then
+        unsupported ()
+      else
+        try
+          VDI.for_vdi ~dbg ~sr ~vdi f_name (fun device_config _type sr self ->
+              f ~dbg device_config _type sr self
+          )
+        with
+        | Smint.Not_implemented_in_backend ->
+            raise (Storage_error (Unimplemented f_name))
+        | Api_errors.Server_error (code, params) ->
+            raise (Storage_error (Backend_error (code, params)))
+        | No_VDI ->
+            raise
+              (Storage_error
+                 (Vdi_does_not_exist (Storage_interface.Vdi.string_of vdi))
+              )
 
-    let stat _context ~dbg:_ ~sr:_ ~vdi:_ ~vm:_ ~key:_ = assert false
+    (* [mirror] only ever returns MirrorV1 operations. *)
+    let operation_id ~f_name = function
+      | Mirror.MirrorV1 id ->
+          id
+      | Mirror.CopyV1 _ ->
+          raise (Storage_error (Unimplemented f_name))
+
+    let mirror_supported _context ~dbg ~sr ~vdi =
+      call_mirror_function ~f_name:"DATA.mirror_supported" ~dbg ~sr ~vdi
+        ~unsupported:(fun () -> false)
+        (fun ~dbg device_config _type sr self ->
+          Sm.vdi_mirror_supported ~dbg device_config _type sr self
+        )
+
+    let mirror _context ~dbg ~sr ~vdi ~image_format:_ ~vm:_ ~dest =
+      call_mirror_function ~f_name:"DATA.mirror" ~dbg ~sr ~vdi
+        (fun ~dbg device_config _type sr self ->
+          Mirror.MirrorV1
+            (Sm.vdi_mirror ~dbg device_config _type sr self ~remote:dest)
+      )
+
+    let stat _context ~dbg ~sr ~vdi ~vm:_ ~key =
+      let f_name = "DATA.stat" in
+      call_mirror_function ~f_name ~dbg ~sr ~vdi
+        (fun ~dbg device_config _type sr self ->
+          Sm.vdi_mirror_stat ~dbg device_config _type sr self
+            ~operation:(operation_id ~f_name key)
+      )
+
+    (* A job that [mirror] cannot have started is unknown, and cancelling it
+       succeeds: one with a copy key, or on an SR without VDI_MIRROR_NBD or
+       without a PBD on this host. A VDI that cannot be found is an error: the
+       SM is not reached, so its job may still be running. *)
+    let cancel _context ~dbg ~sr ~vdi ~vm:_ ~key =
+      match key with
+      | Mirror.CopyV1 _ ->
+          ()
+      | Mirror.MirrorV1 operation -> (
+        try
+          call_mirror_function ~f_name:"DATA.cancel" ~dbg ~sr ~vdi
+            ~unsupported:(fun () -> ())
+            (fun ~dbg device_config _type sr self ->
+              Sm.vdi_mirror_cancel ~dbg device_config _type sr self ~operation
+            )
+        with
+        | Storage_error (Backend_error (code, _))
+        when code = Api_errors.sr_no_pbds
+        ->
+          ()
+      )
 
     let import_activate _context ~dbg:_ ~dp:_ ~sr:_ ~vdi:_ ~vm:_ = assert false
 

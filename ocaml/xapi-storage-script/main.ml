@@ -2063,6 +2063,8 @@ let bind ~volume_script_dir =
   S.DATA.copy2 (u "DATA.copy2") ;
   S.DATA.mirror DATA.mirror_impl ;
   S.DATA.stat DATA.stat_impl ;
+  S.DATA.mirror_supported (u "DATA.mirror_supported") ;
+  S.DATA.cancel (u "DATA.cancel") ;
   S.DATA.get_nbd_server DATA.get_nbd_server_impl ;
   S.DATA.import_activate DATA.data_import_activate_impl ;
 

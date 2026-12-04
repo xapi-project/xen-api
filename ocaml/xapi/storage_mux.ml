@@ -938,6 +938,24 @@ module Mux = struct
       end)) in
       C.DATA.stat (Debug_info.to_string di) sr vdi vm key
 
+    let mirror_supported () ~dbg ~sr ~vdi =
+      with_dbg ~name:"DATA.mirror_supported" ~dbg @@ fun di ->
+      info "%s dbg:%s sr: %s vdi: %s" __FUNCTION__ dbg (s_of_sr sr)
+        (s_of_vdi vdi) ;
+      let module C = StorageAPI (Idl.Exn.GenClient (struct
+        let rpc = of_sr sr
+      end)) in
+      C.DATA.mirror_supported (Debug_info.to_string di) sr vdi
+
+    let cancel () ~dbg ~sr ~vdi ~vm ~key =
+      with_dbg ~name:"DATA.cancel" ~dbg @@ fun di ->
+      info "%s dbg:%s sr: %s vdi: %s vm: %s operation_key: %s" __FUNCTION__ dbg
+        (s_of_sr sr) (s_of_vdi vdi) (s_of_vm vm) (s_of_operation key) ;
+      let module C = StorageAPI (Idl.Exn.GenClient (struct
+        let rpc = of_sr sr
+      end)) in
+      C.DATA.cancel (Debug_info.to_string di) sr vdi vm key
+
     let import_activate () ~dbg ~dp ~sr ~vdi ~vm =
       with_dbg ~name:"DATA.import_activate" ~dbg @@ fun di ->
       info "%s dbg:%s dp:%s sr:%s vdi:%s vm:%s" __FUNCTION__ dbg dp (s_of_sr sr)
