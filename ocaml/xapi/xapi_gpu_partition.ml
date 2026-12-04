@@ -133,7 +133,7 @@ let occupants ~__context ~self:partition =
           (Db.GPU_partition.get_scheduled_VGPUs ~__context ~self:partition)
       |> Xapi_stdext_std.Listext.List.setify
 
-type hold = (unit -> unit) -> [`Ran | `Busy]
+type 'held hold = ('held -> unit) -> [`Ran | `Busy]
 
 (* The operation that the host's evaluations are named by when a caller that
    waits for them is refused as busy: the one name, for every such refusal *)
@@ -359,9 +359,9 @@ let exec_step ~__context ~card ~write = function
    refused as such, for the coordinator to give the mark back; the card changed
    in part, or may have, and the call is refused so that the row stays
    [destroying] and a call again finishes the work *)
-let destroy_under_hold ~__context ~self ~card ~host ~read ~write =
+let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write =
   let row = (self, Db.GPU_partition.get_record_internal ~__context ~self) in
-  let seen () = seen_of row (read ~__context ~card) in
+  let seen () = seen_of row (read ~held ~__context ~card) in
   let unavailable reason message =
     refuse Api_errors.gpu_partition_helper_unavailable
       [Ref.string_of host; reason; message]
@@ -392,7 +392,7 @@ let destroy_under_hold ~__context ~self ~card ~host ~read ~write =
       | Ok steps -> (
         match
           Gpu_partition_helper.run_steps
-            ~exec:(exec_step ~__context ~card ~write)
+            ~exec:(exec_step ~__context ~card ~write:(write ~held))
             steps
         with
         | Ok () ->
@@ -431,8 +431,8 @@ let destroy ~__context ~self ~read ~write ~hold =
       Db.GPU_partition.destroy ~__context ~self
   | Some {card; host; _} -> (
     match
-      hold (fun () ->
-          destroy_under_hold ~__context ~self ~card ~host ~read ~write
+      hold (fun held ->
+          destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
       )
     with
     | `Ran ->
