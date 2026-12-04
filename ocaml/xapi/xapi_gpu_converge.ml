@@ -623,13 +623,65 @@ let raise_failure ~card:pgpu ~host failure =
       refuse Api_errors.gpu_partition_operation_incomplete
         [card; "vf_enable_failed"; "the GPU's VFs are not enabled: " ^ message]
 
+(* The failure in words, for a log line *)
+let describe_failure = function
+  | Not_read message ->
+      "the GPU is not read: " ^ message
+  | Refused refusal ->
+      Order.message_of_refusal refusal
+  | Step_declined refusal ->
+      Probe.refusal_message refusal
+  | Incomplete {message; read= _}
+  | Step_unsure message
+  | Drain_unsettled message ->
+      message
+  | Drain_stuck message | Drain_partly message ->
+      message
+  | Rows_not_restored message ->
+      "the kept partitions are still not on the card: " ^ message
+  | Vfs_not_enabled Vf_busy ->
+      "the GPU's VFs are not enabled: the card is busy"
+  | Vfs_not_enabled (Vf_misconfigured message | Vf_failed message) ->
+      "the GPU's VFs are not enabled: " ^ message
+
+(* Whether the answer asks for a retry, which is the host's GPU-partitioning
+   evaluation a minute later ([retry_gpu_lock_switch]): the failures that
+   [record_answer] retries *)
+let asks_retry = function
+  | Failed
+      ( Incomplete _
+      | Not_read _
+      | Drain_unsettled _
+      | Rows_not_restored _
+      | Step_unsure _
+      | Step_declined (Probe.Lock_refused _)
+      | Vfs_not_enabled (Vf_busy | Vf_failed _) ) ->
+      true
+  | Failed
+      ( Refused _
+      | Step_declined
+          ( Probe.No_write_verb
+          | Probe.Driver_too_old _
+          | Probe.In_use _
+          | Probe.Expect_mismatch _
+          | Probe.Helper_refused _
+          | Probe.Row_without_profile_id _
+          | Probe.No_vfs_on_card _ )
+      | Drain_stuck _
+      | Drain_partly _
+      | Vfs_not_enabled (Vf_misconfigured _) )
+  | Done
+  | Owed _ ->
+      false
+
 (* Writes what the converge learnt about the card, for a later converge to
    finish: the request's count on success, a mode that waits for a reset, or
    a mode that may have changed. A run that failed to change the card or to
    read it asks for the host's GPUs to be read again soon, which writes back
    the mode they really have; a refusal or a declined step changed nothing,
    or the read after it has recorded what changed, so reading again would find
-   nothing new *)
+   nothing new, except when the GPU lock was refused or the VF set-up was busy,
+   which a later run may find free *)
 let record_answer ~__context ~pgpu ~retry = function
   | Done ->
       Db.PGPU.set_partition_applied ~__context ~self:pgpu
@@ -642,18 +694,5 @@ let record_answer ~__context ~pgpu ~retry = function
       Xapi_pgpu.set_possibly_enabled_or ~__context ~otherwise:`possibly_enabled
         pgpu ;
       retry ()
-  | Failed
-      ( Incomplete {read= true; _}
-      | Step_unsure _
-      | Not_read _
-      | Drain_unsettled _
-      | Rows_not_restored _
-      | Vfs_not_enabled (Vf_failed _) ) ->
-      retry ()
-  | Failed
-      ( Refused _
-      | Step_declined _
-      | Drain_stuck _
-      | Drain_partly _
-      | Vfs_not_enabled (Vf_busy | Vf_misconfigured _) ) ->
-      ()
+  | Failed _ as answer ->
+      if asks_retry answer then retry ()

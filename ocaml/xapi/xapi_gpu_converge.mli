@@ -128,6 +128,16 @@ val turn_off_card :
 
 val describe_owed : owed -> string
 
+val describe_failure : failure -> string
+(** The failure in words, for a log line *)
+
+val asks_retry : answer -> bool
+(** Whether {!record_answer} asks for a retry, which is the host's
+    GPU-partitioning evaluation a minute later: a failure to change or to read
+    the GPU, a drain that did not settle, kept partitions that are not yet back
+    on the card, or VFs that failed to enable (not a busy card or a card that
+    does not report its VF count) *)
+
 val raise_failure : card:API.ref_PGPU -> host:API.ref_host -> failure -> 'a
 (** The error that the setter's call answers. A VF set-up that was not taken in
     time answers OTHER_OPERATION_IN_PROGRESS *)

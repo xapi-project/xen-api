@@ -707,8 +707,10 @@ let retries =
       "a mode that turns off at a reset queues no re-read"
   ; retries_after (C.Failed (C.Vfs_not_enabled (C.Vf_failed "m"))) 1
       "a failed VF enabling queues the host's re-read"
-  ; retries_after (C.Failed (C.Vfs_not_enabled C.Vf_busy)) 0
-      "a busy VF set-up queues no re-read"
+  ; retries_after (C.Failed (C.Vfs_not_enabled C.Vf_busy)) 1
+      "a busy VF set-up asks for a retry"
+  ; retries_after (C.Failed (C.Step_declined (Probe.Lock_refused "busy"))) 1
+      "a GPU lock that was refused asks for a retry"
   ; retries_after (C.Failed (C.Vfs_not_enabled (C.Vf_misconfigured "m"))) 0
       "a misconfigured card queues no re-read"
   ; retries_after (C.Owed C.Occupied) 0 "an owed run queues no re-read"
