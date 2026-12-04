@@ -756,6 +756,18 @@ val destroy_instance_on_gpu :
     as {!read_gpu} requires; otherwise [Refused (Lock_refused _)], and nothing
     ran. Needs [held], so it runs inside {!with_gpu_partitioning_hold}. *)
 
+val set_mig_mode_on_gpu :
+     held:held
+  -> __context:Context.t
+  -> lock:Gpu_lock.t
+  -> card:API.ref_PGPU
+  -> enable:bool
+  -> Gpu_partition_probe.mode_outcome
+(** Sets the MIG mode of the one GPU [card], on if [enable], else off, behind
+    the same gate as {!destroy_instance_on_gpu}; otherwise
+    [Mode_refused (Lock_refused _)], and nothing ran. Needs [held], so it runs
+    inside {!with_gpu_partitioning_hold}. *)
+
 (* Below exposed only for ease of testing *)
 
 val scan_answer : __context:Context.t -> gpu_partitioning_outcome -> unit

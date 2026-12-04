@@ -2958,6 +2958,23 @@ let destroy_instance_on_gpu ~held:(_ : held) ~__context ~lock ~card ~profile_id
   | Error message ->
       Gpu_partition_probe.(Refused (Lock_refused message))
 
+(* The helper's command that sets the MIG mode of [card], behind the same gate
+   as [read_gpu]. A gate that stays shut is a refusal: nothing ran. Callers
+   hold gpu_partitioning_m *)
+let set_mig_mode_on_gpu ~held:(_ : held) ~__context ~lock ~card ~enable =
+  let bdf = card_bdf ~__context card in
+  match
+    when_start_synced (fun () ->
+        Gpu_partition_helper.(
+          set_mig_mode_locked ~lock ~run:run_helper_within bdf ~enable
+        )
+    )
+  with
+  | Ok outcome ->
+      outcome
+  | Error message ->
+      Gpu_partition_probe.(Mode_refused (Lock_refused message))
+
 let gpu_uuids ~__context gpus =
   String.concat ", "
     (List.map (fun self -> Db.PGPU.get_uuid ~__context ~self) gpus)

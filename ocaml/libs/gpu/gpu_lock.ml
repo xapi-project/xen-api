@@ -30,7 +30,10 @@ let key_of_label = function 1 -> On | 2 -> Off | _ -> Pending
 
 let label_of_key = function Pending -> 0 | On -> 1 | Off -> 2
 
-type helper = Read of Xcp_pci.address | Destroy_instance of Xcp_pci.address
+type helper =
+  | Read of Xcp_pci.address
+  | Destroy_instance of Xcp_pci.address
+  | Set_mig_mode of Xcp_pci.address
 
 type reason =
   | Busy of string
@@ -99,6 +102,8 @@ let helper_text = function
       "read " ^ Xcp_pci.string_of_address card
   | Destroy_instance card ->
       "destroy a GPU instance of " ^ Xcp_pci.string_of_address card
+  | Set_mig_mode card ->
+      "set the MIG mode of " ^ Xcp_pci.string_of_address card
 
 (* A holder as a JSON object of one line, for logs: a process name cannot
    break the line *)

@@ -573,11 +573,30 @@ type destroy_outcome =
   | Incomplete of string
   | Unknown_outcome of string
 
+(* What a run of the mode command did *)
+type mode_outcome =
+  | Mode_set of Wire.Mig_mode.t option
+      (** the helper set the mode, and reports the card's mode after *)
+  | Mode_already of Wire.Mig_mode.t option
+      (** the card was at the mode: no set call was made *)
+  | Mode_refused of refusal  (** it changed nothing *)
+  | Mode_instances_present of string
+      (** disabling was refused: GPU instances are on the card; it changed
+          nothing *)
+  | Mode_pending of string
+      (** the set call was made and the mode takes effect later *)
+  | Mode_unknown of string
+      (** it may or may not have changed the card: no answer, or one that is
+          not understood *)
+
 let version_args = ["--version"; Printf.sprintf "--schema=%d" schema_major]
 
 let destroy_command = "mig --destroy-instance"
 
-(* The lowest driver that the card's partition can be removed under *)
+let mode_command = "--multi-instance-gpu"
+
+(* The lowest driver that the helper's commands that change the card (remove a
+   partition, set the MIG mode) are allowed under *)
 let driver_floor = [595; 80]
 
 (* A driver version is dotted decimal integers (no 0x, 0b or _ forms); one
@@ -617,8 +636,10 @@ let parse_json typ_of stdout =
       None
 
 (* The helper lists the command, and the driver is at the floor. Anything the
-   reply does not say counts against the write *)
-let check_write_verb : run_result -> (unit, refusal) result = function
+   reply does not say counts against the write. Gives the command's listed
+   maximum duration, if it lists one *)
+let check_verb_budget ~command : run_result -> (int option, refusal) result =
+  function
   | Error
       ( Helper_absent
       | Helper_not_executable
@@ -631,11 +652,11 @@ let check_write_verb : run_result -> (unit, refusal) result = function
     match parse_json Wire.Version.typ_of_reply stdout with
     | None ->
         Error No_write_verb
-    | Some {data= {verbs; _}; library; _} ->
+    | Some {data= {verbs; _}; library; _} -> (
         let listed =
-          List.exists
+          List.find_opt
             (fun (v : Wire.Version.verb) ->
-              v.command = destroy_command
+              String.equal v.command command
               && v.status = Known Wire.Version.Verb_status.Supported
             )
             verbs
@@ -647,15 +668,22 @@ let check_write_verb : run_result -> (unit, refusal) result = function
           | Null ->
               ""
         in
-        if not listed then
-          Error No_write_verb
-        else if driver_at_least_floor driver then
-          Ok ()
-        else
-          Error (Driver_too_old driver)
+        match listed with
+        | None ->
+            Error No_write_verb
+        | Some verb ->
+            if driver_at_least_floor driver then
+              Ok verb.max_duration_ms
+            else
+              Error (Driver_too_old driver)
+      )
   )
   | Ok {exit= Some _ | None; _} ->
       Error No_write_verb
+
+let check_verb ~command run = Result.map ignore (check_verb_budget ~command run)
+
+let check_write_verb = check_verb ~command:destroy_command
 
 (* What a run of the destroy command did. The lock's own refusals are given
    back, for the caller to say with the lock's words *)
@@ -701,7 +729,15 @@ let decode_destroy :
             Ok (Refused No_write_verb)
         | Some (Known (Common No_permission)) ->
             Ok (Refused (Helper_refused message))
-        | Some (Known (Write (Vgpu_resident | Ci_destroyed_gi_kept) | Common _))
+        | Some
+            (Known
+               ( Write
+                   ( Vgpu_resident
+                   | Ci_destroyed_gi_kept
+                   | Instances_present
+                   | Activation_pending )
+               | Common _ )
+              )
         | Some (Unknown _)
         | None ->
             Ok (Refused (In_use message))
@@ -716,4 +752,106 @@ let decode_destroy :
           Ok (Incomplete message)
       | Some _, _ | None, _ ->
           Ok (Unknown_outcome message)
+    )
+
+let mode_args ~bdf ~enable =
+  [
+    "--id=" ^ bdf
+  ; Printf.sprintf "--multi-instance-gpu=%d" (Bool.to_int enable)
+  ; Printf.sprintf "--schema=%d" schema_major
+  ]
+
+(* What a run of the mode command did. The helper's deadline can expire, and
+   another client can change the mode, after the set call ran, so an exit of 75
+   other than a lock refusal or a card in use does not say the card was left
+   alone; nor does exit 1, which a failed read after the set also gives. After
+   any outcome but [Mode_set] and [Mode_already] and a refusal, the card is
+   read again before its mode is recorded *)
+let decode_mode :
+    run_result -> (mode_outcome, [`Lock_timeout | `Lock_unsafe]) result =
+  function
+  | Error (Helper_absent | Helper_not_executable) ->
+      Ok (Mode_refused No_write_verb)
+  | Error (Caller_timeout | Helper_crashed | Decode_failed | Card_busy) ->
+      Ok (Mode_unknown "the helper did not answer in time")
+  | Ok {exit; stdout} -> (
+      let reply = parse_json Write_wire.Write.typ_of_reply stdout in
+      let message =
+        match reply with
+        | Some {error= Value {message; _}; _} ->
+            message
+        | Some {error= Null; _} | None ->
+            "the helper gave no reason"
+      in
+      let kind =
+        match reply with
+        | Some {error= Value {kind; _}; _} ->
+            Some kind
+        | Some {error= Null; _} | None ->
+            None
+      in
+      match (exit, reply) with
+      | ( Some 0
+        , Some
+            {
+              data= {report= Some {result= Known Set; mig_mode; partition= _}}
+            ; _
+            } ) ->
+          Ok (Mode_set mig_mode)
+      | ( Some 0
+        , Some
+            {
+              data=
+                {report= Some {result= Known Already; mig_mode; partition= _}}
+            ; _
+            } ) ->
+          Ok (Mode_already mig_mode)
+      | Some 0, _ ->
+          Ok (Mode_unknown "the helper's report was not understood")
+      | Some (2 | 77), _ -> (
+        match kind with
+        | Some (Known (Write Instances_present)) ->
+            Ok (Mode_instances_present message)
+        | Some (Known (Write Vgpu_resident)) ->
+            Ok (Mode_refused (In_use message))
+        | Some (Known (Common Lock_timeout)) ->
+            Error `Lock_timeout
+        | Some (Known (Common Lock_unsafe)) ->
+            Error `Lock_unsafe
+        | Some (Known (Common (Gate_key_not_on | Withdrawn))) ->
+            Ok (Mode_refused No_write_verb)
+        | Some (Known (Common No_permission)) ->
+            Ok (Mode_refused (Helper_refused message))
+        | Some
+            (Known
+               ( Write
+                   (Expect_mismatch | Ci_destroyed_gi_kept | Activation_pending)
+               | Common _ )
+              )
+        | Some (Unknown _)
+        | None ->
+            Ok (Mode_refused (In_use message))
+      )
+      | Some 75, _ -> (
+        match kind with
+        | Some (Known (Common Lock_timeout)) ->
+            Error `Lock_timeout
+        | Some (Known (Common In_use)) ->
+            Ok (Mode_refused (In_use message))
+        (* The helper's deadline (timeout), a card not ready, or a mode that
+           changed under the set may come after the set call ran *)
+        | Some (Known (Write _ | Common _)) | Some (Unknown _) | None ->
+            Ok (Mode_unknown message)
+      )
+      | Some 3, _ -> (
+        match kind with
+        | Some (Known (Write Activation_pending)) ->
+            Ok (Mode_pending message)
+        | Some (Known (Write _ | Common _)) | Some (Unknown _) | None ->
+            Ok (Mode_unknown message)
+      )
+      | Some (64 | 69), _ ->
+          Ok (Mode_refused (Helper_refused message))
+      | Some _, _ | None, _ ->
+          Ok (Mode_unknown message)
     )

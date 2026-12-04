@@ -1418,7 +1418,12 @@ module Partition_helper = struct
     (* The kinds of the commands that change the GPU. The kinds of 1.0 are not
        among them. *)
     module Write_kind = struct
-      type known = Expect_mismatch | Vgpu_resident | Ci_destroyed_gi_kept
+      type known =
+        | Expect_mismatch
+        | Vgpu_resident
+        | Ci_destroyed_gi_kept
+        | Instances_present
+        | Activation_pending
       [@@deriving rpcty]
 
       type t = known open_enum
@@ -1461,11 +1466,13 @@ module Partition_helper = struct
 
       let typ_of_nullable_error = typ_of_nullable typ_of_error
 
-      (* What the command did to the instance it was asked to remove. A later
-         minor version adds an outcome as a new case; an older reader reads it
-         as Unknown, and the rest of the reply still reads. *)
+      (* What the command did: to the instance it was asked to remove, or to the
+         card's MIG mode (Set: the helper changed it, Already: it was at the
+         mode and nothing was called). A later minor version adds an outcome as
+         a new case; an older reader reads it as Unknown, and the rest of the
+         reply still reads. *)
       module Outcome = struct
-        type known = Destroyed | Absent [@@deriving rpcty]
+        type known = Destroyed | Absent | Set | Already [@@deriving rpcty]
 
         type t = known open_enum
 
@@ -1483,7 +1490,11 @@ module Partition_helper = struct
 
       (* The partition is the one read before the destroy, and null when the
          outcome is that the instance was absent *)
-      type report = {result: Outcome.t; partition: nullable_partition}
+      type report = {
+          result: Outcome.t
+        ; partition: nullable_partition
+        ; mig_mode: Mig_mode.t option [@default None]
+      }
       [@@deriving rpcty]
 
       (* The report is left out when the command did not get as far as one *)

@@ -39,6 +39,7 @@ type helper =
   | Read of Xcp_pci.address  (** of a card's state: shared *)
   | Destroy_instance of Xcp_pci.address
       (** of one GPU instance of a card: exclusive *)
+  | Set_mig_mode of Xcp_pci.address  (** of a card's MIG mode: exclusive *)
 
 (** Why the lock was not taken, and how many held it, never who: a refusal's
     text reaches clients, so the holders are named only in the log. *)
