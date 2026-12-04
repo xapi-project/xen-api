@@ -701,6 +701,13 @@ type gpu_partitioning_outcome =
       (** the evaluation failed and is retried in a minute; the cause is made
           of fixed texts and GPU uuids, never of an exception's text *)
 
+val request_gpu_partitioning_evaluation : unit -> unit
+(** Asks for one more evaluation of the host's GPU partitioning and returns
+    at once, without waiting for it, and never raises: if the request cannot
+    be made, the failure is logged and the next retry serves it. The
+    evaluation runs in its own thread, so a caller may hold any lock except
+    one the evaluation needs and waits for. *)
+
 val apply_gpu_partitioning_within :
   __context:Context.t -> timeout:Mtime.Span.t option -> gpu_partitioning_outcome
 (** Asks for an evaluation, and returns how the latest one that covers the

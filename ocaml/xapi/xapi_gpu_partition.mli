@@ -63,6 +63,17 @@ val apply :
     to resident is not a new binding, so the recorded generation is kept and a
     reservation made stale before it was confirmed stays stale. *)
 
+val set_evaluation_waker : (unit -> unit) -> unit
+(** Registers what {!wake_evaluation_if_leaving} runs. Xapi_host sets it to
+    request a GPU partitioning evaluation; tests set their own. *)
+
+val wake_evaluation_if_leaving : __context:Context.t -> unit
+(** Runs the registered wake-up when this host's GPU partitioning status is
+    [leaving], so that a GPU held back because a VM used it is looked at again
+    at once and not at the next retry. Does nothing in any other
+    status, and never raises. Takes no lock itself: do not call it inside
+    [Helpers.with_global_lock]. *)
+
 val apply_nolock :
      __context:Context.t
   -> self:API.ref_VGPU
