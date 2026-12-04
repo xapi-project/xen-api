@@ -373,8 +373,8 @@ let assert_gpu_partitioning_can_be_turned_on ~__context =
   assert_gpu_partitioning_can_be_enabled ~__context ;
   assert_every_host_reported_gpu_partitioning ~__context
 
-(* A call sets one request at a time, and only the ones that a later commit
-   builds the convergence for are accepted *)
+(* A call sets one request at a time, and only the ones that the convergence
+   is built for are accepted *)
 let assert_partition_mode_intent_accepted ~value =
   let refuse reason =
     raise
@@ -390,9 +390,9 @@ let assert_partition_mode_intent_accepted ~value =
       )
   in
   match value with
-  | `enabled ->
+  | `enabled | `disabled ->
       ()
-  | `inherited | `disabled | `adopted ->
+  | `inherited | `adopted ->
       refuse "this release does not accept it yet"
   | `not_checked | `delegated ->
       refuse "no call sets it"
@@ -430,7 +430,14 @@ let assert_card_can_be_divided ~__context ~self =
 let set_partition_mode_intent ~__context ~self ~value =
   assert_partition_mode_intent_accepted ~value ;
   assert_gpu_partitioning_can_be_turned_on ~__context ;
-  assert_card_can_be_divided ~__context ~self ;
+  ( match value with
+  | `disabled ->
+      (* a GPU that cannot be divided is undivided already: storing it is a
+         no-op *)
+      ()
+  | `enabled | `inherited | `adopted | `not_checked | `delegated ->
+      assert_card_can_be_divided ~__context ~self
+  ) ;
   let fence = Uuidx.(to_string (make ())) in
   debug "%s: GPU %s: request %s, fence %s" __FUNCTION__
     (Db.PGPU.get_uuid ~__context ~self)

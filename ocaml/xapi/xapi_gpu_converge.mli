@@ -47,6 +47,9 @@ type owed =
   | Vfs_not_up
   | Gate_closed of Gate.closed
   | Reset_needed of string
+  | Reset_needed_off of string
+      (** the mode turns off at the GPU's next reset; the drain's read has
+          recorded that, so nothing is written for it *)
   | Driver_too_old of string
       (** the host's driver is below the floor, and the card is as it was *)
 
@@ -56,6 +59,12 @@ type failure =
   | Step_declined of Gpu_partition_probe.refusal
   | Incomplete of {message: string; read: bool}
       (** the GPU could not be read after the step when [read] is false *)
+  | Drain_unsettled of string
+      (** the drain did not finish; the next scan or call that names the GPU runs
+          it again *)
+  | Drain_stuck of string  (** the drain stopped, and a person must act *)
+  | Drain_partly of string
+      (** a destroy did only part of its work; asking again retries it *)
 
 type answer = Done | Owed of owed | Failed of failure
 
@@ -69,6 +78,13 @@ val converge_card :
   -> answer
 (** A GPU that is divided already needs nothing. A mode that is set to turn on
     at the next reset is owed, as is a card whose host driver is too old *)
+
+val turn_off_card :
+     gate:(unit -> (Gate.t, Gate.closed) result)
+  -> drain:(unit -> Xapi_gpu_drain.verdict)
+  -> answer
+(** Takes a GPU back to undivided: [drain] runs only when the gate is open, and
+    its verdict is the answer. A GPU that is undivided already is [Done] *)
 
 val describe_owed : owed -> string
 

@@ -1011,6 +1011,38 @@ let test_intent_each_call_has_its_own_fence () =
     "the second call replaced the first's fence" true
     ((not (String.equal first "")) && not (String.equal first second))
 
+let test_intent_disabled_calls_the_host () =
+  let __context, host, pgpu = intent_setup () in
+  match set_intent ~__context ~pgpu `disabled with
+  | Ok (), [(called, card, value, _fence)] ->
+      Alcotest.(check (triple string string string))
+        "the host, the card and the value"
+        (Ref.string_of host, Ref.string_of pgpu, "disabled")
+        ( Ref.string_of called
+        , Ref.string_of card
+        , API.partition_mode_intent_to_string value
+        )
+  | Ok (), calls ->
+      Alcotest.failf "%d calls to the host" (List.length calls)
+  | Error (code, _), _ ->
+      Alcotest.failf "refused with %s" code
+
+let test_intent_disabled_on_a_card_that_cannot_be_divided_is_stored () =
+  let __context, _, pgpu = intent_setup ~partition_mode:`not_supported () in
+  match set_intent ~__context ~pgpu `disabled with
+  | Ok (), [(_, card, value, fence)] ->
+      Alcotest.(check (triple string string string))
+        "the card, the value and the stored fence"
+        ( Ref.string_of pgpu
+        , "disabled"
+        , Db.PGPU.get_partition_last_write ~__context ~self:pgpu
+        )
+        (Ref.string_of card, API.partition_mode_intent_to_string value, fence)
+  | Ok (), calls ->
+      Alcotest.failf "%d calls to the host" (List.length calls)
+  | Error (code, _), _ ->
+      Alcotest.failf "refused with %s" code
+
 (* Each value that this release does not accept is its own case *)
 let intent_value_refused value =
   let name =
@@ -1064,6 +1096,13 @@ let test_intent_refused_when_a_host_has_not_reported () =
     Api_errors.gpu_partitioning_status_not_reported
     (set_intent ~__context ~pgpu `enabled)
 
+let test_intent_disabled_refused_when_a_host_has_not_reported () =
+  let __context, host, pgpu = intent_setup () in
+  Db.Host.set_gpu_partitioning_status ~__context ~self:host ~value:`not_reported ;
+  check_refused "a host has not reported"
+    Api_errors.gpu_partitioning_status_not_reported
+    (set_intent ~__context ~pgpu `disabled)
+
 (* Pool operators may run it; the role below them may not *)
 let test_intent_roles () =
   let names = List.map (fun p -> p.Db_actions.role_name_label) in
@@ -1089,9 +1128,18 @@ let test_set_partition_mode_intent =
     , `Quick
     , test_intent_each_call_has_its_own_fence
     )
+  ; ( "set_partition_mode_intent: disabled is accepted by the setter"
+    , `Quick
+    , test_intent_disabled_calls_the_host
+    )
+  ; ( "set_partition_mode_intent: disabled on a GPU that cannot be divided is \
+       stored without error"
+    , `Quick
+    , test_intent_disabled_on_a_card_that_cannot_be_divided_is_stored
+    )
   ]
   @ List.map intent_value_refused
-      [`inherited; `disabled; `adopted; `not_checked; `delegated]
+      [`inherited; `adopted; `not_checked; `delegated]
   @ [
       ( "set_partition_mode_intent: enabled on a GPU that cannot be divided is \
          refused"
@@ -1109,6 +1157,11 @@ let test_set_partition_mode_intent =
     ; ( "set_partition_mode_intent: refused while a host has not reported"
       , `Quick
       , test_intent_refused_when_a_host_has_not_reported
+      )
+    ; ( "set_partition_mode_intent: disabled is refused while a host has not \
+         reported"
+      , `Quick
+      , test_intent_disabled_refused_when_a_host_has_not_reported
       )
     ; ( "set_partition_mode_intent: pool operators only"
       , `Quick

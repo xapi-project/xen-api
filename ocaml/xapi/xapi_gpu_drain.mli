@@ -28,7 +28,15 @@ type verdict =
           a read did not settle; the text says which *)
   | Stuck of string
       (** a person must act, or a later observation must say more: the card is
-          left as it is, or partly drained; the text says what was found *)
+          left as it is; the text says what was found *)
+  | Declined of Gpu_partition_probe.refusal
+      (** the helper refused a step for a reason that a later pass does not
+          change: it lacks the command, the driver is too old, or it said no *)
+  | Partly_done of string
+      (** a destroy did only part of its work; asking again retries it *)
+  | Reset_pending of string
+      (** the mode is set to turn off at the GPU's next reset, and the GPU's
+          mode is recorded as such *)
 
 val drain_card :
      occupied:(unit -> bool)
@@ -52,10 +60,12 @@ val drain_card :
     mode or its VF count, is [Stuck]. [record] gets the reply of each
     observation that was read. After any step that ran, successful or not, the
     GPU is observed again before the verdict. An exception from [observe],
-    [destroy] or [mode_off] is logged and is an outcome that is not known. A refusal for a lock or a card in use, an outcome not
-    known and a mode change that is pending are [Transient]; a partly done
-    destroy, instances that the mode command found, and the other refusals are
-    [Stuck]. [mode_off] runs where the caller keeps gpumon off the GPU. *)
+    [destroy] or [mode_off] is logged and is an outcome that is not known. A
+    refusal for a lock or a card in use, and an outcome not known, are
+    [Transient]; a mode change that is pending is [Reset_pending]; a
+    partly done destroy is [Partly_done]; the other refusals are [Declined];
+    instances that the mode command found are [Stuck]. [mode_off] runs where
+    the caller keeps gpumon off the GPU. *)
 
 (** A GPU's passes in a row that found it [Transient] *)
 type attempts
@@ -81,8 +91,9 @@ val next : left:'a list -> waits:string list -> next
 
 val settle : cap:int -> attempts -> card:API.ref_PGPU -> verdict -> outcome
 (** The [cap]th transient pass in a row for a GPU is [Held], with an error
-    logged; a pass that is not transient resets the count. [Stuck] is logged as
-    an error, [Occupied] is not an error *)
+    logged; a pass that is not transient resets the count. [Reset_pending] counts
+    as a transient pass. [Stuck], [Declined] and [Partly_done] are logged as an
+    error, [Occupied] is not an error *)
 
 val card_occupied : __context:Context.t -> card:API.ref_PGPU -> bool
 (** Whether a VGPU is resident or scheduled to be resident on the GPU, or

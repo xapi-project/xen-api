@@ -25,6 +25,12 @@ let kind = function
       "transient"
   | Drain.Stuck _ ->
       "stuck"
+  | Drain.Declined _ ->
+      "declined"
+  | Drain.Partly_done _ ->
+      "partly done"
+  | Drain.Reset_pending _ ->
+      "reset pending"
 
 let second_instance =
   {H.gpu_instance with Wire.Geometry.gi_id= 2; placement= {start= 1; size= 1}}
@@ -97,8 +103,13 @@ let refuses_in_use = Gpu_partition_probe.(Refused (In_use "a VGPU"))
 let mode_refused refusal () = Gpu_partition_probe.Mode_refused refusal
 
 let verdict_text = function
-  | Drain.Transient text | Drain.Stuck text ->
+  | Drain.Transient text
+  | Drain.Stuck text
+  | Drain.Partly_done text
+  | Drain.Reset_pending text ->
       text
+  | Drain.Declined refusal ->
+      Gpu_partition_probe.refusal_message refusal
   | Drain.Drained | Drain.Occupied ->
       ""
 
@@ -194,7 +205,7 @@ let drains =
       ~calls:["observe"; "record"; "destroy"; "observe"; "record"]
   ; check_drain "a destroy that is partly done holds the GPU"
       ~destroy:(fun _ -> Gpu_partition_probe.Incomplete "its compute instance")
-      [divided; divided] ~verdict:"stuck"
+      [divided; divided] ~verdict:"partly done"
       ~calls:["observe"; "record"; "destroy"; "observe"; "record"]
   ; Alcotest.test_case "a partly done destroy names what was done" `Quick
       partly_done_names_it
@@ -205,7 +216,7 @@ let drains =
       ~calls:["observe"; "record"; "destroy"; "observe"; "record"]
   ; check_drain "a destroy the helper cannot run holds the GPU"
       ~destroy:(fun _ -> Gpu_partition_probe.(Refused No_write_verb))
-      [divided; divided] ~verdict:"stuck"
+      [divided; divided] ~verdict:"declined"
       ~calls:["observe"; "record"; "destroy"; "observe"; "record"]
   ; check_drain "a mode change refused for the GPU lock is waited for"
       ~mode_off:(mode_refused (Gpu_partition_probe.Lock_refused "busy"))
@@ -213,7 +224,7 @@ let drains =
       ~calls:["observe"; "record"; "destroy"; "mode off"; "observe"; "record"]
   ; check_drain "a mode change refused by the helper holds the GPU"
       ~mode_off:(mode_refused (Gpu_partition_probe.Helper_refused "no"))
-      [divided; divided] ~verdict:"stuck"
+      [divided; divided] ~verdict:"declined"
       ~calls:["observe"; "record"; "destroy"; "mode off"; "observe"; "record"]
   ; check_drain "a mode change that finds GPU instances holds the GPU"
       ~mode_off:(fun () -> Gpu_partition_probe.Mode_instances_present "present")
@@ -225,7 +236,7 @@ let drains =
       ~calls:["observe"; "record"; "destroy"; "observe"; "record"]
   ; check_drain "a destroy refused for an old driver holds the GPU"
       ~destroy:(fun _ -> Gpu_partition_probe.(Refused (Driver_too_old "1")))
-      [divided; divided] ~verdict:"stuck"
+      [divided; divided] ~verdict:"declined"
       ~calls:["observe"; "record"; "destroy"; "observe"; "record"]
   ; check_drain "a mode that was already off is as good as a mode set off"
       ~mode_off:(fun () -> Gpu_partition_probe.Mode_already None)
@@ -250,7 +261,7 @@ let drains =
       ~verdict:"transient" ~calls:["observe"]
   ; check_drain "a mode change that takes effect later is waited for"
       ~mode_off:(fun () -> Gpu_partition_probe.Mode_pending "later")
-      [divided; divided] ~verdict:"transient"
+      [divided; divided] ~verdict:"reset pending"
       ~calls:["observe"; "record"; "destroy"; "mode off"; "observe"; "record"]
   ; check_drain "a mode change whose outcome is not known is waited for"
       ~mode_off:(fun () -> Gpu_partition_probe.Mode_unknown "no answer")
@@ -313,6 +324,15 @@ let settling =
       ["wait"; "wait"; "held"; "wait"; "wait"]
   ; settles "a stuck GPU is held at once" [Drain.Stuck "broken"] ["held"]
   ; settles "an occupied GPU is held at once" [Drain.Occupied] ["held"]
+  ; settles "a declined GPU is held at once"
+      [Drain.Declined Gpu_partition_probe.No_write_verb]
+      ["held"]
+  ; settles "a partly done GPU is held at once" [Drain.Partly_done "x"] ["held"]
+  ; settles "a GPU whose mode turns off at a reset waits like a transient one"
+      [
+        Drain.Reset_pending "r"; Drain.Reset_pending "r"; Drain.Reset_pending "r"
+      ]
+      ["wait"; "wait"; "held"]
   ; settles "a stuck pass resets the count"
       [busy; busy; Drain.Stuck "broken"; busy]
       ["wait"; "wait"; "held"; "wait"]

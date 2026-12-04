@@ -2279,9 +2279,10 @@ let _ =
   error Api_errors.gpu_partition_operation_incomplete
     ["pgpu"; "reason"; "message"]
     ~doc:
-      "The request changed the GPU's partitions only in part. The reason says \
-       how far it went, and the message says it in words. Making the request \
-       again finishes it."
+      "The request changed the GPU's partitions only in part, or its outcome \
+       is not known yet. The reason says how far it went, and the message says \
+       it in words. Making the request again, or a later scan of the GPUs, \
+       tries to finish it."
     () ;
 
   error Api_errors.gpu_partitioning_status_not_reported ["hosts"]

@@ -7668,22 +7668,22 @@ module PGPU = struct
   let set_partition_mode_intent =
     call ~name:"set_partition_mode_intent" ~lifecycle:[]
       ~doc:
-        "Ask for this GPU to be divided into hardware partitions, and make its \
-         host carry the request out. The request is stored; if the GPU cannot \
-         be changed now (a VM uses it, its VFs are down, or the host cannot \
-         change it), the change is made at a later call that names the GPU. \
-         Refused during a pool update or upgrade, also while the hosts' \
-         versions differ with no rolling pool upgrade marked, while a host has \
-         not reported its GPU partitioning status, and for a GPU that cannot \
-         be divided. Also needs a pool license that includes GPU features. A \
-         newer call on the same GPU supersedes an older one that has not been \
-         stored yet."
+        "Ask for this GPU to be divided into hardware partitions, or to be \
+         taken back to undivided, and make its host carry the request out. The \
+         request is stored; if the GPU cannot be changed now (a VM uses it, \
+         its VFs are down, or the host cannot change it), the change is made \
+         at a later call that names the GPU. Refused during a pool update or \
+         upgrade, also while the hosts' versions differ with no rolling pool \
+         upgrade marked, while a host has not reported its GPU partitioning \
+         status, and, for [enabled], for a GPU that cannot be divided. Also \
+         needs a pool license that includes GPU features. A newer call on the \
+         same GPU supersedes an older one that has not been stored yet."
       ~params:
         [
           (Ref _pgpu, "self", "The GPU")
         ; ( partition_mode_intent
           , "value"
-          , "The request. Only 'enabled' is accepted"
+          , "The request. Only 'enabled' and 'disabled' are accepted"
           )
         ]
       ~errs:
