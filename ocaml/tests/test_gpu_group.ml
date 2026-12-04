@@ -468,6 +468,232 @@ let a_host_that_is_not_live_is_skipped () =
   check_calls "only the live host's card" [live_card] calls ;
   check_stored "the stored request" ~__context ~self "enabled"
 
+(* A card of one model, as a new card that the sync found; [model] is its type *)
+let model = "10de/20f1"
+
+let make_card ~__context ?(gPU_group = Ref.null) () =
+  let pCI =
+    Test_common.make_pci ~__context ~vendor_id:"10de" ~device_id:"20f1"
+      ~vendor_name:"NVIDIA" ~device_name:"A100" ()
+  in
+  Test_common.make_pgpu ~__context ~pCI ~gPU_group ()
+
+let make_model_group ~__context ?ref ?(gPU_types = [model]) ~uuid ~name_label
+    ~is_default_for_model () =
+  Test_common.make_gpu_group ~__context ?ref ~uuid ~name_label ~gPU_types
+    ~is_default_for_model ()
+
+(* Db.GPU_group.get_all lists the refs in descending order, so the group that
+   is wrongly preferred when the mark or the uuid is ignored is the one with
+   [ref_wrong]; the right one has [ref_right] *)
+let ref_right = Ref.of_string "OpaqueRef:a"
+
+let ref_wrong = Ref.of_string "OpaqueRef:b"
+
+let uuid_1 = "00000000-0000-0000-0000-000000000001"
+
+let uuid_2 = "00000000-0000-0000-0000-000000000002"
+
+let check_group msg expected actual =
+  Alcotest.(check (Alcotest_comparators.ref ())) msg expected actual
+
+let check_mark ~__context msg group expected =
+  Alcotest.(check bool)
+    msg expected
+    (Db.GPU_group.get_is_default_for_model ~__context ~self:group)
+
+let mark_groups ~__context =
+  Xapi_db_upgrade.upgrade_gpu_group_model_marks.Xapi_db_upgrade.fn ~__context
+
+let find_or_create ~__context ~partitioning_enabled =
+  Xapi_gpu_group.find_or_create ~__context ~partitioning_enabled
+    (make_card ~__context ())
+
+let a_new_card_joins_the_marked_group_after_it_is_renamed () =
+  let __context = Test_common.make_test_database () in
+  let marked =
+    make_model_group ~__context ~ref:ref_right ~uuid:uuid_1
+      ~name_label:"renamed" ~is_default_for_model:true ()
+  in
+  let _ =
+    make_model_group ~__context ~ref:ref_wrong ~uuid:uuid_2
+      ~name_label:"Group of NVIDIA A100 GPUs" ~is_default_for_model:false ()
+  in
+  let found = find_or_create ~__context ~partitioning_enabled:true in
+  check_group "the marked group" marked found
+
+let with_xapis_group_renamed_a_new_card_joins_the_marked_one () =
+  let __context = Test_common.make_test_database () in
+  let marked =
+    make_model_group ~__context ~ref:ref_right ~uuid:uuid_2
+      ~name_label:"renamed" ~is_default_for_model:true ()
+  in
+  let _ =
+    make_model_group ~__context ~ref:ref_wrong ~uuid:uuid_1
+      ~name_label:"for time slicing" ~is_default_for_model:false ()
+  in
+  let found = find_or_create ~__context ~partitioning_enabled:true in
+  check_group "the marked group" marked found
+
+let switch_off_a_new_card_takes_todays_first_match () =
+  let __context = Test_common.make_test_database () in
+  let unmarked =
+    make_model_group ~__context ~uuid:uuid_1 ~name_label:"mine"
+      ~is_default_for_model:false ()
+  in
+  let found = find_or_create ~__context ~partitioning_enabled:false in
+  check_group "the only group of the model" unmarked found ;
+  Alcotest.(check (list (Alcotest_comparators.ref ())))
+    "no group was added" [unmarked]
+    (Db.GPU_group.get_all ~__context)
+
+let switch_off_an_unmarked_group_first_a_marked_group_second_takes_the_first ()
+    =
+  let __context = Test_common.make_test_database () in
+  let first =
+    make_model_group ~__context ~ref:ref_wrong ~uuid:uuid_2 ~name_label:"mine"
+      ~is_default_for_model:false ()
+  in
+  let _ =
+    make_model_group ~__context ~ref:ref_right ~uuid:uuid_1 ~name_label:"yours"
+      ~is_default_for_model:true ()
+  in
+  Alcotest.(check (list (Alcotest_comparators.ref ())))
+    "the unmarked group is first in the db's order" [first]
+    (List.filteri (fun i _ -> i = 0) (Db.GPU_group.get_all ~__context)) ;
+  let found = find_or_create ~__context ~partitioning_enabled:false in
+  check_group "the first group" first found
+
+let upgrade_one_group_of_a_model_is_marked () =
+  let __context = Test_common.make_test_database () in
+  let only =
+    make_model_group ~__context ~uuid:uuid_1 ~name_label:"mine"
+      ~is_default_for_model:false ()
+  in
+  mark_groups ~__context ;
+  check_mark ~__context "the only group is marked" only true
+
+let upgrade_two_groups_one_with_the_default_name_that_one_is_marked () =
+  let __context = Test_common.make_test_database () in
+  let named =
+    make_model_group ~__context ~ref:ref_right ~uuid:uuid_2
+      ~name_label:"Group of NVIDIA A100 GPUs" ~is_default_for_model:false ()
+  in
+  let other =
+    make_model_group ~__context ~ref:ref_wrong ~uuid:uuid_1 ~name_label:"mine"
+      ~is_default_for_model:false ()
+  in
+  let _ = make_card ~__context ~gPU_group:other () in
+  let _ = make_card ~__context ~gPU_group:named () in
+  mark_groups ~__context ;
+  check_mark ~__context "the group with the default name" named true ;
+  check_mark ~__context "the other group" other false
+
+let upgrade_an_empty_group_with_the_default_name_is_marked () =
+  let __context = Test_common.make_test_database () in
+  let empty_named =
+    make_model_group ~__context ~ref:ref_right ~uuid:uuid_2
+      ~name_label:"Group of NVIDIA A100 GPUs" ~is_default_for_model:false ()
+  in
+  let with_card =
+    make_model_group ~__context ~ref:ref_wrong ~uuid:uuid_1 ~name_label:"mine"
+      ~is_default_for_model:false ()
+  in
+  let _ = make_card ~__context ~gPU_group:with_card () in
+  mark_groups ~__context ;
+  check_mark ~__context "the empty group with the default name" empty_named true ;
+  check_mark ~__context "the group with a card" with_card false
+
+let upgrade_two_groups_neither_bearing_the_default_name_the_lowest_uuid_is_marked
+    () =
+  let __context = Test_common.make_test_database () in
+  let lower =
+    make_model_group ~__context ~ref:ref_right ~uuid:uuid_1 ~name_label:"mine"
+      ~is_default_for_model:false ()
+  in
+  let higher =
+    make_model_group ~__context ~ref:ref_wrong ~uuid:uuid_2 ~name_label:"yours"
+      ~is_default_for_model:false ()
+  in
+  let _ = make_card ~__context ~gPU_group:higher () in
+  let _ = make_card ~__context ~gPU_group:lower () in
+  mark_groups ~__context ;
+  check_mark ~__context "the lowest uuid" lower true ;
+  check_mark ~__context "the other group" higher false
+
+let upgrade_leaves_a_model_that_already_has_a_mark_alone () =
+  let __context = Test_common.make_test_database () in
+  let marked =
+    make_model_group ~__context ~ref:ref_wrong ~uuid:uuid_2 ~name_label:"mine"
+      ~is_default_for_model:true ()
+  in
+  let other =
+    make_model_group ~__context ~ref:ref_right ~uuid:uuid_1
+      ~name_label:"Group of NVIDIA A100 GPUs" ~is_default_for_model:false ()
+  in
+  let _ = make_card ~__context ~gPU_group:other () in
+  mark_groups ~__context ;
+  check_mark ~__context "the marked group stays marked" marked true ;
+  check_mark ~__context "no second mark" other false
+
+let a_group_with_two_gpu_types_is_never_marked_nor_joined () =
+  let __context = Test_common.make_test_database () in
+  let two_types =
+    make_model_group ~__context ~ref:ref_right ~uuid:uuid_1
+      ~gPU_types:[model; "10de/20f2"] ~name_label:"mixed"
+      ~is_default_for_model:false ()
+  in
+  mark_groups ~__context ;
+  check_mark ~__context "not marked by the upgrade" two_types false ;
+  List.iter
+    (fun partitioning_enabled ->
+      let found = find_or_create ~__context ~partitioning_enabled in
+      Alcotest.(check bool)
+        (Printf.sprintf "not joined (partitioning_enabled=%b)"
+           partitioning_enabled
+        )
+        false
+        (Ref.compare two_types found = 0)
+    )
+    [true; false]
+
+let switch_on_no_marked_group_a_new_marked_group_is_created () =
+  let __context = Test_common.make_test_database () in
+  let unmarked =
+    make_model_group ~__context ~uuid:uuid_1 ~name_label:"mine"
+      ~is_default_for_model:false ()
+  in
+  let found = find_or_create ~__context ~partitioning_enabled:true in
+  Alcotest.(check bool) "a new group" false (Ref.compare unmarked found = 0) ;
+  check_mark ~__context "the new group is marked" found true ;
+  Alcotest.(check string)
+    "xapi's name for the model" "Group of NVIDIA A100 GPUs"
+    (Db.GPU_group.get_name_label ~__context ~self:found) ;
+  check_mark ~__context "the old group is untouched" unmarked false
+
+let two_marked_groups_one_kept_the_other_cleared () =
+  let __context = Test_common.make_test_database () in
+  let kept =
+    make_model_group ~__context ~ref:ref_right ~uuid:uuid_1 ~name_label:"a"
+      ~is_default_for_model:true ()
+  in
+  let cleared =
+    make_model_group ~__context ~ref:ref_wrong ~uuid:uuid_2 ~name_label:"b"
+      ~is_default_for_model:true ()
+  in
+  let found = find_or_create ~__context ~partitioning_enabled:true in
+  check_group "the lowest uuid" kept found ;
+  check_mark ~__context "the kept group" kept true ;
+  check_mark ~__context "the other group" cleared false
+
+let gpu_group_create_through_the_api_leaves_the_mark_false () =
+  let __context = Test_common.make_test_database () in
+  let group =
+    Xapi_gpu_group.create ~__context ~name_label:"mine" ~name_description:""
+      ~other_config:[]
+  in
+  check_mark ~__context "an administrator's group" group false
+
 let test =
   [
     ("test_supported_enabled_types", `Quick, test_supported_enabled_types)
@@ -555,5 +781,60 @@ let test =
   ; ( "a host that is not live is skipped"
     , `Quick
     , a_host_that_is_not_live_is_skipped
+    )
+  ; ( "a new card joins the marked group after it is renamed"
+    , `Quick
+    , a_new_card_joins_the_marked_group_after_it_is_renamed
+    )
+  ; ( "with xapi's group renamed and a second group of the model, a new card \
+       joins the marked one"
+    , `Quick
+    , with_xapis_group_renamed_a_new_card_joins_the_marked_one
+    )
+  ; ( "switch off: a new card takes today's first match"
+    , `Quick
+    , switch_off_a_new_card_takes_todays_first_match
+    )
+  ; ( "upgrade rule, one group of a model: it is marked"
+    , `Quick
+    , upgrade_one_group_of_a_model_is_marked
+    )
+  ; ( "upgrade rule, two groups, one with the default name: that one is marked"
+    , `Quick
+    , upgrade_two_groups_one_with_the_default_name_that_one_is_marked
+    )
+  ; ( "upgrade rule, two groups, neither bearing the default name: the lowest \
+       uuid is marked"
+    , `Quick
+    , upgrade_two_groups_neither_bearing_the_default_name_the_lowest_uuid_is_marked
+    )
+  ; ( "upgrade rule, an empty group with the default name is marked"
+    , `Quick
+    , upgrade_an_empty_group_with_the_default_name_is_marked
+    )
+  ; ( "upgrade rule, a model that already has a mark is left alone"
+    , `Quick
+    , upgrade_leaves_a_model_that_already_has_a_mark_alone
+    )
+  ; ( "a group with two GPU types is never marked by the upgrade nor joined"
+    , `Quick
+    , a_group_with_two_gpu_types_is_never_marked_nor_joined
+    )
+  ; ( "switch off: an unmarked group first and a marked one second, the card \
+       takes the first"
+    , `Quick
+    , switch_off_an_unmarked_group_first_a_marked_group_second_takes_the_first
+    )
+  ; ( "switch on, no marked group: a new marked group is created"
+    , `Quick
+    , switch_on_no_marked_group_a_new_marked_group_is_created
+    )
+  ; ( "two marked groups: one kept, the other cleared"
+    , `Quick
+    , two_marked_groups_one_kept_the_other_cleared
+    )
+  ; ( "GPU_group.create through the API leaves the mark false"
+    , `Quick
+    , gpu_group_create_through_the_api_leaves_the_mark_false
     )
   ]

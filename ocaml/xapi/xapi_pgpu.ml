@@ -160,6 +160,34 @@ let is_local_pgpu ~__context (_, pci_rec) =
          is_virtual (make ()) pci_rec.Db_actions.pCI_pci_id
        )
 
+(* The one place that says which values of the setting mean enabled *)
+let gpu_partitioning_on = function
+  | `enabled ->
+      true
+  | `disabled | `default_policy ->
+      false
+
+let gpu_partitioning_enabled ~__context =
+  match Db.Pool.get_all ~__context with
+  | [] ->
+      (* a first start, before the pool record exists *)
+      false
+  | pool :: _ -> (
+    match Db.Pool.get_gpu_partitioning ~__context ~self:pool with
+    | value ->
+        gpu_partitioning_on value
+    | exception Db_exn.DBCache_NotFound ("missing field", _, _) ->
+        info "%s: the pool coordinator's version has no GPU partitioning"
+          __FUNCTION__ ;
+        false
+    | exception Db_actions.String_to_DM.StringEnumTypeError _ ->
+        info
+          "%s: the pool's GPU partitioning value is one this version does not \
+           know"
+          __FUNCTION__ ;
+        false
+  )
+
 (* Makes DB match reality for pgpus on local host *)
 let update_gpus ~__context ~dom0_access_from =
   let host = Helpers.get_localhost ~__context in
@@ -251,7 +279,11 @@ let update_gpus ~__context ~dom0_access_from =
           ~supported_VGPU_types ~size:Constants.pgpu_default_size ~dom0_access
           ~is_system_display_device
       in
-      let group = Xapi_gpu_group.find_or_create ~__context self in
+      let group =
+        Xapi_gpu_group.find_or_create ~__context
+          ~partitioning_enabled:(gpu_partitioning_enabled ~__context)
+          self
+      in
       Helpers.call_api_functions ~__context (fun rpc session_id ->
           Client.Client.PGPU.set_GPU_group ~rpc ~session_id ~self ~value:group
       ) ;
@@ -293,34 +325,6 @@ let update_gpus ~__context ~dom0_access_from =
      its GPU sync, which would replace records that upgraded hosts wrote; the
      restart that ends its upgrade records its new version, then syncs.
    While it is not enabled, every host syncs as before. *)
-
-(* The one place that says which values of the setting mean enabled *)
-let gpu_partitioning_on = function
-  | `enabled ->
-      true
-  | `disabled | `default_policy ->
-      false
-
-let gpu_partitioning_enabled ~__context =
-  match Db.Pool.get_all ~__context with
-  | [] ->
-      (* a first start, before the pool record exists *)
-      false
-  | pool :: _ -> (
-    match Db.Pool.get_gpu_partitioning ~__context ~self:pool with
-    | value ->
-        gpu_partitioning_on value
-    | exception Db_exn.DBCache_NotFound ("missing field", _, _) ->
-        info "%s: the pool coordinator's version has no GPU partitioning"
-          __FUNCTION__ ;
-        false
-    | exception Db_actions.String_to_DM.StringEnumTypeError _ ->
-        info
-          "%s: the pool's GPU partitioning value is one this version does not \
-           know"
-          __FUNCTION__ ;
-        false
-  )
 
 let sync_held_back ~__context ~host =
   gpu_partitioning_enabled ~__context

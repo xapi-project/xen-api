@@ -997,6 +997,13 @@ let upgrade_secureboot_certificates_state =
       )
   }
 
+let upgrade_gpu_group_model_marks =
+  {
+    description= "Mark the GPU group that new GPUs of each model join"
+  ; version= (fun x -> x < (5, 923))
+  ; fn= (fun ~__context -> Xapi_gpu_group.mark_model_groups ~__context)
+  }
+
 let rules =
   [
     upgrade_domain_type
@@ -1028,6 +1035,7 @@ let rules =
   ; upgrade_update_guidance
   ; upgrade_ca_fingerprints
   ; upgrade_secureboot_certificates_state
+  ; upgrade_gpu_group_model_marks
   ]
 
 (* Maybe upgrade most recent db *)

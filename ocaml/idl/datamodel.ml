@@ -8048,6 +8048,9 @@ module GPU_group = struct
             "What an administrator asks of the GPUs of this group whose own \
              request is 'inherited', set with set_partition_mode_intent. \
              'inherited' means no request on this group"
+        ; field ~qualifier:DynamicRO ~ty:Bool ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VBool false)) "is_default_for_model"
+            "True for the group that new GPUs of its model join"
         ]
       ()
 end
