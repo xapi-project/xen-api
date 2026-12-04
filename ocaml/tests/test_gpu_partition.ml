@@ -1207,14 +1207,31 @@ let check_refusal expected observation =
   | Ok _ ->
       Alcotest.fail "the observation was not refused"
 
-let deletes_the_row_despite expected observation () =
-  check_refusal expected observation ;
+(* The observation is that of a card that holds partitions without VFs *)
+let check_holding observation =
+  match (observation ()).Gpu_partition_helper.state with
+  | Ok (Order.Holding _) ->
+      ()
+  | Ok (Order.Vfs_disabled _ | Order.Vfs_enabled _) ->
+      Alcotest.fail "the observation was not of a holding GPU"
+  | Error refusal ->
+      Alcotest.failf "the observation was refused: %s"
+        (Order.string_of_refusal refusal)
+
+let deletes_the_row_after ~check observation () =
+  check observation ;
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   P.destroy ~__context ~self:row ~read:(reads observation) ~write:writes_nothing
     ~hold:holds ;
   Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
+
+let deletes_the_row_despite expected observation () =
+  deletes_the_row_after ~check:(check_refusal expected) observation ()
+
+let deletes_the_row_while_holding observation () =
+  deletes_the_row_after ~check:check_holding observation ()
 
 let refused_for_a_refusal_that_cannot_be_trusted expected observation reason
     message () =
@@ -1282,7 +1299,8 @@ let mode_pending () =
       )
     ]
 
-let partitions_without_vfs () =
+(* A card that holds a partition that is not the row's *)
+let holds_another_partition () =
   shows_partitions ~num_vfs:(vfs (Some 0))
     [instance ~profile_name:"1g" ~start:4 ~size:1]
 
@@ -1334,12 +1352,32 @@ let row_shown_with_a_pending_mode () =
       )
     ]
 
-let test_destroy_shown_without_vfs =
-  refused_on_the_card Order.Partitions_without_vfs
-    ( "partitions_without_vfs"
-    , "the GPU shows partitions while its VFs are disabled"
-    )
-    row_shown_without_vfs
+(* The card holds the row's partition without VFs: the helper is asked for
+   it, the row goes, and a partition that the card shows afterwards is
+   recorded *)
+let test_destroy_shown_without_vfs () =
+  check_holding row_shown_without_vfs ;
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let calls = ref [] in
+  let withheld = instance ~profile_name:"1g" ~start:1 ~size:1 in
+  P.destroy ~__context ~self:row
+    ~read:
+      (reads_in_turn
+         [Ok (row_shown_without_vfs ()); Ok (shows_partitions [withheld])]
+      )
+    ~write:(writes Reported calls) ~hold:holds ;
+  Alcotest.check removed "the helper is asked for the card's own profile id"
+    [(47, 0)]
+    !calls ;
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row) ;
+  let profiles =
+    Db.PGPU.get_partitions ~__context ~self:card.pgpu
+    |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
+  in
+  Alcotest.(check (list string))
+    "the partition that the card shows afterwards is recorded" ["1g"] profiles
 
 let test_destroy_shown_without_sriov =
   refused_on_the_card Order.No_sriov
@@ -1451,7 +1489,7 @@ let test =
     , `Quick
     , test_destroy_mixed_platform_versions
     )
-  ; ( "shown_partition_on_a_gpu_without_vfs_is_refused_and_kept"
+  ; ( "shown_partition_on_a_gpu_without_vfs_is_destroyed_and_the_row_deleted"
     , `Quick
     , test_destroy_shown_without_vfs
     )
@@ -1503,10 +1541,9 @@ let test =
     , `Quick
     , deletes_the_row_despite Order.Mode_pending mode_pending
     )
-  ; ( "partitions_without_vfs_delete_the_row"
+  ; ( "another_partition_on_a_gpu_without_vfs_deletes_the_row"
     , `Quick
-    , deletes_the_row_despite Order.Partitions_without_vfs
-        partitions_without_vfs
+    , deletes_the_row_while_holding holds_another_partition
     )
   ; ( "on_card_partition_is_destroyed_then_row_deleted"
     , `Quick

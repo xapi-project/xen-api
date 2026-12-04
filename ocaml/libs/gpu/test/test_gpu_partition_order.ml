@@ -24,6 +24,8 @@ let start = function
       "Vfs_enabled Undivided"
   | Ok (Vfs_enabled (Divided _)) ->
       "Vfs_enabled Divided"
+  | Ok (Holding _) ->
+      "Holding"
   | Error refusal ->
       string_of_refusal refusal
 
@@ -51,8 +53,8 @@ let observing =
       ~mode:(Some Disabled) Absent "Vfs_disabled Undivided"
   ; observes "an undivided GPU with VFs starts there, its partitions unread"
       ~vfs:(Some 16) ~mode:(Some Disabled) Unreadable "Vfs_enabled Undivided"
-  ; observes "partitions on a GPU without VFs are refused" ~vfs:(Some 0)
-      ~mode:(Some Enabled) Present "Partitions_without_vfs"
+  ; observes "partitions on a GPU without VFs are held" ~vfs:(Some 0)
+      ~mode:(Some Enabled) Present "Holding"
   ; observes "a divided GPU with VFs is refused if its partitions were not read"
       ~vfs:(Some 16) ~mode:(Some Enabled) Unreadable "Partitions_unreadable"
   ; observes "a divided GPU without VFs or partitions starts there"
@@ -86,6 +88,9 @@ let division c = function
       runs (divide c empty)
   | Ok (Vfs_enabled (Divided empty)) ->
       runs (divide c empty)
+  | Ok (Holding _) ->
+      (* A division needs the VFs, which a holding GPU cannot enable *)
+      [string_of_refusal Partitions_without_vfs]
   | Error refusal ->
       [string_of_refusal refusal]
 
@@ -93,7 +98,21 @@ let division c = function
 let teardown_with_vfs teardown = function
   | Ok (Vfs_enabled (Divided empty)) ->
       runs (teardown empty)
-  | ( Ok (Vfs_disabled (Undivided _ | Divided _) | Vfs_enabled (Undivided _))
+  | ( Ok
+        ( Vfs_disabled (Undivided _ | Divided _)
+        | Vfs_enabled (Undivided _)
+        | Holding _ )
+    | Error _ ) as other ->
+      [start other]
+
+(* [teardown] planned from a divided GPU that holds partitions without VFs,
+   or the start found *)
+let teardown_holding teardown = function
+  | Ok (Holding empty) ->
+      runs (teardown empty)
+  | ( Ok
+        ( Vfs_disabled (Undivided _ | Divided _)
+        | Vfs_enabled (Undivided _ | Divided _) )
     | Error _ ) as other ->
       [start other]
 
@@ -121,6 +140,9 @@ let transcripts =
   ; lists "a release destroys, then undivides, in one step"
       (teardown_with_vfs (undivide "1"))
       ~vfs:(Some 16) ~mode:(Some Enabled) Present ["undivide 1"]
+  ; lists "a destruction on a GPU that holds partitions without VFs"
+      (teardown_holding (destroy "1"))
+      ~vfs:(Some 0) ~mode:(Some Enabled) Present ["destroy 1"]
   ]
 
 let () =

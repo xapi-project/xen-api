@@ -16,6 +16,8 @@ type vfs_disabled = [`Vfs_disabled]
 
 type vfs_enabled = [`Vfs_enabled]
 
+type holding = [`Holding]
+
 type undivided = [`Undivided]
 
 type divided = [`Divided]
@@ -34,6 +36,7 @@ type ('c, 'd, 'v) by_division =
 type ('c, 'd) observed =
   | Vfs_disabled of ('c, 'd, vfs_disabled) by_division
   | Vfs_enabled of ('c, 'd, vfs_enabled) by_division
+  | Holding of ('c, 'd, holding * divided) plan
 
 type partitions = Present | Absent | Unreadable
 
@@ -50,7 +53,8 @@ type refusal =
 let string_of_refusal = show_refusal
 
 (* Partitions exist only on a divided GPU, so an undivided GPU has none, read
-   or not; a divided GPU must have none before its VFs are enabled *)
+   or not; a divided GPU that has partitions and no VFs holds them: they can
+   be destroyed, and nothing else is planned until it is observed again *)
 let observe ~vfs ~(mode : Partition_mode.mode option) found =
   match vfs with
   | None ->
@@ -73,7 +77,7 @@ let observe ~vfs ~(mode : Partition_mode.mode option) found =
     | Some Disabled, (Absent | Unreadable) ->
         Ok (Vfs_enabled (Undivided []))
     | Some Enabled, Present when count = 0 ->
-        Error Partitions_without_vfs
+        Ok (Holding [])
     | Some Enabled, Unreadable ->
         Error Partitions_unreadable
     | Some Enabled, Absent when count = 0 ->

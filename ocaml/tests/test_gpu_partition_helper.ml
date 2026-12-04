@@ -1090,7 +1090,12 @@ let answering =
    gives for a GPU that could not be read *)
 let summary (seen : (unit, unit) Gpu_partition_helper.observation) =
   ( Result.fold
-      ~ok:(fun _ -> "a start")
+      ~ok:(function
+        | Gpu.Gpu_partition_order.Holding _ ->
+            "a holding start"
+        | Gpu.Gpu_partition_order.(Vfs_disabled _ | Vfs_enabled _) ->
+            "a start"
+        )
       ~error:Gpu.Gpu_partition_order.string_of_refusal seen.state
   , match seen.reply.probe with
     | Unreadable {reason; _} ->
@@ -1184,9 +1189,8 @@ let a_vf_count_that_changes_between_the_reads_is_a_contradiction () =
 
 let observing =
   [
-    observes "a GPU with partitions and no VFs is refused" ~vfs:(Some 0)
-      [partitions]
-      ("Partitions_without_vfs", "")
+    observes "a GPU with partitions and no VFs holds them" ~vfs:(Some 0)
+      [partitions] ("a holding start", "")
   ; observes "a GPU read after a reboot gets a start" ~vfs:(Some 0)
       [none_carved] ("a start", "")
   ; observes "a divided GPU read without VFs or partitions gets a start"
@@ -1509,7 +1513,8 @@ let destroying places =
         (List.fold_left (fun plan place -> Order.destroy place plan) plan places)
   | Ok
       ( Order.Vfs_enabled (Order.Undivided _)
-      | Order.Vfs_disabled (Order.Undivided _ | Order.Divided _) )
+      | Order.Vfs_disabled (Order.Undivided _ | Order.Divided _)
+      | Order.Holding _ )
   | Error _ ->
       Alcotest.fail "the observation was not of a divided GPU with VFs"
 

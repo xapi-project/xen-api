@@ -240,7 +240,7 @@ let seen_of row = function
           On_card (instance, state)
       | None -> (
         match state with
-        | Ok _
+        | Ok (Order.Vfs_disabled _ | Vfs_enabled _ | Holding _)
         | Error
             ( Order.No_sriov
             | Mode_unreadable
@@ -288,10 +288,13 @@ let record_after_destroy ~__context ~card seen =
         __FUNCTION__ (Ref.string_of card)
 
 (* The steps that remove the partition from the card, if the observation
-   allows it. The other [Ok] observations are not reached: [observe] gives
+   allows it: a divided GPU with VFs, or one that holds its partitions
+   without VFs. The other [Ok] observations are not reached: [observe] gives
    them only for a GPU that shows no partition, and the partition is shown *)
 let removal instance = function
   | Ok (Order.Vfs_enabled (Order.Divided plan)) ->
+      Ok (Order.steps (Order.destroy instance plan))
+  | Ok (Order.Holding plan) ->
       Ok (Order.steps (Order.destroy instance plan))
   | Ok
       ( ( Order.Vfs_enabled (Order.Undivided _)
@@ -307,6 +310,8 @@ let removal instance = function
             "vfs disabled, divided"
         | Order.Vfs_enabled (Order.Divided _) ->
             "vfs enabled, divided"
+        | Order.Holding _ ->
+            "holding"
         ) ;
       Error Order.Contradiction
   | Error refusal ->
