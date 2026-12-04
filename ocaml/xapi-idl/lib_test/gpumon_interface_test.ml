@@ -1147,14 +1147,19 @@ let core_reader_reads_a_write_kind_as_unknown () =
   | _ ->
       Alcotest.fail "the write kind did not read as Unknown"
 
-let write_reply ?(error = Member.Null) ?(status = Envelope.Status.Ok) report :
-    Write.reply =
+let destroy_command = ["mig"; "--id=0000:c4:00.0"; "--destroy-instance"]
+
+let create_command =
+  ["mig"; "--id=0000:c4:00.0"; "--create-instances"; "--instances=19:4,14:0"]
+
+let write_reply ?(command = destroy_command) ?(error = Member.Null)
+    ?(status = Envelope.Status.Ok) report : Write.reply =
   {
     schema= partitions.schema
   ; schema_version= partitions.schema_version
   ; page= None
   ; implementation= partitions.implementation
-  ; command= ["mig"; "--id=0000:c4:00.0"; "--destroy-instance"]
+  ; command
   ; status= Known status
   ; error
   ; library= partitions.library
@@ -1178,20 +1183,60 @@ let destroyed : Write.report =
     result= Known Write.Outcome.Destroyed
   ; partition= Value {profile_id= 19; placement= {start= 4; size= 1}}
   ; mig_mode= None
+  ; created= None
   }
 
 let absent : Write.report =
-  {result= Known Write.Outcome.Absent; partition= Null; mig_mode= None}
+  {
+    result= Known Write.Outcome.Absent
+  ; partition= Null
+  ; mig_mode= None
+  ; created= None
+  }
 
 let mode_set : Write.report =
   {
     result= Known Write.Outcome.Set
   ; partition= Null
   ; mig_mode= Some (mig_mode Mig_mode.Mode.Disabled 0)
+  ; created= None
   }
 
 let mode_already : Write.report =
   {mode_set with result= Known Write.Outcome.Already}
+
+let created_two : Write.report =
+  {
+    absent with
+    result= Known Write.Outcome.Created
+  ; created=
+      Some
+        [
+          {
+            profile_id= 19
+          ; placement= {start= 4; size= 1}
+          ; gi_id= 3
+          ; ci_id= Value 0
+          }
+        ; {
+            profile_id= 14
+          ; placement= {start= 0; size= 2}
+          ; gi_id= 5
+          ; ci_id= Value 0
+          }
+        ]
+  }
+
+let rollback_failed_one_remains : Write.report =
+  {
+    absent with
+    result= Known Write.Outcome.Created
+  ; created=
+      Some
+        [
+          {profile_id= 14; placement= {start= 0; size= 2}; gi_id= 5; ci_id= Null}
+        ]
+  }
 
 let write_cases =
   [
@@ -1222,6 +1267,19 @@ let write_cases =
              (Known (Write.Error_kind.Write Write_kind.Ci_destroyed_gi_kept))
           )
         None
+    , []
+    )
+  ; ( "a write reply that created two instances reads back as written"
+    , write_reply ~command:create_command (Some created_two)
+    , []
+    )
+  ; ( "a write reply of a failed rollback lists the instances that remain"
+    , write_reply ~command:create_command ~status:Envelope.Status.Error
+        ~error:
+          (write_error
+             (Known (Write.Error_kind.Write Write_kind.Rollback_failed))
+          )
+        (Some rollback_failed_one_remains)
     , []
     )
   ; ( "a write reply with a kind of 1.0 in error reads back as written"
@@ -1316,6 +1374,51 @@ let write_values =
   ; ( "activation_pending_wire_name_reads_as_a_write_kind"
     , error_kind_reads "activation_pending"
         (Known (Write.Error_kind.Write Write_kind.Activation_pending))
+    )
+  ; ( "no_vfs_error_kind_wire_text"
+    , error_kind_reads "no_vfs"
+        (Known (Write.Error_kind.Write Write_kind.No_vfs))
+    )
+  ; ( "placement_occupied_error_kind_wire_text"
+    , error_kind_reads "placement_occupied"
+        (Known (Write.Error_kind.Write Write_kind.Placement_occupied))
+    )
+  ; ( "insufficient_resources_error_kind_wire_text"
+    , error_kind_reads "insufficient_resources"
+        (Known (Write.Error_kind.Write Write_kind.Insufficient_resources))
+    )
+  ; ( "invalid_argument_error_kind_wire_text"
+    , error_kind_reads "invalid_argument"
+        (Known (Write.Error_kind.Write Write_kind.Invalid_argument))
+    )
+  ; ( "ci_create_failed_error_kind_wire_text"
+    , error_kind_reads "ci_create_failed"
+        (Known (Write.Error_kind.Write Write_kind.Ci_create_failed))
+    )
+  ; ( "rollback_failed_error_kind_wire_text"
+    , error_kind_reads "rollback_failed"
+        (Known (Write.Error_kind.Write Write_kind.Rollback_failed))
+    )
+  ; ( "outcome_created_wire_text"
+    , report_on_the_wire
+        {absent with result= Known Write.Outcome.Created}
+        {|{"result":"created","partition":null}|}
+    )
+  ; ( "created_list_wire_text"
+    , report_on_the_wire created_two
+        {|{"result":"created","partition":null,"created":[{"profile_id":19,"placement":{"start":4,"size":1},"gi_id":3,"ci_id":0},{"profile_id":14,"placement":{"start":0,"size":2},"gi_id":5,"ci_id":0}]}|}
+    )
+  ; ( "created_instance_without_ci_wire_text"
+    , report_on_the_wire rollback_failed_one_remains
+        {|{"result":"created","partition":null,"created":[{"profile_id":14,"placement":{"start":0,"size":2},"gi_id":5,"ci_id":null}]}|}
+    )
+  ; ( "created_empty_list_wire_text"
+    , report_on_the_wire
+        {created_two with created= Some []}
+        {|{"result":"created","partition":null,"created":[]}|}
+    )
+  ; ( "report_without_created_still_reads"
+    , report_reads {|{"result":"absent","partition":null}|} absent
     )
   ; ( "report_absent_wire_text"
     , report_on_the_wire absent {|{"result":"absent","partition":null}|}
