@@ -2276,6 +2276,14 @@ let _ =
        and the message says it in words."
     () ;
 
+  error Api_errors.gpu_partition_operation_incomplete
+    ["pgpu"; "reason"; "message"]
+    ~doc:
+      "The request changed the GPU's partitions only in part. The reason says \
+       how far it went, and the message says it in words. Making the request \
+       again finishes it."
+    () ;
+
   error Api_errors.gpu_partitioning_status_not_reported ["hosts"]
     ~doc:
       "GPU partitioning cannot be enabled while these hosts have not reported \

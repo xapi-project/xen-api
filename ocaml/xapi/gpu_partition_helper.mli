@@ -98,3 +98,21 @@ val observe_card :
     may take. Returns [Error] with the reason when either VF count cannot be
     read, and lets through what [read_card] raises: a caller that observes
     several GPUs catches that for each GPU, as [read_cards_at_start] does *)
+
+val run_steps :
+     exec:(('c, 'd) Gpu.Gpu_partition_order.step -> (unit, 'e) result)
+  -> ('c, 'd) Gpu.Gpu_partition_order.ordered
+  -> (unit, ('c, 'd) Gpu.Gpu_partition_order.step * 'e) result
+(** Runs [exec] on each step of the plan's order, and stops at the first one
+    that fails: [Error] with that step and the failure. The steps after it do
+    not run. *)
+
+val order_refusal_reason : Gpu.Gpu_partition_order.refusal -> string
+(** The snake-case name of a refusal of the order, as the reason of
+    [GPU_PARTITION_REQUEST_REFUSED]: [no_sriov], [mode_unreadable],
+    [not_divisible], [mode_pending], [partitions_without_vfs],
+    [partitions_unreadable] or [contradiction] *)
+
+val order_refusal_message : Gpu.Gpu_partition_order.refusal -> string
+(** A sentence that tells an administrator what the refusal of the order
+    means, and what to do when there is something to do *)

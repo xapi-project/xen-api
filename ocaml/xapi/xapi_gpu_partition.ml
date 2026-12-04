@@ -144,107 +144,303 @@ let refuse code args = raise (Api_errors.Server_error (code, args))
 let vm_refs ~__context vgpus =
   vgpus |> List.map (fun self -> Ref.string_of (Db.VGPU.get_VM ~__context ~self))
 
-(* Under the hold, with the card read: a partition the card still shows is
-   left to the call that removes it from the card; one it does not show goes
-   if no VM uses it. A partition that this row withheld from being recorded
-   is recorded from the same read.
+(* The VMs' refusal, when VGPUs use the partition *)
+let occupied ~__context ~self =
+  match occupants ~__context ~self with
+  | [] ->
+      None
+  | vgpus ->
+      Some (Ref.string_of self :: vm_refs ~__context vgpus)
 
-   [probe] must not be [Unreadable]: the caller refuses that read first, as
-   planning it shows nothing, which would delete the row. The row is deleted
-   before the card's rows are recorded, so it stays deleted if recording
-   raises, and the next reconcile pass records the rest *)
-let destroy_if_off_card ~__context ~self ~card probe =
-  let row = (self, Db.GPU_partition.get_record_internal ~__context ~self) in
-  let shown =
-    match Xapi_gpu_partition_reconcile.plan_manual ~rows:[row] probe with
-    | {Xapi_gpu_partition_reconcile.shown= _ :: _; _} ->
-        true
-    | {shown= []; _} ->
+let refuse_in_use args = refuse Api_errors.gpu_partition_in_use_by_vm args
+
+(* The check and the mark are one step under the global lock, which
+   bookings are written under, so that no VGPU books the partition between
+   them. A row that is [destroying] already is marked again: a call that
+   retries. Gives the state the row had *)
+let mark_destroying ~__context ~self =
+  Helpers.with_global_lock (fun () ->
+      Option.iter refuse_in_use (occupied ~__context ~self) ;
+      let prior = Db.GPU_partition.get_state ~__context ~self in
+      Db.GPU_partition.set_state ~__context ~self ~value:`destroying ;
+      prior
+  )
+
+let outcome_unknown_reason = "destroy_outcome_unknown"
+
+(* Whether a refusal of [destroy] says that the card is as it was. Two do not:
+   that the helper's outcome is not known, and that the destroy is partly
+   done *)
+let left_card_unchanged code args =
+  if String.equal code Api_errors.gpu_partition_helper_unavailable then
+    match args with
+    | [_; reason; _] ->
+        not (String.equal reason outcome_unknown_reason)
+    | _ ->
         false
+  else
+    List.exists (String.equal code)
+      Api_errors.
+        [
+          gpu_partition_in_use_by_vm
+        ; gpu_partition_request_refused
+        ; other_operation_in_progress
+        ; host_offline
+        ]
+
+(* Marks the row, then runs [forward], which sends the destroy to the GPU's
+   host. A refusal that leaves the card as it was gives the mark back, but only
+   when this call turned [present] or [pending] into [destroying]: a call that
+   found the row [destroying] leaves it so, for it is that of a destroy that
+   ran before, or that runs now *)
+let destroy_marked ~__context ~self forward =
+  let prior = mark_destroying ~__context ~self in
+  try forward ()
+  with
+  | Api_errors.Server_error (code, args) as e
+  when left_card_unchanged code args
+  ->
+    (* A second destroy of this row can still be running when the first is
+       refused with OTHER_OPERATION_IN_PROGRESS: the row then reads
+       [present] until the next read of the card records it again *)
+    ( match prior with
+    | (`present | `pending) as before ->
+        (* a concurrent call may have deleted the row since the mark *)
+        if Db.is_valid_ref __context self then
+          Db.GPU_partition.set_state ~__context ~self ~value:before
+    | `destroying ->
+        ()
+    ) ;
+    raise e
+
+module Order = Gpu.Gpu_partition_order
+
+(* The place of one GPU instance on the card, as the card names it: what the
+   helper's remove command is asked for. It is the ['d] of the destroy plan *)
+type instance = Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+
+(* What an observation of the card says about the row's partition *)
+type 'c seen =
+  | Not_read of string * string  (** the reason and the message *)
+  | Off_card of Gpu_partition_probe.t
+      (** the card is read and does not show the partition *)
+  | On_card of instance * (('c, instance) Order.observed, Order.refusal) result
+      (** the card shows the partition, and the observation's state *)
+
+(* A read that gives no trustworthy answer on whether the partition is there
+   is [Not_read]: the GPU could not be read, or it shows nothing and its
+   observation contradicts itself or cannot tell whether it has partitions *)
+let seen_of row = function
+  | Error message ->
+      Not_read ("card_not_read", message)
+  | Ok {Gpu_partition_helper.reply= {probe; _}; state} -> (
+    match probe with
+    | Gpu_partition_probe.Unreadable {reason; _} ->
+        let reason = Gpu_partition_probe.string_of_reason reason in
+        Not_read (reason, "the GPU could not be read: " ^ reason)
+    | Partitions _ | None_carved _ | Not_applicable -> (
+      match Xapi_gpu_partition_reconcile.shown_as row probe with
+      | Some instance ->
+          On_card (instance, state)
+      | None -> (
+        match state with
+        | Ok _
+        | Error
+            ( Order.No_sriov
+            | Mode_unreadable
+            | Not_divisible
+            | Mode_pending
+            | Partitions_without_vfs ) ->
+            Off_card probe
+        | Error (Contradiction | Partitions_unreadable) ->
+            Not_read ("card_not_read", "the GPU's reads contradict each other")
+      )
+    )
+  )
+
+(* A VGPU's booking is written under the global lock on the coordinator, and
+   this delete is not under that lock. That is safe today: no production code
+   passes a chooser, so no VGPU gets a partition reference. The first chooser
+   that does must pick a row only after checking, under the global lock, that
+   this delete cannot remove it at the same time. The row is deleted before
+   the card's rows are recorded, so it stays deleted if recording raises, and
+   the next reconcile pass records the rest *)
+let delete_and_record ~__context ~self ~card probe =
+  Db.GPU_partition.destroy ~__context ~self ;
+  Xapi_gpu_partition_reconcile.apply_manual ~__context ~self:card probe
+
+(* After the row went on the helper's report: what the card shows now, so that
+   a partition this row withheld is recorded in the same call. A read that
+   fails, or that still shows the partition, costs nothing: the next good read
+   records it *)
+let record_after_destroy ~__context ~card seen =
+  try
+    match seen () with
+    | Off_card probe ->
+        Xapi_gpu_partition_reconcile.apply_manual ~__context ~self:card probe
+    | Not_read _ ->
+        info "%s: GPU %s was not read after the destroy, so not recorded"
+          __FUNCTION__ (Ref.string_of card)
+    | On_card _ ->
+        warn
+          "%s: GPU %s still shows the partition after the helper reported its \
+           removal"
+          __FUNCTION__ (Ref.string_of card)
+  with e ->
+    log_backtrace e ;
+    warn "%s: reading or recording the GPU's partitions failed: %s" __FUNCTION__
+      (Printexc.to_string e)
+
+(* The steps that remove the partition from the card, if the observation
+   allows it. The other [Ok] observations are not reached: [observe] gives
+   them only for a GPU that shows no partition, and the partition is shown *)
+let removal instance = function
+  | Ok (Order.Vfs_enabled (Order.Divided plan)) ->
+      Ok (Order.steps (Order.destroy instance plan))
+  | Ok
+      ( ( Order.Vfs_enabled (Order.Undivided _)
+        | Order.Vfs_disabled (Order.Undivided _ | Order.Divided _) ) as observed
+      ) ->
+      warn "%s: the observation %s cannot follow a shown partition" __FUNCTION__
+        ( match observed with
+        | Order.Vfs_enabled (Order.Undivided _) ->
+            "vfs enabled, undivided"
+        | Order.Vfs_disabled (Order.Undivided _) ->
+            "vfs disabled, undivided"
+        | Order.Vfs_disabled (Order.Divided _) ->
+            "vfs disabled, divided"
+        | Order.Vfs_enabled (Order.Divided _) ->
+            "vfs enabled, divided"
+        ) ;
+      Error Order.Contradiction
+  | Error refusal ->
+      Error refusal
+
+(* Why a step of the removal did not remove the partition *)
+type stopped =
+  | Declined of Gpu_partition_probe.refusal  (** the card is as it was *)
+  | Part_done of string  (** the card changed in part *)
+  | Outcome_unknown of string  (** the card may have changed *)
+
+(* The helper runs the one step that removes the partition. A step that
+   [destroy] does not build is a bug *)
+let exec_step ~__context ~card ~write = function
+  | Order.Destroy
+      {Gpumon_interface.Partition_helper.V1_0.Geometry.profile_id; placement; _}
+    -> (
+    match write ~__context ~card ~profile_id ~start:placement.start with
+    | Gpu_partition_probe.Reported ->
+        Ok ()
+    | Refused refusal ->
+        Error (Declined refusal)
+    | Incomplete message ->
+        Error (Part_done message)
+    | Unknown_outcome message ->
+        Error (Outcome_unknown message)
+  )
+  | Order.Vf_enable | Order.Divide _ | Order.Undivide _ ->
+      raise
+        (Api_errors.Server_error
+           ( Api_errors.internal_error
+           , ["a step that GPU_partition.destroy does not build"]
+           )
+        )
+
+(* Under the hold, with the card observed: a partition that the card does not
+   show goes if no VM uses it, and a partition that was withheld from being
+   recorded is recorded from the same read. One that the card shows is removed
+   by the helper, if the observation allows it, and the row goes on its report.
+   What the helper did decides the row: nothing changed, and the call is
+   refused as such, for the coordinator to give the mark back; the card changed
+   in part, or may have, and the call is refused so that the row stays
+   [destroying] and a call again finishes the work *)
+let destroy_under_hold ~__context ~self ~card ~host ~read ~write =
+  let row = (self, Db.GPU_partition.get_record_internal ~__context ~self) in
+  let seen () = seen_of row (read ~__context ~card) in
+  let unavailable reason message =
+    refuse Api_errors.gpu_partition_helper_unavailable
+      [Ref.string_of host; reason; message]
   in
-  let uuid = Db.GPU_partition.get_uuid ~__context ~self in
-  if shown then
+  let unused () = Option.iter refuse_in_use (occupied ~__context ~self) in
+  let unknown message =
+    unavailable outcome_unknown_reason (message ^ "; call destroy again")
+  in
+  let refused_by_card refusal =
     refuse Api_errors.gpu_partition_request_refused
       [
         Ref.string_of card
-      ; "partition_on_card"
-      ; "the partition " ^ uuid ^ " is still on the GPU"
+      ; Gpu_partition_helper.order_refusal_reason refusal
+      ; Gpu_partition_helper.order_refusal_message refusal
       ]
-  else
-    match occupants ~__context ~self with
-    | _ :: _ as vgpus ->
-        refuse Api_errors.gpu_partition_in_use_by_vm
-          (Ref.string_of self :: vm_refs ~__context vgpus)
-    | [] ->
-        (* A VGPU's booking is written under the global lock on the
-           coordinator, and this check is not under that lock. That is safe
-           today: no production code passes a chooser, so no VGPU gets a
-           partition reference. The first chooser that does must pick a row
-           only after checking, under the global lock, that this delete cannot
-           remove it at the same time *)
-        Db.GPU_partition.destroy ~__context ~self ;
-        Xapi_gpu_partition_reconcile.apply_manual ~__context ~self:card probe
+  in
+  match seen () with
+  | Not_read (reason, message) ->
+      unavailable reason message
+  | Off_card probe ->
+      unused () ;
+      delete_and_record ~__context ~self ~card probe
+  | On_card (instance, state) -> (
+      unused () ;
+      match removal instance state with
+      | Error refusal ->
+          refused_by_card refusal
+      | Ok steps -> (
+        match
+          Gpu_partition_helper.run_steps
+            ~exec:(exec_step ~__context ~card ~write)
+            steps
+        with
+        | Ok () ->
+            Db.GPU_partition.destroy ~__context ~self ;
+            record_after_destroy ~__context ~card seen
+        | Error (_, Declined refusal) ->
+            refuse Api_errors.gpu_partition_request_refused
+              [
+                Ref.string_of card
+              ; Gpu_partition_probe.refusal_reason refusal
+              ; Gpu_partition_probe.refusal_message refusal
+              ]
+        | Error (_, Part_done message) ->
+            refuse Api_errors.gpu_partition_operation_incomplete
+              [
+                Ref.string_of card
+              ; "ci_destroyed_gi_kept"
+              ; message ^ "; call destroy again"
+              ]
+        | Error (_, Outcome_unknown message) -> (
+          (* The card may have changed: the row goes only if a good read no
+             longer shows the partition *)
+          match seen () with
+          | Off_card probe ->
+              delete_and_record ~__context ~self ~card probe
+          | Not_read _ | On_card _ ->
+              unknown message
+        )
+      )
+    )
 
-let destroy ~__context ~self ~read ~hold =
+let destroy ~__context ~self ~read ~write ~hold =
   Xapi_pgpu.assert_gpu_partitioning_can_be_enabled ~__context ;
   match locate ~__context self with
   | None ->
       Db.GPU_partition.destroy ~__context ~self
   | Some {card; host; _} -> (
-      let unavailable reason message =
-        refuse Api_errors.gpu_partition_helper_unavailable
-          [Ref.string_of host; reason; message]
-      in
-      let under_hold () =
-        match read ~__context ~card with
-        | Error message ->
-            unavailable "card_not_read" message
-        | Ok {Gpu_partition_helper.reply= {probe; _}; state} -> (
-            let unreadable () =
-              match probe with
-              | Gpu_partition_probe.Unreadable {reason; _} ->
-                  let reason = Gpu_partition_probe.string_of_reason reason in
-                  unavailable reason ("the GPU could not be read: " ^ reason)
-              | Partitions _ | None_carved _ | Not_applicable ->
-                  unavailable "card_not_read"
-                    "the GPU's reads contradict each other"
-            in
-            let by_probe () =
-              match probe with
-              | Unreadable _ ->
-                  unreadable ()
-              | Partitions _ | None_carved _ | Not_applicable ->
-                  destroy_if_off_card ~__context ~self ~card probe
-            in
-            (* Deleting a row writes nothing to the card, so what the order
-               refuses on does not block it, except an answer that cannot be
-               trusted *)
-            match state with
-            | Ok _ ->
-                by_probe ()
-            | Error (Contradiction | Partitions_unreadable) ->
-                unreadable ()
-            | Error
-                ( No_sriov
-                | Mode_unreadable
-                | Not_divisible
-                | Mode_pending
-                | Partitions_without_vfs ) ->
-                by_probe ()
-          )
-      in
-      match hold under_hold with
-      | `Ran ->
-          ()
-      | `Busy ->
-          refuse Api_errors.other_operation_in_progress
-            [
-              "host"
-            ; Ref.string_of host
-            ; apply_operation_type
-            ; Ref.string_of Ref.null
-            ]
-    )
+    match
+      hold (fun () ->
+          destroy_under_hold ~__context ~self ~card ~host ~read ~write
+      )
+    with
+    | `Ran ->
+        ()
+    | `Busy ->
+        refuse Api_errors.other_operation_in_progress
+          [
+            "host"
+          ; Ref.string_of host
+          ; apply_operation_type
+          ; Ref.string_of Ref.null
+          ]
+  )
 
 let clear_destroyed_refs ~__context =
   let clear self binding =

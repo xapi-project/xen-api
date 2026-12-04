@@ -734,6 +734,18 @@ val read_gpu :
     reply. [Error] also says when the GPU's VF count cannot be read.
     Callers hold the lock of {!with_gpu_partitioning_hold}. *)
 
+val destroy_instance_on_gpu :
+     __context:Context.t
+  -> lock:Gpu_lock.t
+  -> card:API.ref_PGPU
+  -> profile_id:int
+  -> start:int
+  -> Gpu_partition_probe.destroy_outcome
+(** Removes the GPU instance of [profile_id] that starts at [start] from the
+    one GPU [card], when this start's GPU sync has refreshed the GPU records,
+    as {!read_gpu} requires; otherwise [Refused (Lock_refused _)], and nothing
+    ran. Callers hold the lock of {!with_gpu_partitioning_hold}. *)
+
 (* Below exposed only for ease of testing *)
 
 val scan_answer : __context:Context.t -> gpu_partitioning_outcome -> unit

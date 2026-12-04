@@ -50,6 +50,15 @@ val plan_manual : rows:row list -> Gpu_partition_probe.t -> manual_plan
     placement starts are equal. Only a read that shows partitions creates
     rows; the rows of a GPU that could not be read are not listed *)
 
+val shown_as :
+     row
+  -> Gpu_partition_probe.t
+  -> Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance option
+(** The partition of a read that is the row's partition, as [plan_manual]
+    matches them: the card's own profile id and placement, which the row does
+    not keep. [None] when the read shows no such partition, or is not a read
+    that shows partitions *)
+
 val apply_manual :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
 (** Creates the rows of [plan_manual] for the GPU [self], with state [present],

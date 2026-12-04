@@ -48,6 +48,13 @@ let same_partition ((_, r) as row : row) (gi : Geometry.gpu_instance) =
   String.equal r.Db_actions.gPU_partition_profile gi.profile_name
   && Int.equal (placement_of row).start gi.placement.start
 
+let shown_as row : Gpu_partition_probe.t -> Geometry.gpu_instance option =
+  function
+  | Partitions {gpu_instances; _} ->
+      List.find_opt (same_partition row) gpu_instances
+  | None_carved _ | Not_applicable | Unreadable _ ->
+      None
+
 (* A row whose partition was made again takes the id that the vendor gave it *)
 let renumbered gpu_instances ((_, r) as row : row) =
   match List.find_opt (same_partition row) gpu_instances with

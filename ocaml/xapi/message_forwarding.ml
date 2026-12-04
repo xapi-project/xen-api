@@ -6421,9 +6421,11 @@ functor
       include Local.GPU_partition
 
       (* A row whose GPU is gone is a database operation on the coordinator;
-         otherwise the GPU's host reads the GPU. The check that the pool is not
-         being updated or upgraded is made here too, so that a refused call is
-         not sent to a host that cannot answer it *)
+         otherwise the row is marked [destroying] here, under the lock that
+         bookings are written under, and the GPU's host removes the partition
+         and deletes the row. The check that the pool is not being updated or
+         upgraded is made here too, so that a refused call is not sent to a
+         host that cannot answer it *)
       let destroy ~__context ~self =
         info "GPU_partition.destroy: gpu_partition = '%s'"
           (Db.GPU_partition.get_uuid ~__context ~self) ;
@@ -6434,7 +6436,9 @@ functor
             local_fn ~__context
         | Some {Xapi_gpu_partition.host; _} ->
             let remote_fn = Client.GPU_partition.destroy ~self in
-            do_op_on ~local_fn ~__context ~host ~remote_fn
+            Xapi_gpu_partition.destroy_marked ~__context ~self (fun () ->
+                do_op_on ~local_fn ~__context ~host ~remote_fn
+            )
     end
 
     module LVHD = struct end

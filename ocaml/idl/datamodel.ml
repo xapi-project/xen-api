@@ -8211,8 +8211,8 @@ module GPU_partition = struct
   let destroy =
     call ~name:"destroy" ~lifecycle:[]
       ~doc:
-        "Delete a partition's row when its partition is not on the pGPU. The \
-         partition itself is not removed from the pGPU."
+        "Remove the partition from its pGPU if it is there, then delete its \
+         row. Refused while a VM uses the partition."
       ~params:[(Ref _gpu_partition, "self", "The partition to delete")]
       ~errs:
         Api_errors.
@@ -8222,6 +8222,7 @@ module GPU_partition = struct
           ; gpu_partition_in_use_by_vm
           ; gpu_partition_helper_unavailable
           ; gpu_partition_request_refused
+          ; gpu_partition_operation_incomplete
           ]
       ~allowed_roles:_R_POOL_OP ()
 

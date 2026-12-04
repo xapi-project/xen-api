@@ -2915,10 +2915,11 @@ let read_gpus ~__context ~lock ~self ~read =
 
 (* The one GPU [card], behind the same gate as [read_gpus]. Callers hold
    gpu_partitioning_m *)
+let card_bdf ~__context card =
+  Db.PCI.get_pci_id ~__context ~self:(Db.PGPU.get_PCI ~__context ~self:card)
+
 let read_gpu ~__context ~lock ~card =
-  let bdf =
-    Db.PCI.get_pci_id ~__context ~self:(Db.PGPU.get_PCI ~__context ~self:card)
-  in
+  let bdf = card_bdf ~__context card in
   match
     when_start_synced (fun () ->
         Gpu_partition_helper.(
@@ -2932,6 +2933,22 @@ let read_gpu ~__context ~lock ~card =
       Result.join result
   | exception Gpu_lock.Refused refusal ->
       Error ("the GPU lock is not engaged: " ^ Gpu_lock.describe refusal)
+
+(* The helper's command that removes one GPU instance of [card], behind the
+   same gate as [read_gpu]. A gate that stays shut is a refusal: nothing ran.
+   Callers hold gpu_partitioning_m *)
+let destroy_instance_on_gpu ~__context ~lock ~card ~profile_id ~start =
+  let bdf = card_bdf ~__context card in
+  match
+    when_start_synced (fun () ->
+        Gpu_partition_helper.(destroy_instance_locked ~lock ~run:run_helper)
+          bdf ~profile_id ~start
+    )
+  with
+  | Ok outcome ->
+      outcome
+  | Error message ->
+      Gpu_partition_probe.(Refused (Lock_refused message))
 
 let gpu_uuids ~__context gpus =
   String.concat ", "
