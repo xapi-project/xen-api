@@ -167,6 +167,14 @@ let prototyped_of_field = function
       Some "26.18.0-next"
   | "PGPU", "supported_partition_profiles" ->
       Some "26.18.0-next"
+  | "PGPU", "partition_last_write" ->
+      Some "26.24.0-next"
+  | "PGPU", "partition_applied" ->
+      Some "26.24.0-next"
+  | "PGPU", "partition_requested" ->
+      Some "26.24.0-next"
+  | "PGPU", "partition_mode_intent" ->
+      Some "26.24.0-next"
   | "PGPU", "partition_mode" ->
       Some "26.18.0-next"
   | "PGPU", "partitions" ->
@@ -359,6 +367,8 @@ let prototyped_of_message = function
       Some "25.7.0"
   | "Repository", "introduce_bundle" ->
       Some "24.23.0"
+  | "PGPU", "set_partition_mode_intent" ->
+      Some "26.24.0-next"
   | "PGPU", "scan" ->
       Some "26.24.0-next"
   | "PCI", "get_dom0_access_status" ->
@@ -433,6 +443,8 @@ let prototyped_of_message = function
       Some "26.24.0-next"
   | "host", "set_numa_affinity_policy" ->
       Some "24.0.0"
+  | "host", "apply_partition_mode_intent" ->
+      Some "26.24.0-next"
   | "host", "apply_gpu_partitioning" ->
       Some "26.24.0-next"
   | "VM", "sysprep" ->

@@ -150,6 +150,8 @@ let set_mig_mode_locked ~lock ~run bdf ~enable =
           Mode_refused (Lock_refused (Gpu_lock.describe refusal))
     )
 
+let card_not_read = "card_not_read"
+
 let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host
   |> List.filter (fun (_, pci) -> pci.API.pCI_driver_name = "nvidia")
@@ -294,36 +296,3 @@ let run_steps (type c d e)
     )
   in
   run (ordered :> (c, d) Gpu.Gpu_partition_order.step list)
-
-let order_refusal_reason = function
-  | Gpu.Gpu_partition_order.No_sriov ->
-      "no_sriov"
-  | Gpu.Gpu_partition_order.Mode_unreadable ->
-      "mode_unreadable"
-  | Gpu.Gpu_partition_order.Not_divisible ->
-      "not_divisible"
-  | Gpu.Gpu_partition_order.Mode_pending ->
-      "mode_pending"
-  | Gpu.Gpu_partition_order.Partitions_without_vfs ->
-      "partitions_without_vfs"
-  | Gpu.Gpu_partition_order.Partitions_unreadable ->
-      "partitions_unreadable"
-  | Gpu.Gpu_partition_order.Contradiction ->
-      "contradiction"
-
-let order_refusal_message = function
-  | Gpu.Gpu_partition_order.No_sriov ->
-      "the GPU does not support SR-IOV"
-  | Gpu.Gpu_partition_order.Mode_unreadable ->
-      "the GPU's partition mode could not be read"
-  | Gpu.Gpu_partition_order.Not_divisible ->
-      "the GPU cannot be divided"
-  | Gpu.Gpu_partition_order.Mode_pending ->
-      "the partition mode changes at the GPU's next reset; reset it first"
-  | Gpu.Gpu_partition_order.Partitions_without_vfs ->
-      "the GPU shows partitions while its VFs are disabled"
-  | Gpu.Gpu_partition_order.Partitions_unreadable ->
-      "the GPU's partitions could not be read; try again"
-  | Gpu.Gpu_partition_order.Contradiction ->
-      "two reads of the GPU disagree (for example its VF count changed between \
-       them); try again"

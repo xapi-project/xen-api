@@ -10,7 +10,7 @@ open Datamodel_roles
               to leave a gap for potential hotfixes needing to increment the schema version.*)
 let schema_major_vsn = 5
 
-let schema_minor_vsn = 919
+let schema_minor_vsn = 921
 
 (* Historical schema versions just in case this is useful later *)
 let rio_schema_major_vsn = 5
@@ -320,6 +320,31 @@ let _driver_variant = "Driver_variant"
 let _caller = "Caller"
 
 let _rate_limit = "Rate_limit"
+
+(* What an administrator asks of a GPU's division into hardware partitions.
+   Lists every value from the first release on: an older xapi fails to read from
+   the database an enum value it does not know *)
+let partition_mode_intent =
+  Enum
+    ( "partition_mode_intent"
+    , [
+        ("inherited", "No request is stored on this GPU")
+      ; ("enabled", "This GPU is to be divided into partitions")
+      ; ("disabled", "This GPU is to be kept undivided")
+      ; ( "adopted"
+        , "The partitions on this GPU are kept as they are, and are not made \
+           or removed by xapi"
+        )
+      ; ( "not_checked"
+        , "This GPU's division is left alone: it is not changed, whatever its \
+           GPU group asks. No call sets this value"
+        )
+      ; ( "delegated"
+        , "Another tool manages the GPU's partitions; xapi only reads and \
+           records them. No call sets this value"
+        )
+      ]
+    )
 
 let update_guidances =
   Enum

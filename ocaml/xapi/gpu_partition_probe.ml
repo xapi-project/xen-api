@@ -596,6 +596,8 @@ let mode_command = "--multi-instance-gpu"
    partition, set the MIG mode) are allowed under *)
 let driver_floor = [595; 80]
 
+let driver_floor_text = String.concat "." (List.map string_of_int driver_floor)
+
 (* A driver version is dotted decimal integers (no 0x, 0b or _ forms); one
    that is not, or is not reported, is below the floor *)
 let driver_at_least_floor version =

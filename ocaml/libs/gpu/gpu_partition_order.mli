@@ -90,6 +90,12 @@ type refusal =
 
 val string_of_refusal : refusal -> string
 
+val reason_of_refusal : refusal -> string
+(** The token that names the refusal in an API error *)
+
+val message_of_refusal : refusal -> string
+(** The sentence that tells what the refusal means and what to do *)
+
 val observe :
      vfs:int option
   -> mode:Partition_mode.mode option

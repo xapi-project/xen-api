@@ -79,6 +79,11 @@ val next : left:'a list -> waits:string list -> next
 (** [Release] when no GPU [left] may be divided; else [Retry_for] the reasons of
     the GPUs that [waits] for another pass; else [Hold_left] *)
 
+val caught : string -> (string -> 'b) -> ('a -> 'b) -> 'a -> 'b
+(** [caught what fallback f x] is [f x]; an exception from it is logged, naming
+    [what], and answered with [fallback] of its text, so that a step that raised
+    is a step of unknown outcome and the GPU is read again after it *)
+
 val settle : cap:int -> attempts -> card:API.ref_PGPU -> verdict -> outcome
 (** The [cap]th transient pass in a row for a GPU is [Held], with an error
     logged; a pass that is not transient resets the count. [Stuck] is logged as

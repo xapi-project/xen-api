@@ -2975,6 +2975,14 @@ let set_mig_mode_on_gpu ~held:(_ : held) ~__context ~lock ~card ~enable =
   | Error message ->
       Gpu_partition_probe.(Mode_refused (Lock_refused message))
 
+(* [set_mig_mode_on_gpu] with gpumon kept off the GPU: the hold, then gpumon,
+   then the helper's GPU lock, which is the order of a VM start that does not
+   take the hold *)
+let set_mig_mode_gpumon_stopped ~held ~__context ~lock ~card ~enable =
+  Xapi_gpumon.with_gpumon_stopped ~timeout:!Xapi_globs.gpumon_stop_timeout
+    (fun () -> set_mig_mode_on_gpu ~held ~__context ~lock ~card ~enable
+  )
+
 let gpu_uuids ~__context gpus =
   String.concat ", "
     (List.map (fun self -> Db.PGPU.get_uuid ~__context ~self) gpus)
@@ -3005,10 +3013,7 @@ let drain_gpu ~held ~__context ~lock ~card =
         ~start:placement.start
     )
     ~mode_off:(fun () ->
-      Xapi_gpumon.with_gpumon_stopped ~timeout:!Xapi_globs.gpumon_stop_timeout
-        (fun () ->
-          set_mig_mode_on_gpu ~held ~__context ~lock ~card ~enable:false
-      )
+      set_mig_mode_gpumon_stopped ~held ~__context ~lock ~card ~enable:false
     )
     ~record:(Xapi_gpu_drain.record ~__context ~card)
 
@@ -3412,6 +3417,109 @@ let apply_gpu_partitioning ~__context ~host =
       ()
   | Retried cause ->
       raise_not_applied ~self:host cause
+
+(* The stored requests and what they are applied: the pair says a change is
+   owed while its two numbers differ *)
+let store_partition_mode_intent ~__context ~pgpu value =
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value ;
+  Db.PGPU.set_partition_requested ~__context ~self:pgpu
+    ~value:(Int64.succ (Db.PGPU.get_partition_requested ~__context ~self:pgpu))
+
+(* The call that sent the request is not the newest to name the GPU *)
+let refuse_superseded ~pgpu =
+  raise
+    Api_errors.(
+      Server_error
+        ( gpu_partition_request_refused
+        , [
+            Ref.string_of pgpu
+          ; "superseded"
+          ; "a newer request names this GPU, which that request carries out"
+          ]
+        )
+    )
+
+(* The converge of one GPU toward turning its MIG mode on, under the hold.
+   What it could not do is written for a later converge to finish *)
+let converge_partition_mode ~held ~__context ~host ~pgpu =
+  let module C = Xapi_gpu_converge in
+  let lock = Xapi_pgpu.gpu_lock in
+  let gate () =
+    C.Gate.make
+      ~wanted:
+        (Result.map_error Gpu.Host_partitioning.token
+           (gpu_partitioning_wanted ~__context ~self:host)
+        )
+      ~status:(Db.Host.get_gpu_partitioning_status ~__context ~self:host)
+      ~bound_to_nvidia:
+        (List.mem_assoc pgpu
+           (Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
+        )
+  in
+  let mode_on () =
+    set_mig_mode_gpumon_stopped ~held ~__context ~lock ~card:pgpu ~enable:true
+  in
+  let answer =
+    C.converge_card ~gate
+      ~occupied:(fun () -> Xapi_gpu_drain.card_occupied ~__context ~card:pgpu)
+      ~observe:(fun () -> read_gpu ~held ~__context ~lock ~card:pgpu)
+      ~mode_on
+      ~record:(Xapi_gpu_drain.record ~__context ~card:pgpu)
+  in
+  C.record_answer ~__context ~pgpu answer ;
+  match answer with
+  | C.Done ->
+      ()
+  | C.Owed owed ->
+      info "%s: GPU %s: the request is stored and its change is owed: %s"
+        __FUNCTION__ (Ref.string_of pgpu) (C.describe_owed owed)
+  | C.Failed failure ->
+      C.raise_failure ~card:pgpu ~host failure
+
+(* Stores the request if [fence] still names the newest call, then carries it
+   out, all under the hold *)
+let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
+  let under_hold held =
+    if
+      not
+        (String.equal
+           (Db.PGPU.get_partition_last_write ~__context ~self:pgpu)
+           fence
+        )
+    then
+      refuse_superseded ~pgpu ;
+    store_partition_mode_intent ~__context ~pgpu value ;
+    let has_rows () =
+      match Db.PGPU.get_partitions ~__context ~self:pgpu with
+      | [] ->
+          false
+      | _ :: _ ->
+          true
+    in
+    match Xapi_gpu_converge.resolve ~has_rows value with
+    | `enabled ->
+        converge_partition_mode ~held ~__context ~host ~pgpu
+    | `inherited | `disabled | `adopted | `not_checked | `delegated ->
+        debug "%s: GPU %s: nothing to apply for request %s" __FUNCTION__
+          (Db.PGPU.get_uuid ~__context ~self:pgpu)
+          (API.partition_mode_intent_to_string value)
+  in
+  match with_gpu_partitioning_hold under_hold with
+  | `Ran ->
+      ()
+  | `Busy ->
+      raise
+        Api_errors.(
+          Server_error
+            ( other_operation_in_progress
+            , [
+                "PGPU"
+              ; Ref.string_of pgpu
+              ; apply_operation_type
+              ; Ref.string_of Ref.null
+              ]
+            )
+        )
 
 (* The file is written first, so that the setting holds even if applying it
    now fails. In emergency mode, or before xapi's start step has run, which

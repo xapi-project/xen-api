@@ -63,6 +63,25 @@ val assert_gpu_partitioning_can_be_enabled : __context:Context.t -> unit
 (** Raises NOT_SUPPORTED_DURING_UPGRADE while a rolling pool upgrade is marked
     or the hosts' versions differ *)
 
+val assert_gpu_partitioning_can_be_turned_on : __context:Context.t -> unit
+(** What every call that turns GPU partitioning on checks first. Raises
+    FEATURE_RESTRICTED without a pool license that includes GPU features,
+    NOT_SUPPORTED_DURING_UPGRADE as {!assert_gpu_partitioning_can_be_enabled}
+    does, then GPU_PARTITIONING_STATUS_NOT_REPORTED naming the hosts that have
+    not reported their GPU partitioning status *)
+
+val set_partition_mode_intent :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> value:API.partition_mode_intent
+  -> unit
+(** Raises VALUE_NOT_SUPPORTED for a value this release does not accept,
+    GPU_PARTITION_REQUEST_REFUSED with the reason [not_divisible] for a GPU
+    whose partition_mode is [`not_supported], and the errors of
+    {!assert_gpu_partitioning_can_be_turned_on}. Then it writes a new
+    fence into the GPU's partition_last_write and calls the GPU's host to store
+    the value, naming the GPU, the value and the fence *)
+
 val add_enabled_VGPU_types :
   __context:Context.t -> self:API.ref_PGPU -> value:API.ref_VGPU_type -> unit
 (** Enable one of the VGPU types supported by the PGPU. *)
@@ -142,6 +161,12 @@ val update_partition_mode :
   -> self:API.ref_PGPU
   -> Gpu.Partition_mode.mode option list
   -> unit
+
+val set_possibly_enabled_or :
+  __context:Context.t -> otherwise:API.partition_mode -> API.ref_PGPU -> unit
+(** Sets the partition_mode of a GPU whose division is not known now:
+    [`possibly_enabled] over evidence that it may still be divided, else
+    [otherwise] *)
 
 val partitioning_ended : __context:Context.t -> host:API.ref_host -> unit
 (** Partitioning is not in use on [host] now: its GPUs read [`not_in_use],

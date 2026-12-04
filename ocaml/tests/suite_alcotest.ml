@@ -16,6 +16,7 @@ let () =
      ; ("Test_at_least_once_more", Test_at_least_once_more.test)
      ; ("Test_gpu_partition_helper", Test_gpu_partition_helper.test)
      ; ("Test_gpu_drain", Test_gpu_drain.test)
+     ; ("Test_gpu_converge", Test_gpu_converge.test)
      ; ("Test_gpu_partition_reconcile", Test_gpu_partition_reconcile.test)
      ; ("Test_host_helpers", Test_host_helpers.test)
      ; ("Test_sr_update_vdis", Test_sr_update_vdis.test)

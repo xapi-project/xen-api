@@ -533,6 +533,19 @@ val sync_gpu_partitioning : __context:Context.t -> unit
 val apply_gpu_partitioning : __context:Context.t -> host:API.ref_host -> unit
 (** The coordinator's call to each host after the pool's setting is stored *)
 
+val apply_partition_mode_intent :
+     __context:Context.t
+  -> host:API.ref_host
+  -> pgpu:API.ref_PGPU
+  -> value:API.partition_mode_intent
+  -> fence:string
+  -> unit
+(** Stores a request on one of the host's GPUs and carries it out, if [fence]
+    still names the newest call; otherwise raises GPU_PARTITION_REQUEST_REFUSED
+    with the reason [superseded]. The request is stored; if the GPU cannot be
+    changed now (a VM uses it, its VFs are down, or the host cannot change it),
+    the change is made at a later call that names the GPU *)
+
 val emergency_disable_gpu_partitioning : __context:Context.t -> unit
 (** Writes the host's own setting that forces GPU partitioning off, then
     applies it, except in emergency mode or before xapi's start step has
