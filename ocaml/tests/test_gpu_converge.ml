@@ -344,4 +344,188 @@ let host =
       `Quick a_request_on_a_host_that_cannot_change_the_gpu_stays_owed
   ]
 
-let test = converges @ gates @ resolves @ answers @ retries @ host
+(* PGPU.scan's card runs: [converge] stands in for the converge of one GPU *)
+let scan_setup () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  (__context, host)
+
+let card ~__context ~host ?(driver_name = "nvidia") ?(rows = false) ~pci_id () =
+  let pCI =
+    Test_common.make_pci ~__context ~host ~vendor_id:"10de" ~driver_name ~pci_id
+      ()
+  in
+  let pgpu = Test_common.make_pgpu ~__context ~pCI ~host () in
+  if rows then ignore (Test_common.make_gpu_partition ~__context ~pGPU:pgpu ()) ;
+  pgpu
+
+let scan_cards ?(timeout = Mtime.Span.(5 * s)) ~__context ~host converge =
+  let converged = ref [] in
+  let converge ~held:_ ~pgpu =
+    converged := pgpu :: !converged ;
+    converge pgpu
+  in
+  let answer =
+    match Xapi_host.scan_cards ~__context ~host ~timeout ~converge with
+    | () ->
+        None
+    | exception e ->
+        Some e
+  in
+  (List.rev !converged, answer)
+
+let refs = Alcotest.list (Alcotest_comparators.ref ())
+
+let the_scan_converges_an_inherited_gpu_that_has_partition_rows () =
+  let __context, host = scan_setup () in
+  let pgpu = card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" () in
+  let converged, answer = scan_cards ~__context ~host ignore in
+  Alcotest.check refs "converged" [pgpu] converged ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+let the_scan_leaves_an_inherited_gpu_without_partition_rows_alone () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) = card ~__context ~host ~pci_id:"0000:01:00.0" () in
+  let converged, answer = scan_cards ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+let the_scan_skips_a_gpu_not_bound_to_nvidia () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~driver_name:"vfio-pci" ~rows:true
+      ~pci_id:"0000:01:00.0" ()
+  in
+  let converged, answer = scan_cards ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+let a_card_run_failure error = Api_errors.(Server_error (error, ["reason"]))
+
+let is_ref a b = Int.equal (Ref.compare a b) 0
+
+(* The answer must be this server error, compared by code and parameters *)
+let check_server_error msg ~code ~params answer =
+  match answer with
+  | Some (Api_errors.Server_error (got_code, got_params)) ->
+      Alcotest.(check string) (msg ^ ": code") code got_code ;
+      Alcotest.(check (list string)) (msg ^ ": parameters") params got_params
+  | Some e ->
+      Alcotest.failf "%s: another exception: %s" msg (Printexc.to_string e)
+  | None ->
+      Alcotest.failf "%s: no exception" msg
+
+let the_scan_answers_its_card_runs_error () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  let failure = a_card_run_failure Api_errors.operation_not_allowed in
+  let _, answer = scan_cards ~__context ~host (fun _ -> raise failure) in
+  check_server_error "the card run's error"
+    ~code:Api_errors.operation_not_allowed ~params:["reason"] answer
+
+let every_card_runs_before_the_scan_raises_the_first_failure () =
+  let __context, host = scan_setup () in
+  let cards =
+    List.map
+      (fun pci_id -> card ~__context ~host ~rows:true ~pci_id ())
+      ["0000:01:00.0"; "0000:02:00.0"; "0000:03:00.0"]
+  in
+  let failing = List.filteri (fun i _ -> i <> 1) cards in
+  let is_failing pgpu = List.exists (is_ref pgpu) failing in
+  let failure pgpu =
+    Api_errors.(Server_error (operation_not_allowed, [Ref.string_of pgpu]))
+  in
+  let converge pgpu = if is_failing pgpu then raise (failure pgpu) in
+  let converged, answer = scan_cards ~__context ~host converge in
+  Alcotest.check refs "every card ran"
+    (List.sort Ref.compare cards)
+    (List.sort Ref.compare converged) ;
+  let first = List.find is_failing converged in
+  check_server_error "the first failure is raised"
+    ~code:Api_errors.operation_not_allowed
+    ~params:[Ref.string_of first]
+    answer
+
+let the_scan_answers_other_operation_in_progress_naming_the_host_when_the_hold_stays_busy
+    () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  let converged, answer =
+    Xapi_stdext_threads.Threadext.Mutex.execute Xapi_host.gpu_partitioning_m
+      (fun () ->
+        scan_cards ~timeout:Mtime.Span.(20 * ms) ~__context ~host ignore
+    )
+  in
+  Alcotest.check refs "nothing ran" [] converged ;
+  check_server_error "busy, naming the host"
+    ~code:Api_errors.other_operation_in_progress
+    ~params:
+      [
+        "host"
+      ; Ref.string_of host
+      ; Xapi_gpu_partition.apply_operation_type
+        ^ ", failed: the host's own evaluation of GPU requests held the GPUs; \
+           try again"
+      ; Ref.string_of Ref.null
+      ]
+    answer
+
+let the_scan_waits_for_a_busy_hold_no_longer_than_its_time_left () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  let limit = Clock.Timer.start ~duration:Mtime.Span.(5 * s) in
+  let converged, answer =
+    Xapi_stdext_threads.Threadext.Mutex.execute Xapi_host.gpu_partitioning_m
+      (fun () ->
+        scan_cards ~timeout:Mtime.Span.(20 * ms) ~__context ~host ignore
+    )
+  in
+  Alcotest.check refs "nothing ran" [] converged ;
+  check_server_error "busy, naming the host"
+    ~code:Api_errors.other_operation_in_progress
+    ~params:
+      [
+        "host"
+      ; Ref.string_of host
+      ; Xapi_gpu_partition.apply_operation_type
+        ^ ", failed: the host's own evaluation of GPU requests held the GPUs; \
+           try again"
+      ; Ref.string_of Ref.null
+      ]
+    answer ;
+  Alcotest.(check bool)
+    "the wait ended within 5 s" false
+    (Clock.Timer.has_expired limit)
+
+let scan =
+  [
+    Alcotest.test_case
+      "the scan converges an inherited GPU that has partition rows" `Quick
+      the_scan_converges_an_inherited_gpu_that_has_partition_rows
+  ; Alcotest.test_case
+      "the scan leaves an inherited GPU without partition rows alone" `Quick
+      the_scan_leaves_an_inherited_gpu_without_partition_rows_alone
+  ; Alcotest.test_case "the scan skips a GPU not bound to nvidia" `Quick
+      the_scan_skips_a_gpu_not_bound_to_nvidia
+  ; Alcotest.test_case "the scan answers its card run's error" `Quick
+      the_scan_answers_its_card_runs_error
+  ; Alcotest.test_case
+      "every card runs before the scan raises the first failure" `Quick
+      every_card_runs_before_the_scan_raises_the_first_failure
+  ; Alcotest.test_case
+      "the scan answers OTHER_OPERATION_IN_PROGRESS naming the host when the \
+       hold stays busy"
+      `Quick
+      the_scan_answers_other_operation_in_progress_naming_the_host_when_the_hold_stays_busy
+  ; Alcotest.test_case
+      "the scan waits for a busy hold no longer than its time left" `Quick
+      the_scan_waits_for_a_busy_hold_no_longer_than_its_time_left
+  ]
+
+let test = converges @ gates @ resolves @ answers @ retries @ host @ scan
