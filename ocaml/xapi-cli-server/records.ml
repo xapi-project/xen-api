@@ -4568,6 +4568,16 @@ let pgpu_record rpc session_id pgpu =
             Record_util.partition_mode_to_string (x ()).API.pGPU_partition_mode
           )
           ()
+      ; make_field ~name:"partition-mode-intent"
+          ~get:(fun () ->
+            Record_util.partition_mode_intent_to_string
+              (x ()).API.pGPU_partition_mode_intent
+          )
+          ~set:(fun v ->
+            Client.PGPU.set_partition_mode_intent ~rpc ~session_id ~self:!_ref
+              ~value:(Record_util.partition_mode_intent_of_string v)
+          )
+          ()
       ]
   }
 

@@ -52,6 +52,39 @@ type refusal =
 
 let string_of_refusal = show_refusal
 
+let reason_of_refusal = function
+  | No_sriov ->
+      "no_sriov"
+  | Mode_unreadable ->
+      "mode_unreadable"
+  | Not_divisible ->
+      "not_divisible"
+  | Mode_pending ->
+      "mode_pending"
+  | Partitions_without_vfs ->
+      "partitions_without_vfs"
+  | Partitions_unreadable ->
+      "partitions_unreadable"
+  | Contradiction ->
+      "contradiction"
+
+let message_of_refusal = function
+  | No_sriov ->
+      "the GPU does not support SR-IOV"
+  | Mode_unreadable ->
+      "the GPU's partition mode could not be read"
+  | Not_divisible ->
+      "the GPU cannot be divided"
+  | Mode_pending ->
+      "the partition mode changes at the GPU's next reset; reset it first"
+  | Partitions_without_vfs ->
+      "the GPU shows partitions while its VFs are disabled"
+  | Partitions_unreadable ->
+      "the GPU's partitions could not be read; try again"
+  | Contradiction ->
+      "two reads of the GPU disagree (for example its VF count changed between \
+       them); try again"
+
 (* Partitions exist only on a divided GPU, so an undivided GPU has none, read
    or not; a divided GPU that has partitions and no VFs holds them: they can
    be destroyed, and nothing else is planned until it is observed again *)

@@ -145,6 +145,48 @@ let transcripts =
       ~vfs:(Some 0) ~mode:(Some Enabled) Present ["destroy 1"]
   ]
 
+let reason name refusal expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string) "reason" expected (reason_of_refusal refusal)
+
+let message name refusal expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string) "message" expected (message_of_refusal refusal)
+
+let refusal_texts =
+  [
+    reason "reason_of_refusal of No_sriov" No_sriov "no_sriov"
+  ; reason "reason_of_refusal of Mode_unreadable" Mode_unreadable
+      "mode_unreadable"
+  ; reason "reason_of_refusal of Not_divisible" Not_divisible "not_divisible"
+  ; reason "reason_of_refusal of Mode_pending" Mode_pending "mode_pending"
+  ; reason "reason_of_refusal of Partitions_without_vfs" Partitions_without_vfs
+      "partitions_without_vfs"
+  ; reason "reason_of_refusal of Partitions_unreadable" Partitions_unreadable
+      "partitions_unreadable"
+  ; reason "reason_of_refusal of Contradiction" Contradiction "contradiction"
+  ; message "message_of_refusal of No_sriov" No_sriov
+      "the GPU does not support SR-IOV"
+  ; message "message_of_refusal of Mode_unreadable" Mode_unreadable
+      "the GPU's partition mode could not be read"
+  ; message "message_of_refusal of Not_divisible" Not_divisible
+      "the GPU cannot be divided"
+  ; message "message_of_refusal of Mode_pending" Mode_pending
+      "the partition mode changes at the GPU's next reset; reset it first"
+  ; message "message_of_refusal of Partitions_without_vfs"
+      Partitions_without_vfs
+      "the GPU shows partitions while its VFs are disabled"
+  ; message "message_of_refusal of Partitions_unreadable" Partitions_unreadable
+      "the GPU's partitions could not be read; try again"
+  ; message "message_of_refusal of Contradiction" Contradiction
+      "two reads of the GPU disagree (for example its VF count changed between \
+       them); try again"
+  ]
+
 let () =
   Alcotest.run "gpu_partition_order"
-    [("observe", observing); ("steps", transcripts)]
+    [
+      ("observe", observing)
+    ; ("steps", transcripts)
+    ; ("refusal texts", refusal_texts)
+    ]

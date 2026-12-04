@@ -106,6 +106,14 @@ type ('c, 'd) observation = {
       result
 }
 
+val card_not_read : string
+(** The reason of GPU_PARTITION_HELPER_UNAVAILABLE for a GPU that could not be
+    read *)
+
+val cards_bound_to_nvidia :
+  __context:Context.t -> host:API.ref_host -> (API.ref_PGPU * API.pCI_t) list
+(** The host's NVIDIA GPUs whose PCI device is bound to the nvidia driver *)
+
 val record_probe :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
 (** Writes the GPU's partition_mode and its partition rows from what was read;
@@ -132,13 +140,3 @@ val run_steps :
 (** Runs [exec] on each step of the plan's order, and stops at the first one
     that fails: [Error] with that step and the failure. The steps after it do
     not run. *)
-
-val order_refusal_reason : Gpu.Gpu_partition_order.refusal -> string
-(** The snake-case name of a refusal of the order, as the reason of
-    [GPU_PARTITION_REQUEST_REFUSED]: [no_sriov], [mode_unreadable],
-    [not_divisible], [mode_pending], [partitions_without_vfs],
-    [partitions_unreadable] or [contradiction] *)
-
-val order_refusal_message : Gpu.Gpu_partition_order.refusal -> string
-(** A sentence that tells an administrator what the refusal of the order
-    means, and what to do when there is something to do *)

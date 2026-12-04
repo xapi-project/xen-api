@@ -228,7 +228,7 @@ type 'c seen =
    observation contradicts itself or cannot tell whether it has partitions *)
 let seen_of row = function
   | Error message ->
-      Not_read ("card_not_read", message)
+      Not_read (Gpu_partition_helper.card_not_read, message)
   | Ok {Gpu_partition_helper.reply= {probe; _}; state} -> (
     match probe with
     | Gpu_partition_probe.Unreadable {reason; _} ->
@@ -249,7 +249,10 @@ let seen_of row = function
             | Partitions_without_vfs ) ->
             Off_card probe
         | Error (Contradiction | Partitions_unreadable) ->
-            Not_read ("card_not_read", "the GPU's reads contradict each other")
+            Not_read
+              ( Gpu_partition_helper.card_not_read
+              , "the GPU's reads contradict each other"
+              )
       )
     )
   )
@@ -370,8 +373,8 @@ let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write =
     refuse Api_errors.gpu_partition_request_refused
       [
         Ref.string_of card
-      ; Gpu_partition_helper.order_refusal_reason refusal
-      ; Gpu_partition_helper.order_refusal_message refusal
+      ; Order.reason_of_refusal refusal
+      ; Order.message_of_refusal refusal
       ]
   in
   match seen () with

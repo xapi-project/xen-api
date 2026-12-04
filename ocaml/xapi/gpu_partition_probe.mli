@@ -163,6 +163,10 @@ val check_write_verb : run_result -> (unit, refusal) result
     supported, and the NVIDIA driver is 595.80 or later. A reply that does not
     say so is a refusal *)
 
+val driver_floor_text : string
+(** The lowest driver version that the commands that change the card are allowed
+    under, as dotted text *)
+
 val mode_command : string
 (** The name under which the helper lists the MIG mode command *)
 

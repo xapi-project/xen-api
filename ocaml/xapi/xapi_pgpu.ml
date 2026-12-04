@@ -104,6 +104,8 @@ let create ~__context ~pCI ~gPU_group ~host ~other_config ~supported_VGPU_types
   in
   Db.PGPU.create ~__context ~ref:pgpu ~uuid ~pCI ~gPU_group ~host ~other_config
     ~size ~supported_VGPU_max_capacities ~dom0_access ~is_system_display_device
+    ~partition_mode_intent:`inherited ~partition_requested:0L
+    ~partition_applied:0L ~partition_last_write:""
     ~compatibility_metadata:
       (maybe_fetch_compatibility_metadata ~__context ~pgpu_pci:pCI)
     ~partition_mode:`not_in_use ~supported_partition_profiles:[]
@@ -347,6 +349,101 @@ let assert_gpu_partitioning_can_be_enabled ~__context =
       |> String.concat "; "
       ) ;
     raise Api_errors.(Server_error (not_supported_during_upgrade, []))
+  )
+
+let assert_every_host_reported_gpu_partitioning ~__context =
+  let not_reported self =
+    match Db.Host.get_gpu_partitioning_status ~__context ~self with
+    | `not_reported ->
+        Some (Ref.string_of self)
+    | `inactive | `entering | `active | `leaving ->
+        None
+  in
+  match List.filter_map not_reported (Db.Host.get_all ~__context) with
+  | [] ->
+      ()
+  | hosts ->
+      raise
+        Api_errors.(Server_error (gpu_partitioning_status_not_reported, hosts))
+
+(* What every call that turns GPU partitioning on checks first *)
+let assert_gpu_partitioning_can_be_turned_on ~__context =
+  if not (Pool_features.is_enabled ~__context Features.GPU) then
+    raise Api_errors.(Server_error (feature_restricted, [])) ;
+  assert_gpu_partitioning_can_be_enabled ~__context ;
+  assert_every_host_reported_gpu_partitioning ~__context
+
+(* A call sets one request at a time, and only the ones that a later commit
+   builds the convergence for are accepted *)
+let assert_partition_mode_intent_accepted ~value =
+  let refuse reason =
+    raise
+      Api_errors.(
+        Server_error
+          ( value_not_supported
+          , [
+              "partition_mode_intent"
+            ; API.partition_mode_intent_to_string value
+            ; reason
+            ]
+          )
+      )
+  in
+  match value with
+  | `enabled ->
+      ()
+  | `inherited | `disabled | `adopted ->
+      refuse "this release does not accept it yet"
+  | `not_checked | `delegated ->
+      refuse "no call sets it"
+
+(* The request can never be reached on a GPU that cannot be divided, and the
+   refusal says what the host's refusal of the same GPU says *)
+let assert_card_can_be_divided ~__context ~self =
+  match Db.PGPU.get_partition_mode ~__context ~self with
+  | `not_supported ->
+      let refusal = Gpu.Gpu_partition_order.Not_divisible in
+      raise
+        Api_errors.(
+          Server_error
+            ( gpu_partition_request_refused
+            , [
+                Ref.string_of self
+              ; Gpu.Gpu_partition_order.reason_of_refusal refusal
+              ; Gpu.Gpu_partition_order.message_of_refusal refusal
+              ]
+            )
+        )
+  | `disabled
+  | `enable_on_reboot
+  | `enabled
+  | `disable_on_reboot
+  | `unknown
+  | `not_checked
+  | `not_in_use
+  | `possibly_enabled ->
+      ()
+
+(* The request is stored on the GPU's host, which is told the fence: the
+   newest call that names a GPU is the one that stores. Calls that arrive
+   together are ordered by their writes of the fence *)
+let set_partition_mode_intent ~__context ~self ~value =
+  assert_partition_mode_intent_accepted ~value ;
+  assert_gpu_partitioning_can_be_turned_on ~__context ;
+  assert_card_can_be_divided ~__context ~self ;
+  let fence = Uuidx.(to_string (make ())) in
+  debug "%s: GPU %s: request %s, fence %s" __FUNCTION__
+    (Db.PGPU.get_uuid ~__context ~self)
+    (API.partition_mode_intent_to_string value)
+    fence ;
+  Db.PGPU.set_partition_last_write ~__context ~self ~value:fence ;
+  let host = Db.PGPU.get_host ~__context ~self in
+  (* The caller's task is not linked to the host's: the host's step is bounded
+     by the hold it waits for, and the retry that a failed step queues covers a
+     call that is lost on the way *)
+  Helpers.call_api_functions ~__context (fun rpc session_id ->
+      Client.Client.Host.apply_partition_mode_intent ~rpc ~session_id ~host
+        ~pgpu:self ~value ~fence
   )
 
 (* One sync of this host's GPU records at a time. Taken before pgpu_m (the
