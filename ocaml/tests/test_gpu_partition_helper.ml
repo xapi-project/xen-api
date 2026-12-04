@@ -1892,3 +1892,11 @@ let running =
 
 let test =
   starting_up @ decoding @ asking @ answering @ observing @ writing @ running
+
+(* [scope] is the write scope for [f] only *)
+let with_write_scope scope f =
+  let before = !Xapi_globs.gpu_partitioning_write_scope in
+  Xapi_globs.gpu_partitioning_write_scope := scope ;
+  Fun.protect
+    ~finally:(fun () -> Xapi_globs.gpu_partitioning_write_scope := before)
+    f
