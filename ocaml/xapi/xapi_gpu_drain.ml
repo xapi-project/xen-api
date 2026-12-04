@@ -19,7 +19,14 @@ module Probe = Gpu_partition_probe
 
 type instance = Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
 
-type verdict = Drained | Occupied | Transient of string | Stuck of string
+type verdict =
+  | Drained
+  | Occupied
+  | Transient of string
+  | Stuck of string
+  | Declined of Probe.refusal
+  | Partly_done of string
+  | Reset_pending of string
 
 (* Why a step of the drain did not do its work *)
 type stopped =
@@ -34,24 +41,24 @@ type stopped =
 (* A lock that was busy, a card in use, and a card that is not the one the
    plan came from are gone by a later observation; the rest are not *)
 let refusal_verdict refusal =
-  let text = Probe.refusal_message refusal in
   match refusal with
   | Probe.In_use _ | Probe.Lock_refused _ | Probe.Expect_mismatch _ ->
-      Transient text
+      Transient (Probe.refusal_message refusal)
   | Probe.No_write_verb | Probe.Driver_too_old _ | Probe.Helper_refused _ ->
-      Stuck text
+      Declined refusal
 
 let verdict_of_stopped = function
   | Destroy_refused refusal | Mode_declined refusal ->
       refusal_verdict refusal
   | Destroy_partly message ->
-      Stuck ("the destroy is partly done: " ^ message)
+      Partly_done ("the destroy is partly done: " ^ message)
   | Destroy_unknown message ->
       Transient ("the destroy's outcome is not known: " ^ message)
   | Mode_has_instances message ->
       Stuck ("GPU instances that were not recorded are on the card: " ^ message)
   | Mode_late message ->
-      Transient ("the mode change is pending and needs a GPU reset: " ^ message)
+      Reset_pending
+        ("the mode change is pending and needs a GPU reset: " ^ message)
   | Mode_unknown_outcome message ->
       Transient ("the mode change's outcome is not known: " ^ message)
 
@@ -241,11 +248,16 @@ let settle ~cap attempts ~card verdict =
       D.info "%s: GPU %s is used by a VGPU, so it is not drained" __FUNCTION__
         name ;
       Held "a VGPU uses it"
-  | Stuck why ->
+  | Stuck why | Partly_done why ->
       reset () ;
       D.error "%s: GPU %s is not drained: %s" __FUNCTION__ name why ;
       Held why
-  | Transient why ->
+  | Declined refusal ->
+      let why = Probe.refusal_message refusal in
+      reset () ;
+      D.error "%s: GPU %s is not drained: %s" __FUNCTION__ name why ;
+      Held why
+  | Transient why | Reset_pending why ->
       let passes =
         1 + Option.value ~default:0 (Hashtbl.find_opt attempts card)
       in

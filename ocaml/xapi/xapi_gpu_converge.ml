@@ -150,6 +150,9 @@ type owed =
   | Vfs_not_up
   | Gate_closed of Gate.closed
   | Reset_needed of string
+  | Reset_needed_off of string
+      (** the mode is set to turn off at the GPU's next reset; the drain's read
+          has recorded it, so the converge writes nothing *)
   | Driver_too_old of string
       (** the host's driver is below the floor, and the card is as it was *)
 
@@ -159,6 +162,12 @@ type failure =
   | Step_declined of Probe.refusal
   | Incomplete of {message: string; read: bool}
       (** the GPU could not be read after the step when [read] is false *)
+  | Drain_unsettled of string
+      (** the drain did not finish; the next scan or call that names the GPU runs
+          it again *)
+  | Drain_stuck of string  (** the drain stopped, and a person must act *)
+  | Drain_partly of string
+      (** a destroy did only part of its work; asking again retries it *)
 
 type answer = Done | Owed of owed | Failed of failure
 
@@ -244,6 +253,34 @@ let converge_card ~gate ~occupied ~observe ~mode_on ~record =
       )
     )
 
+(* What a drain's verdict is, as an answer of the converge *)
+let answer_of_drain : Xapi_gpu_drain.verdict -> answer = function
+  | Xapi_gpu_drain.Drained ->
+      Done
+  | Xapi_gpu_drain.Occupied ->
+      Owed Occupied
+  | Xapi_gpu_drain.Transient message ->
+      Failed (Drain_unsettled message)
+  | Xapi_gpu_drain.Stuck message ->
+      Failed (Drain_stuck message)
+  | Xapi_gpu_drain.Declined (Probe.Driver_too_old version) ->
+      Owed (Driver_too_old version)
+  | Xapi_gpu_drain.Declined refusal ->
+      Failed (Step_declined refusal)
+  | Xapi_gpu_drain.Partly_done message ->
+      Failed (Drain_partly message)
+  | Xapi_gpu_drain.Reset_pending message ->
+      Owed (Reset_needed_off message)
+
+(* Takes the GPU back to undivided when it is free: the drain does the work,
+   and the gate decides whether it may run *)
+let turn_off_card ~gate ~drain =
+  match gate () with
+  | Error closed ->
+      Owed (Gate_closed closed)
+  | Ok (_ : Gate.t) ->
+      answer_of_drain (drain ())
+
 let describe_owed = function
   | Occupied ->
       "a VM uses the GPU"
@@ -253,6 +290,8 @@ let describe_owed = function
       Gate.describe closed
   | Reset_needed message ->
       "the mode changes at the GPU's next reset: " ^ message
+  | Reset_needed_off message ->
+      "the mode turns off at the GPU's next reset: " ^ message
   | Driver_too_old version ->
       Printf.sprintf
         "the host driver%s is too old to change the GPU's mode: upgrade the \
@@ -305,6 +344,15 @@ let raise_failure ~card ~host failure =
         ; "the outcome of turning the GPU's MIG mode on is not known: "
           ^ message
         ]
+  | Drain_unsettled message ->
+      refuse Api_errors.gpu_partition_operation_incomplete
+        [card; "drain_unsettled"; "the GPU is not yet undivided: " ^ message]
+  | Drain_partly message ->
+      refuse Api_errors.gpu_partition_operation_incomplete
+        [card; "drain_partly_done"; "the GPU is not undivided: " ^ message]
+  | Drain_stuck message ->
+      refuse Api_errors.gpu_partition_request_refused
+        [card; "drain_stuck"; "the GPU is not undivided: " ^ message]
 
 (* Writes what the converge learnt about the card, for a later converge to
    finish: the request's count on success, a mode that waits for a reset, or
@@ -318,13 +366,18 @@ let record_answer ~__context ~pgpu ~retry = function
         ~value:(Db.PGPU.get_partition_requested ~__context ~self:pgpu)
   | Owed (Reset_needed _) ->
       Db.PGPU.set_partition_mode ~__context ~self:pgpu ~value:`enable_on_reboot
-  | Owed (Occupied | Vfs_not_up | Gate_closed _ | Driver_too_old _) ->
+  | Owed
+      ( Occupied
+      | Vfs_not_up
+      | Gate_closed _
+      | Driver_too_old _
+      | Reset_needed_off _ ) ->
       ()
   | Failed (Incomplete {read= false; _}) ->
       Xapi_pgpu.set_possibly_enabled_or ~__context ~otherwise:`possibly_enabled
         pgpu ;
       retry ()
-  | Failed (Incomplete {read= true; _} | Not_read _) ->
+  | Failed (Incomplete {read= true; _} | Not_read _ | Drain_unsettled _) ->
       retry ()
-  | Failed (Refused _ | Step_declined _) ->
+  | Failed (Refused _ | Step_declined _ | Drain_stuck _ | Drain_partly _) ->
       ()

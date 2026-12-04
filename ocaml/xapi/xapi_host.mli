@@ -542,9 +542,11 @@ val apply_partition_mode_intent :
   -> unit
 (** Stores a request on one of the host's GPUs and carries it out, if [fence]
     still names the newest call; otherwise raises GPU_PARTITION_REQUEST_REFUSED
-    with the reason [superseded]. The request is stored; if the GPU cannot be
-    changed now (a VM uses it, its VFs are down, or the host cannot change it),
-    the change is made at a later call that names the GPU *)
+    with the reason [superseded]. The request is stored: [enabled] turns the
+    GPU's MIG mode on, and [disabled] takes the GPU back to undivided, keeping
+    its partition rows. If the GPU cannot be changed now (a VM uses it, its VFs
+    are down, or the host cannot change it), the change is made at a later
+    call that names the GPU, or at the next scan *)
 
 val emergency_disable_gpu_partitioning : __context:Context.t -> unit
 (** Writes the host's own setting that forces GPU partitioning off, then
@@ -762,15 +764,18 @@ val scan_cards :
   -> host:API.ref_host
   -> timeout:Mtime.Span.t
   -> converge:(held:held -> pgpu:API.ref_PGPU -> unit)
+  -> turn_off:(held:held -> pgpu:API.ref_PGPU -> unit)
   -> unit
 (** For each GPU of the host bound to the nvidia driver, runs [converge] when
-    the request stored on it resolves to turning the mode on, all under one
-    hold of the lock. Every GPU is run; the first failure is raised after the
-    last one ran. A GPU not bound to the driver is skipped, and nothing is
-    stored. Waits for the lock no longer than [timeout]; if the lock stays
-    busy, raises OTHER_OPERATION_IN_PROGRESS naming the host, with the reason
-    that the host's own evaluation of GPU requests held the GPUs, so that the
-    caller tries again. The lock is held
+    the request stored on it resolves to turning the mode on, and [turn_off]
+    when the request stored on it is [disabled] itself (an inherited request
+    that resolves to disabled is left alone), all under one hold of the lock.
+    Every GPU is run; the first failure is raised after the last one ran. A
+    GPU not bound to the driver is skipped, and nothing is stored. Waits for
+    the lock no longer than [timeout]; if the lock stays busy, raises
+    OTHER_OPERATION_IN_PROGRESS naming the host, with the reason that the
+    host's own evaluation of GPU requests held the GPUs, so that the caller
+    tries again. The lock is held
     for all the cards' converges, so the call can run longer than [timeout],
     which bounds only the wait for the lock. *)
 
