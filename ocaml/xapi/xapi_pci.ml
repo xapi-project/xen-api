@@ -128,17 +128,11 @@ let get_idle_vf_nums ~__context ~self =
 
 let update_pcis ~__context =
   let host = Helpers.get_localhost ~__context in
-  let existing =
-    List.filter_map
-      (fun pref ->
-        let prec = Db.PCI.get_record_internal ~__context ~self:pref in
-        if prec.Db_actions.pCI_host = host then
-          Some (pref, prec)
-        else
-          None
-      )
-      (Db.PCI.get_all ~__context)
-  in
+  (* Read only this host's PCI records, with a single database query. On a
+     pool member every database call is a round trip to the coordinator, so
+     reading every PCI record in the pool one by one costs one round trip per
+     record in the whole pool. *)
+  let existing = get_local_pcis_and_records ~__context in
   let open Xapi_pci_helpers in
   let strings_of_pci_property = function
     | None ->
