@@ -234,17 +234,16 @@ val destroy :
     - VMs use the row: [GPU_PARTITION_IN_USE_BY_VM];
     - it does not show the partition: the row is deleted, and the partitions
       of the read that this row kept from being recorded are recorded now;
-    - it shows the partition, and the observation allows removing it: [write]
-      runs. If it reports the partition removed or already gone, the row is
+    - it shows the partition, and the observation allows removing it (the GPU
+      is divided, or holds its partitions without VFs): [write] runs. If it reports the partition removed or already gone, the row is
       deleted, then the GPU is observed again and its partitions recorded,
       unless that read fails;
     - it shows the partition, and the observation does not allow removing it
       (no SR-IOV, a mode that cannot be read or is pending, a GPU that cannot
-      be divided, partitions without VFs, partitions that cannot be read, or
-      readings that disagree): [GPU_PARTITION_REQUEST_REFUSED] with the reason
-      [no_sriov], [mode_unreadable], [not_divisible], [mode_pending],
-      [partitions_without_vfs], [partitions_unreadable] or [contradiction], and
-      a message; the row stays;
+      be divided, partitions that cannot be read, or readings that disagree):
+      [GPU_PARTITION_REQUEST_REFUSED] with the reason [no_sriov],
+      [mode_unreadable], [not_divisible], [mode_pending],
+      [partitions_unreadable] or [contradiction], and a message; the row stays;
     - [write] refuses, having changed nothing: [GPU_PARTITION_REQUEST_REFUSED];
     - [write] removed part of the partition: [GPU_PARTITION_OPERATION_INCOMPLETE],
       and the row stays [destroying];
