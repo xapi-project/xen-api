@@ -1424,6 +1424,12 @@ module Partition_helper = struct
         | Ci_destroyed_gi_kept
         | Instances_present
         | Activation_pending
+        | No_vfs
+        | Placement_occupied
+        | Insufficient_resources
+        | Invalid_argument
+        | Ci_create_failed
+        | Rollback_failed
       [@@deriving rpcty]
 
       type t = known open_enum
@@ -1466,13 +1472,15 @@ module Partition_helper = struct
 
       let typ_of_nullable_error = typ_of_nullable typ_of_error
 
-      (* What the command did: to the instance it was asked to remove, or to the
+      (* What the command did: to the instance it was asked to remove, to the
          card's MIG mode (Set: the helper changed it, Already: it was at the
-         mode and nothing was called). A later minor version adds an outcome as
+         mode and nothing was called), or Created for the instances it was asked
+         to create. A later minor version adds an outcome as
          a new case; an older reader reads it as Unknown, and the rest of the
          reply still reads. *)
       module Outcome = struct
-        type known = Destroyed | Absent | Set | Already [@@deriving rpcty]
+        type known = Destroyed | Absent | Set | Already | Created
+        [@@deriving rpcty]
 
         type t = known open_enum
 
@@ -1488,12 +1496,29 @@ module Partition_helper = struct
 
       let typ_of_nullable_partition = typ_of_nullable typ_of_partition
 
+      (* An instance the create command made: a GPU instance with one compute
+         instance spanning it, by its profile and placement. The ids are for
+         logs only, as they change when the instance is created again. The
+         ci_id is null for a GPU instance that has no compute instance. *)
+      type created_instance = {
+          profile_id: integer
+        ; placement: Geometry.placement
+        ; gi_id: integer
+        ; ci_id: nullable_int
+      }
+      [@@deriving rpcty]
+
       (* The partition is the one read before the destroy, and null when the
-         outcome is that the instance was absent *)
+         outcome is that the instance was absent. The created list is the
+         instances this call made that are on the card when it replies, in the
+         order of the call's pairs: all of them on success, those that remain
+         after rollback_failed; left out otherwise. A reply without it still
+         reads. *)
       type report = {
           result: Outcome.t
         ; partition: nullable_partition
         ; mig_mode: Mig_mode.t option [@default None]
+        ; created: created_instance list option [@default None]
       }
       [@@deriving rpcty]
 
