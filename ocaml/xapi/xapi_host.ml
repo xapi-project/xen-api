@@ -3115,14 +3115,10 @@ let leave ~held:witness ~__context ~lock ~retry ~self ~reason ~status
           let waits =
             List.filter_map
               (fun card ->
-                drain_gpu ~held:witness ~__context ~lock ~card
-                |> Xapi_gpu_drain.settle ~cap:gpu_drain_attempt_cap
-                     gpu_drain_attempts ~card
-                |> function
-                | Xapi_gpu_drain.Wait why ->
-                    Some why
-                | Xapi_gpu_drain.Done | Xapi_gpu_drain.Held _ ->
-                    None
+                let verdict = drain_gpu ~held:witness ~__context ~lock ~card in
+                Xapi_gpu_drain.settle ~cap:gpu_drain_attempt_cap
+                  gpu_drain_attempts ~card verdict
+                |> Xapi_gpu_drain.leave_wait verdict
               )
               gpus
           in
@@ -3305,6 +3301,24 @@ and gpu_partitioning_evaluation =
 (* forced once, here, so that two threads never force it together *)
 let () = ignore (Lazy.force gpu_partitioning_evaluation)
 
+(* Asks for one more evaluation and gives its number. A request that cannot
+   start a thread is served with the next one, which the retry brings; the
+   failure is then raised again for the caller to see. *)
+let request_evaluation () =
+  try At_least_once_more.request (Lazy.force gpu_partitioning_evaluation)
+  with e -> Unixext.raise_with_preserved_backtrace e retry_gpu_lock_switch
+
+(* For callers that only want the evaluation to run soon: they return at once,
+   and a failure to ask is logged, since the retry is already scheduled *)
+let request_gpu_partitioning_evaluation () =
+  try ignore (request_evaluation ())
+  with e ->
+    warn "Requesting a GPU partitioning evaluation failed: %s"
+      (Printexc.to_string e)
+
+let () =
+  Xapi_gpu_partition.set_evaluation_waker request_gpu_partitioning_evaluation
+
 (* A test's own GPU lock and retry can be given; production passes the host's *)
 let sync_gpu_partitioning_on ~lock ~retry ~__context =
   with_lock gpu_partitioning_m @@ fun () ->
@@ -3330,12 +3344,7 @@ let raise_not_applied ~self cause =
 
 let apply_gpu_partitioning_within ~__context ~timeout =
   let evaluation = Lazy.force gpu_partitioning_evaluation in
-  (* a request that cannot start a thread is served with the next one, which
-     the retry brings *)
-  let n =
-    try At_least_once_more.request evaluation
-    with e -> Unixext.raise_with_preserved_backtrace e retry_gpu_lock_switch
-  in
+  let n = request_evaluation () in
   debug "%s: waits for the evaluation that covers request %d" __FUNCTION__ n ;
   match At_least_once_more.await ~timeout evaluation n with
   | At_least_once_more.Finished (Ok ()) ->

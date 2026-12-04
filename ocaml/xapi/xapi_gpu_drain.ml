@@ -261,6 +261,15 @@ let settle ~cap attempts ~card verdict =
         Wait why
       )
 
+let leave_wait verdict outcome =
+  match (verdict, outcome) with
+  | Occupied, _ ->
+      Some "a VGPU uses it"
+  | _, Wait why ->
+      Some why
+  | _, (Done | Held _) ->
+      None
+
 let card_occupied ~__context ~card =
   let open Xapi_database.Db_filter_types in
   let on_card =

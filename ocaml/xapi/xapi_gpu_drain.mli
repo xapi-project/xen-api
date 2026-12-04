@@ -84,6 +84,11 @@ val settle : cap:int -> attempts -> card:API.ref_PGPU -> verdict -> outcome
     logged; a pass that is not transient resets the count. [Stuck] is logged as
     an error, [Occupied] is not an error *)
 
+val leave_wait : verdict -> outcome -> string option
+(** What a leaving host waits for on a GPU after [settle]: the pass is run again
+    for a [Wait], and also for an [Occupied] GPU, because the VM that left may
+    not yet be recorded on its new host; [None] for [Done] and [Held] *)
+
 val card_occupied : __context:Context.t -> card:API.ref_PGPU -> bool
 (** Whether a VGPU is resident or scheduled to be resident on the GPU, or
     occupies one of its partitions *)

@@ -581,3 +581,22 @@ let apply ~__context ~self ?choose transition =
   Helpers.with_global_lock (fun () ->
       apply_nolock ~__context ~self ?choose transition
   )
+
+(* The host's GPU partitioning evaluation is in Xapi_host, which depends on the
+   modules that free partitions, so it registers its wake-up here when it
+   loads. Until then, and in tests that do not set one, nothing is woken. *)
+let evaluation_waker : (unit -> unit) Atomic.t = Atomic.make ignore
+
+let set_evaluation_waker waker = Atomic.set evaluation_waker waker
+
+let wake_evaluation_if_leaving ~__context =
+  try
+    let host = Helpers.get_localhost ~__context in
+    match Db.Host.get_gpu_partitioning_status ~__context ~self:host with
+    | `leaving ->
+        (Atomic.get evaluation_waker) ()
+    | `inactive | `entering | `active | `not_reported ->
+        ()
+  with e ->
+    warn "Waking the GPU partitioning evaluation failed: %s"
+      (Printexc.to_string e)

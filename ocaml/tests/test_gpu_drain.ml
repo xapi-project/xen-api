@@ -406,6 +406,28 @@ let test_partition_occupant () =
     "a VGPU bound to one of its partitions occupies the card" true
     (Drain.card_occupied ~__context ~card)
 
+(* An occupied GPU of a leaving host is waited for: its VM may not be recorded
+   on the new host yet *)
+let leaving_host_waits_for_an_occupied_gpu () =
+  let attempts = Drain.new_attempts () in
+  let card = Ref.make () in
+  let waits =
+    Option.to_list
+      (Drain.leave_wait Drain.Occupied
+         (Drain.settle ~cap:3 attempts ~card Drain.Occupied)
+      )
+  in
+  Alcotest.(check string)
+    "next" "retry a VGPU uses it"
+    ( match Drain.next ~left:[card] ~waits with
+    | Drain.Retry_for why ->
+        "retry " ^ why
+    | Drain.Release ->
+        "release"
+    | Drain.Hold_left ->
+        "hold"
+    )
+
 let next_case name ~left ~waits expected =
   Alcotest.test_case name `Quick (fun () ->
       let got =
@@ -428,6 +450,8 @@ let nexts =
       ~left:[1] ~waits:["busy"; "late"] "retry busy; late"
   ; next_case "a leave with GPUs left and none waiting is held" ~left:[1]
       ~waits:[] "hold"
+  ; Alcotest.test_case "an occupied GPU of a leaving host is waited for" `Quick
+      leaving_host_waits_for_an_occupied_gpu
   ]
 
 let recording =
