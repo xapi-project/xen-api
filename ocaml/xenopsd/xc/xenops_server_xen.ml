@@ -1790,6 +1790,20 @@ module VM = struct
                    regenerating"
                   vm.Vm.id ;
                 let profile = profile_of ~vm in
+                (* Default to max_grant_version=1 on new boots.
+                   platform:max_grant_version overrides the default *)
+                let platformdata =
+                  vm.Vm.platformdata
+                  @
+                  match
+                    List.assoc_opt "max_grant_version"
+                      vm.Xenops_interface.Vm.platformdata
+                  with
+                  | Some _ ->
+                      []
+                  | None ->
+                      [("max_grant_version", "1")]
+                in
                 let persistent =
                   VmExtra.
                     {
@@ -1813,7 +1827,7 @@ module VM = struct
                     ; original_profile= profile
                     ; pci_msitranslate= vm.Vm.pci_msitranslate
                     ; pci_power_mgmt= vm.Vm.pci_power_mgmt
-                    ; platformdata= vm.Vm.platformdata
+                    ; platformdata
                     }
                 in
 
