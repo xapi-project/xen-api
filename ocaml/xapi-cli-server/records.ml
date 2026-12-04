@@ -4762,6 +4762,20 @@ let vgpu_record rpc session_id vgpu =
             try get_uuid_from_ref (x ()).API.vGPU_resident_on with _ -> nid
           )
           ()
+      ; make_field ~name:"resident-on-partition"
+          ~get:(fun () ->
+            try get_uuid_from_ref (x ()).API.vGPU_resident_on_partition
+            with _ -> nid
+          )
+          ()
+      ; make_field ~name:"scheduled-to-be-resident-on-partition"
+          ~get:(fun () ->
+            try
+              get_uuid_from_ref
+                (x ()).API.vGPU_scheduled_to_be_resident_on_partition
+            with _ -> nid
+          )
+          ()
       ; make_field ~name:"compatibility-metadata"
           ~get:(fun () ->
             map_and_concat
