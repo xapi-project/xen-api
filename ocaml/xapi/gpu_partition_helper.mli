@@ -18,6 +18,10 @@
 val run_helper : string list -> Gpu_partition_probe.run_result
 (** Runs the helper, configured as gpu-partition-helper, with these arguments *)
 
+val run_helper_within :
+  timeout:Mtime.Span.t -> string list -> Gpu_partition_probe.run_result
+(** As {!run_helper}, waiting up to [timeout] for the helper to answer *)
+
 val no_lock_args : string list
 (** The lock arguments of a read that takes no lock *)
 
@@ -53,6 +57,23 @@ val destroy_instance_locked :
     with [lock]'s lock arguments: the helper takes the host GPU lock, exclusive,
     waiting up to 10 s for it. A lock that is not got, or not engaged, is
     [Refused (Lock_refused _)]: nothing ran. *)
+
+val set_mig_mode_locked :
+     lock:Gpu_lock.t
+  -> run:(timeout:Mtime.Span.t -> string list -> Gpu_partition_probe.run_result)
+  -> string
+  -> enable:bool
+  -> Gpu_partition_probe.mode_outcome
+(** Sets the MIG mode of the GPU at a PCI address: on if [enable], else off. As
+    {!destroy_instance_locked}: [run] first lists the helper's commands, to
+    find that it has the mode command and a driver that allows it, and the
+    command then runs with [lock]'s lock arguments, the helper taking the host
+    GPU lock exclusive. A lock that is not got, or not engaged, is
+    [Mode_refused (Lock_refused _)]: nothing ran. The version run waits as long
+    as {!run_helper}. The mode command waits for the lock, the maximum duration
+    the helper lists for the command, and 2 s; for 27 s in all when the helper
+    lists none, or one that is not positive or is over 60 s. Run it with
+    {!run_helper_within}. *)
 
 val read_cards_of_host :
      __context:Context.t

@@ -1228,7 +1228,7 @@ let library driver_version : Wire.Envelope.nullable_library =
 
 let destroy_verb = "mig --destroy-instance"
 
-let version_reply ?(verbs = [destroy_verb])
+let version_reply ?(verbs = [destroy_verb]) ?max_duration_ms
     ?(status = Wire.Version.Verb_status.Supported) library : Wire.Version.reply
     =
   {
@@ -1247,11 +1247,7 @@ let version_reply ?(verbs = [destroy_verb])
         ~verbs:
           (List.map
              (fun command ->
-               {
-                 Wire.Version.command
-               ; status= Known status
-               ; max_duration_ms= None
-               }
+               {Wire.Version.command; status= Known status; max_duration_ms}
              )
              verbs
           )
@@ -1260,9 +1256,11 @@ let version_reply ?(verbs = [destroy_verb])
 
 let ran ?(exit = 0) stdout : run_result = Ok {exit= Some exit; stdout}
 
-let version_run ?verbs ?status library =
+let version_run ?verbs ?max_duration_ms ?status library =
   ran
-    (written_by Wire.Version.typ_of_reply (version_reply ?verbs ?status library))
+    (written_by Wire.Version.typ_of_reply
+       (version_reply ?verbs ?max_duration_ms ?status library)
+    )
 
 let write_error kind : Write_wire.Write.nullable_error =
   Value
@@ -1294,7 +1292,22 @@ let report result : Write_wire.Write.report =
   {
     result= Known result
   ; partition= Value {profile_id= 47; placement= {start= 0; size= 1}}
+  ; mig_mode= None
   }
+
+(* The report of the mode command: the mode after it *)
+let mode_report result current pending : Write_wire.Write.report =
+  {
+    result= Known result
+  ; partition= Null
+  ; mig_mode= Some (mig_mode current pending)
+  }
+
+let mode_run ?exit ?error ?report () =
+  ran ?exit
+    (written_by Write_wire.Write.typ_of_reply
+       {(write_reply ?error ?report ()) with command= ["--multi-instance-gpu"]}
+    )
 
 let destroy_run ?exit ?error ?report () =
   ran ?exit
@@ -1322,11 +1335,116 @@ let destroy_outcome_name = function
   | Error `Lock_unsafe ->
       "lock_unsafe"
 
+let checks_mode_verb name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "verdict" expected
+    (refusal_name (check_verb ~command:mode_command run))
+
 let decodes_destroy name run expected =
   Alcotest.test_case name `Quick @@ fun () ->
   Alcotest.(check string)
     "outcome" expected
     (destroy_outcome_name (decode_destroy run))
+
+let mode_text = function
+  | None ->
+      "no mode"
+  | Some (m : Wire.Mig_mode.t) ->
+      let name : Wire.Mig_mode.Mode.nullable -> string = function
+        | Value (Known Enabled) ->
+            "enabled"
+        | Value (Known Disabled) ->
+            "disabled"
+        | Value (Known Unknown) | Value (Unknown _) | Null ->
+            "unknown"
+      in
+      name m.current ^ "/" ^ name m.pending
+
+let mode_outcome_name = function
+  | Ok (Mode_set m) ->
+      "set " ^ mode_text m
+  | Ok (Mode_already m) ->
+      "already " ^ mode_text m
+  | Ok (Mode_refused r) ->
+      "refused " ^ refusal_reason r
+  | Ok (Mode_instances_present _) ->
+      "instances_present"
+  | Ok (Mode_pending _) ->
+      "pending"
+  | Ok (Mode_unknown _) ->
+      "unknown"
+  | Error `Lock_timeout ->
+      "lock_timeout"
+  | Error `Lock_unsafe ->
+      "lock_unsafe"
+
+let decodes_mode name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "outcome" expected
+    (mode_outcome_name (decode_mode run))
+
+let mode_arguments_name_the_card_and_the_target enable value () =
+  Alcotest.(check (list string))
+    "arguments"
+    ["--id=" ^ card; "--multi-instance-gpu=" ^ value; "--schema=0"]
+    (mode_args ~bdf:card ~enable)
+
+(* set_mig_mode_locked, as locked_destroy runs destroy_instance_locked; gives
+   the outcome, the runs made, and the milliseconds each run was allowed *)
+let locked_mode_with_waits ~engaged ~enable replies =
+  let dir = Test_common.unused_path () in
+  let lock = Gpu_lock.create ~dir ~engaged:(Fun.const engaged) () in
+  let left = ref replies and runs = ref 0 and waits = ref [] in
+  let run ~timeout (_ : string list) =
+    incr runs ;
+    waits :=
+      Int64.to_int (Int64.div (Mtime.Span.to_uint64_ns timeout) 1_000_000L)
+      :: !waits ;
+    match !left with
+    | reply :: rest ->
+        left := rest ;
+        reply
+    | [] ->
+        Alcotest.fail "the helper ran more often than expected"
+  in
+  let outcome =
+    Gpu_partition_helper.set_mig_mode_locked ~lock ~run card ~enable
+  in
+  (mode_outcome_name (Ok outcome), !runs, List.rev !waits)
+
+let locked_mode ~engaged ~enable replies =
+  let outcome, runs, _ = locked_mode_with_waits ~engaged ~enable replies in
+  (outcome, runs)
+
+let locked_mode_is name ~engaged ?(enable = false) replies expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check (pair string int))
+    "outcome and runs" expected
+    (locked_mode ~engaged ~enable replies)
+
+(* The version run waits 16 s; the mode run the time that the test names *)
+let locked_mode_waits ?max_duration_ms name ~mode_wait_ms =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let _, _, waits =
+    locked_mode_with_waits ~engaged:true ~enable:false
+      [
+        version_run ~verbs:[mode_command] ?max_duration_ms (library "595.80")
+      ; mode_run ~report:(mode_report Set Disabled Disabled) ()
+      ]
+  in
+  Alcotest.(check (list int))
+    "ms each run was allowed" [16_000; mode_wait_ms] waits
+
+let mode_listed library = version_run ~verbs:[mode_command] library
+
+(* The refusal of a helper that lacks a command is read by an operator who set
+   the mode, so it does not name the command that removes a partition *)
+let missing_command_refusal_names_no_command () =
+  Alcotest.(check string)
+    "message" "the GPU partition helper does not offer the command this needs"
+    (refusal_message No_write_verb)
 
 let destroy_arguments_name_the_card_and_the_partition () =
   Alcotest.(check (list string))
@@ -1501,6 +1619,185 @@ let writing =
       ~engaged:true
       [version_run ~verbs:["mig --geometry"] (library "595.80")]
       ("refused no_write_verb", 1)
+  ; checks_mode_verb
+      "a helper that lists the mode command on driver 595.80 may set"
+      (mode_listed (library "595.80"))
+      "ok"
+  ; checks_mode_verb "a helper that lists only the destroy command may not set"
+      (version_run (library "595.80"))
+      "no_write_verb"
+  ; checks_mode_verb "a mode command below the driver floor is refused"
+      (mode_listed (library "595.79"))
+      "driver_too_old"
+  ; Alcotest.test_case
+      "the refusal for a missing helper command names no command" `Quick
+      missing_command_refusal_names_no_command
+  ; Alcotest.test_case "the mode arguments to disable name the card and 0"
+      `Quick
+      (mode_arguments_name_the_card_and_the_target false "0")
+  ; Alcotest.test_case "the mode arguments to enable name the card and 1" `Quick
+      (mode_arguments_name_the_card_and_the_target true "1")
+  ; decodes_mode "a mode that was set is reported with the mode after"
+      (mode_run ~report:(mode_report Set Disabled Disabled) ())
+      "set disabled/disabled"
+  ; decodes_mode "a card already at the mode is reported with its mode"
+      (mode_run ~report:(mode_report Already Enabled Enabled) ())
+      "already enabled/enabled"
+  ; decodes_mode "a set report without a mode is still a set"
+      (mode_run
+         ~report:{(mode_report Set Disabled Disabled) with mig_mode= None}
+         ()
+      )
+      "set no mode"
+  ; decodes_mode "an exit of 0 with no report is unknown" (mode_run ())
+      "unknown"
+  ; decodes_mode "an exit of 0 with the destroy outcome is unknown"
+      (mode_run ~report:(report Destroyed) ())
+      "unknown"
+  ; decodes_mode "an exit of 0 with an outcome of a later minor is unknown"
+      (mode_run
+         ~report:
+           {(mode_report Set Disabled Disabled) with result= Unknown "reduced"}
+         ()
+      )
+      "unknown"
+  ; decodes_mode "a refusal for a vGPU on the card is in use"
+      (mode_run ~exit:2 ~error:(write_error (Write Vgpu_resident)) ())
+      "refused in_use_on_card"
+  ; decodes_mode "a refusal for GPU instances on the card is instances present"
+      (mode_run ~exit:2 ~error:(write_error (Write Instances_present)) ())
+      "instances_present"
+  ; decodes_mode "a card in use by another client is in use"
+      (mode_run ~exit:75 ~error:(write_error (Common In_use)) ())
+      "refused in_use_on_card"
+  ; decodes_mode "a mode left pending, exit 3, is pending"
+      (mode_run ~exit:3 ~error:(write_error (Write Activation_pending)) ())
+      "pending"
+  ; decodes_mode "a lock timeout is the lock's refusal"
+      (mode_run ~exit:75 ~error:(write_error (Common Lock_timeout)) ())
+      "lock_timeout"
+  ; decodes_mode "an unsafe lock is the lock's refusal"
+      (mode_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ())
+      "lock_unsafe"
+  ; decodes_mode "a gate key that is not on refuses the mode change"
+      (mode_run ~exit:77 ~error:(write_error (Common Gate_key_not_on)) ())
+      "refused no_write_verb"
+  ; decodes_mode "a missing permission is the helper's refusal"
+      (mode_run ~exit:77 ~error:(write_error (Common No_permission)) ())
+      "refused helper_refused"
+  ; decodes_mode
+      "a card that is not MIG capable, exit 1, is unknown: exit 1 can follow \
+       the set"
+      (mode_run ~exit:1 ~error:(write_error (Common Not_supported)) ())
+      "unknown"
+  ; decodes_mode
+      "a card that shows neither the mode nor a pending one after the set, \
+       exit 1, is unknown"
+      (mode_run ~exit:1 ~error:(write_error (Common Invalid_state)) ())
+      "unknown"
+  ; decodes_mode "the helper's deadline after the set, exit 75, is unknown"
+      (mode_run ~exit:75 ~error:(write_error (Common Timeout)) ())
+      "unknown"
+  ; decodes_mode "a mode changed under the set, exit 75, is unknown"
+      (mode_run ~exit:75 ~error:(write_error (Common Mode_changed)) ())
+      "unknown"
+  ; decodes_mode "a card not ready, exit 75, is unknown"
+      (mode_run ~exit:75 ~error:(write_error (Common Not_ready)) ())
+      "unknown"
+  ; decodes_mode "an unknown kind at exit 75 is unknown"
+      (mode_run ~exit:75
+         ~error:
+           (Value
+              {
+                kind= Unknown "later"
+              ; message= "the helper's words"
+              ; library_call= Null
+              ; symbol= Null
+              ; schema_majors= None
+              }
+           )
+         ()
+      )
+      "unknown"
+  ; decodes_mode
+      "a kind that is not the pending activation at exit 3 is unknown"
+      (mode_run ~exit:3 ~error:(write_error (Write Ci_destroyed_gi_kept)) ())
+      "unknown"
+  ; decodes_mode "a usage error, exit 64, is the helper's refusal"
+      (mode_run ~exit:64 ~error:(write_error (Common Usage)) ())
+      "refused helper_refused"
+  ; decodes_mode "an unknown kind at exit 2 is the helper's refusal"
+      (mode_run ~exit:2
+         ~error:
+           (Value
+              {
+                kind= Unknown "later"
+              ; message= "the helper's words"
+              ; library_call= Null
+              ; symbol= Null
+              ; schema_majors= None
+              }
+           )
+         ()
+      )
+      "refused helper_refused"
+  ; decodes_mode "a kind about the card's state at exit 2 is still in use"
+      (mode_run ~exit:2 ~error:(write_error (Write Expect_mismatch)) ())
+      "refused in_use_on_card"
+  ; decodes_mode "an internal error, exit 70, is unknown"
+      (mode_run ~exit:70 ~error:(write_error (Common Internal)) ())
+      "unknown"
+  ; decodes_mode "a lost card, exit 4, is unknown"
+      (mode_run ~exit:4 ~error:(write_error (Common Gpu_lost)) ())
+      "unknown"
+  ; decodes_mode "a helper killed by a signal is unknown"
+      (Ok {exit= None; stdout= ""})
+      "unknown"
+  ; decodes_mode "output that is not JSON after exit 0 is unknown"
+      (ran "not json") "unknown"
+  ; decodes_mode "a helper that is absent refuses the mode change"
+      (Error Helper_absent) "refused no_write_verb"
+  ; decodes_mode "a helper that timed out is unknown" (Error Caller_timeout)
+      "unknown"
+  ; locked_mode_waits "the mode run waits 27 s when the helper lists no maximum"
+      ~mode_wait_ms:27_000
+  ; locked_mode_waits "the mode run waits the lock, the listed maximum and 2 s"
+      ~max_duration_ms:15_000 ~mode_wait_ms:27_000
+  ; locked_mode_waits "a longer listed maximum makes the mode run wait longer"
+      ~max_duration_ms:20_000 ~mode_wait_ms:32_000
+  ; locked_mode_waits "a listed maximum of 0 is not believed" ~max_duration_ms:0
+      ~mode_wait_ms:27_000
+  ; locked_mode_waits "a negative listed maximum is not believed"
+      ~max_duration_ms:(-5) ~mode_wait_ms:27_000
+  ; locked_mode_waits "a listed maximum over 60 s is not believed"
+      ~max_duration_ms:60_001 ~mode_wait_ms:27_000
+  ; locked_mode_is "a locked mode change runs the command under the lock"
+      ~engaged:true
+      [
+        mode_listed (library "595.80")
+      ; mode_run ~report:(mode_report Set Disabled Disabled) ()
+      ]
+      ("set disabled/disabled", 2)
+  ; locked_mode_is "a locked mode change repairs a lock the helper found unsafe"
+      ~engaged:true
+      [
+        mode_listed (library "595.80")
+      ; mode_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ()
+      ; mode_run ~report:(mode_report Set Disabled Disabled) ()
+      ]
+      ("set disabled/disabled", 3)
+  ; locked_mode_is "a locked mode change without the lock engaged runs nothing"
+      ~engaged:false
+      [mode_listed (library "595.80")]
+      ("refused gpu_lock_refused", 1)
+  ; locked_mode_is "a locked mode change is not run when the command is missing"
+      ~engaged:true
+      [version_run (library "595.80")]
+      ("refused no_write_verb", 1)
+  ; locked_mode_is "a locked mode change is not run below the driver floor"
+      ~engaged:true
+      [mode_listed (library "595.79")]
+      ("refused driver_too_old", 1)
   ]
 
 (* -- run_steps ----------------------------------------------------------- *)

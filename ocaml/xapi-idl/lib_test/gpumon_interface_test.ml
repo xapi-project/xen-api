@@ -1177,10 +1177,21 @@ let destroyed : Write.report =
   {
     result= Known Write.Outcome.Destroyed
   ; partition= Value {profile_id= 19; placement= {start= 4; size= 1}}
+  ; mig_mode= None
   }
 
 let absent : Write.report =
-  {result= Known Write.Outcome.Absent; partition= Null}
+  {result= Known Write.Outcome.Absent; partition= Null; mig_mode= None}
+
+let mode_set : Write.report =
+  {
+    result= Known Write.Outcome.Set
+  ; partition= Null
+  ; mig_mode= Some (mig_mode Mig_mode.Mode.Disabled 0)
+  }
+
+let mode_already : Write.report =
+  {mode_set with result= Known Write.Outcome.Already}
 
 let write_cases =
   [
@@ -1280,6 +1291,31 @@ let write_values =
   ; ( "report_destroyed_wire_text"
     , report_on_the_wire destroyed
         {|{"result":"destroyed","partition":{"profile_id":19,"placement":{"start":4,"size":1}}}|}
+    )
+  ; ( "outcome_set_wire_text"
+    , report_on_the_wire mode_set
+        {|{"result":"set","partition":null,"mig_mode":{"status":"ok","kind":null,"capable":true,"current":"disabled","pending":"disabled","current_raw":0,"pending_raw":0}}|}
+    )
+  ; ( "outcome_already_wire_text"
+    , report_on_the_wire mode_already
+        {|{"result":"already","partition":null,"mig_mode":{"status":"ok","kind":null,"capable":true,"current":"disabled","pending":"disabled","current_raw":0,"pending_raw":0}}|}
+    )
+  ; ( "report_with_mig_mode_reads_back_as_written"
+    , fun () ->
+        let wire = Rpcmarshal.marshal Write.typ_of_report mode_set in
+        ok (Rpcmarshal.unmarshal Write.typ_of_report wire)
+        |> Alcotest.check report "report" mode_set
+    )
+  ; ( "destroy_report_without_mig_mode_still_reads"
+    , report_reads {|{"result":"absent","partition":null}|} absent
+    )
+  ; ( "instances_present_wire_name_reads_as_a_write_kind"
+    , error_kind_reads "instances_present"
+        (Known (Write.Error_kind.Write Write_kind.Instances_present))
+    )
+  ; ( "activation_pending_wire_name_reads_as_a_write_kind"
+    , error_kind_reads "activation_pending"
+        (Known (Write.Error_kind.Write Write_kind.Activation_pending))
     )
   ; ( "report_absent_wire_text"
     , report_on_the_wire absent {|{"result":"absent","partition":null}|}
