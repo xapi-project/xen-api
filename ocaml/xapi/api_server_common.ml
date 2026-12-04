@@ -121,6 +121,7 @@ module Actions = struct
     let destroy =
       destroy
         ~read:(Xapi_host.read_gpu ~lock:Xapi_pgpu.gpu_lock)
+        ~write:(Xapi_host.destroy_instance_on_gpu ~lock:Xapi_pgpu.gpu_lock)
         ~hold:Xapi_host.with_gpu_partitioning_hold
   end
 

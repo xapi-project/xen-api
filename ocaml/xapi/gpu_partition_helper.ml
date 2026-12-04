@@ -227,3 +227,52 @@ let observe_card ?num_vfs ~read_card card =
       Gpu.Gpu_partition_order.observe ~vfs ~mode (partitions_of_probe probe)
   in
   Ok {reply; state}
+
+let run_steps (type c d e)
+    ~(exec : (c, d) Gpu.Gpu_partition_order.step -> (unit, e) result)
+    (ordered : (c, d) Gpu.Gpu_partition_order.ordered) =
+  let rec run = function
+    | [] ->
+        Ok ()
+    | step :: rest -> (
+      match exec step with
+      | Ok () ->
+          run rest
+      | Error failure ->
+          Error (step, failure)
+    )
+  in
+  run (ordered :> (c, d) Gpu.Gpu_partition_order.step list)
+
+let order_refusal_reason = function
+  | Gpu.Gpu_partition_order.No_sriov ->
+      "no_sriov"
+  | Gpu.Gpu_partition_order.Mode_unreadable ->
+      "mode_unreadable"
+  | Gpu.Gpu_partition_order.Not_divisible ->
+      "not_divisible"
+  | Gpu.Gpu_partition_order.Mode_pending ->
+      "mode_pending"
+  | Gpu.Gpu_partition_order.Partitions_without_vfs ->
+      "partitions_without_vfs"
+  | Gpu.Gpu_partition_order.Partitions_unreadable ->
+      "partitions_unreadable"
+  | Gpu.Gpu_partition_order.Contradiction ->
+      "contradiction"
+
+let order_refusal_message = function
+  | Gpu.Gpu_partition_order.No_sriov ->
+      "the GPU does not support SR-IOV"
+  | Gpu.Gpu_partition_order.Mode_unreadable ->
+      "the GPU's partition mode could not be read"
+  | Gpu.Gpu_partition_order.Not_divisible ->
+      "the GPU cannot be divided"
+  | Gpu.Gpu_partition_order.Mode_pending ->
+      "the partition mode changes at the GPU's next reset; reset it first"
+  | Gpu.Gpu_partition_order.Partitions_without_vfs ->
+      "the GPU shows partitions while its VFs are disabled"
+  | Gpu.Gpu_partition_order.Partitions_unreadable ->
+      "the GPU's partitions could not be read; try again"
+  | Gpu.Gpu_partition_order.Contradiction ->
+      "two reads of the GPU disagree (for example its VF count changed between \
+       them); try again"

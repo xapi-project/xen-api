@@ -3523,8 +3523,9 @@ let rec cmdtable_data : (string * cmd_spec) list =
         reqd= ["uuid"]
       ; optn= []
       ; help=
-          "Delete the row of a GPU partition that is not on its pGPU. The \
-           partition is not removed from the pGPU."
+          "Delete a GPU partition. If the partition is still on its pGPU, it \
+           is removed from the pGPU first, and then its row is deleted. A \
+           partition on its pGPU that a VM uses is not deleted."
       ; implementation= No_fd Cli_operations.gpu_partition_destroy
       ; flags= []
       }

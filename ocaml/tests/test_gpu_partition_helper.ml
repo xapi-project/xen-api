@@ -1493,4 +1493,207 @@ let writing =
       ("refused no_write_verb", 1)
   ]
 
-let test = starting_up @ decoding @ asking @ answering @ observing @ writing
+(* -- run_steps ----------------------------------------------------------- *)
+
+module Order = Gpu.Gpu_partition_order
+
+(* The plan of a divided GPU with VFs and no partition: the one that a
+   destroy of each of [places] extends, the first of them first *)
+let destroying places =
+  match
+    Order.observe ~vfs:(Some 16) ~mode:(Some Partition_mode.Enabled)
+      Order.Absent
+  with
+  | Ok (Order.Vfs_enabled (Order.Divided plan)) ->
+      Order.steps
+        (List.fold_left (fun plan place -> Order.destroy place plan) plan places)
+  | Ok
+      ( Order.Vfs_enabled (Order.Undivided _)
+      | Order.Vfs_disabled (Order.Undivided _ | Order.Divided _) )
+  | Error _ ->
+      Alcotest.fail "the observation was not of a divided GPU with VFs"
+
+let name_of_step : (unit, int) Order.step -> string = function
+  | Order.Vf_enable ->
+      "vf_enable"
+  | Order.Divide () ->
+      "divide"
+  | Order.Destroy place ->
+      "destroy " ^ string_of_int place
+  | Order.Undivide place ->
+      "undivide " ^ string_of_int place
+
+(* Runs the steps with an [exec] that fails on the steps that [fails_on]
+   names. Gives what the runner answers, and the steps that [exec] was given *)
+let run_destroying ~fails_on places =
+  let given = ref [] in
+  let exec step =
+    given := name_of_step step :: !given ;
+    if List.exists (String.equal (name_of_step step)) fails_on then
+      Error "failed"
+    else
+      Ok ()
+  in
+  let answer =
+    Gpu_partition_helper.run_steps ~exec (destroying places)
+    |> Result.map_error (fun (step, failure) -> (name_of_step step, failure))
+  in
+  (answer, List.rev !given)
+
+let run_steps_answer = Alcotest.(result unit (pair string string))
+
+let runs_the_steps_in_the_order_they_were_planned () =
+  let answer, given = run_destroying ~fails_on:[] [1; 2; 3] in
+  Alcotest.check run_steps_answer "no failure" (Ok ()) answer ;
+  Alcotest.(check (list string))
+    "the first planned step first"
+    ["destroy 1"; "destroy 2"; "destroy 3"]
+    given
+
+let runs_nothing_for_a_plan_with_no_step () =
+  let answer, given = run_destroying ~fails_on:[] [] in
+  Alcotest.check run_steps_answer "no failure" (Ok ()) answer ;
+  Alcotest.(check (list string)) "no step was run" [] given
+
+let stops_at_the_first_failure_and_names_the_first_step () =
+  let answer, given = run_destroying ~fails_on:["destroy 1"] [1; 2; 3] in
+  Alcotest.check run_steps_answer "the failed step and its failure"
+    (Error ("destroy 1", "failed"))
+    answer ;
+  Alcotest.(check (list string)) "no later step was run" ["destroy 1"] given
+
+let names_a_later_step_that_fails_after_the_earlier_ones_ran () =
+  let answer, given = run_destroying ~fails_on:["destroy 2"] [1; 2; 3] in
+  Alcotest.check run_steps_answer "the failed step and its failure"
+    (Error ("destroy 2", "failed"))
+    answer ;
+  Alcotest.(check (list string))
+    "the steps up to the failed one were run" ["destroy 1"; "destroy 2"] given
+
+let order_refusal_reason_no_sriov () =
+  Alcotest.(check string)
+    "no_sriov" "no_sriov"
+    (Gpu_partition_helper.order_refusal_reason Order.No_sriov)
+
+let order_refusal_reason_mode_unreadable () =
+  Alcotest.(check string)
+    "mode_unreadable" "mode_unreadable"
+    (Gpu_partition_helper.order_refusal_reason Order.Mode_unreadable)
+
+let order_refusal_reason_not_divisible () =
+  Alcotest.(check string)
+    "not_divisible" "not_divisible"
+    (Gpu_partition_helper.order_refusal_reason Order.Not_divisible)
+
+let order_refusal_reason_mode_pending () =
+  Alcotest.(check string)
+    "mode_pending" "mode_pending"
+    (Gpu_partition_helper.order_refusal_reason Order.Mode_pending)
+
+let order_refusal_reason_partitions_without_vfs () =
+  Alcotest.(check string)
+    "partitions_without_vfs" "partitions_without_vfs"
+    (Gpu_partition_helper.order_refusal_reason Order.Partitions_without_vfs)
+
+let order_refusal_reason_partitions_unreadable () =
+  Alcotest.(check string)
+    "partitions_unreadable" "partitions_unreadable"
+    (Gpu_partition_helper.order_refusal_reason Order.Partitions_unreadable)
+
+let order_refusal_reason_contradiction () =
+  Alcotest.(check string)
+    "contradiction" "contradiction"
+    (Gpu_partition_helper.order_refusal_reason Order.Contradiction)
+
+let order_refusal_message_no_sriov () =
+  Alcotest.(check string)
+    "no_sriov" "the GPU does not support SR-IOV"
+    (Gpu_partition_helper.order_refusal_message Order.No_sriov)
+
+let order_refusal_message_mode_unreadable () =
+  Alcotest.(check string)
+    "mode_unreadable" "the GPU's partition mode could not be read"
+    (Gpu_partition_helper.order_refusal_message Order.Mode_unreadable)
+
+let order_refusal_message_not_divisible () =
+  Alcotest.(check string)
+    "not_divisible" "the GPU cannot be divided"
+    (Gpu_partition_helper.order_refusal_message Order.Not_divisible)
+
+let order_refusal_message_mode_pending () =
+  Alcotest.(check string)
+    "mode_pending"
+    "the partition mode changes at the GPU's next reset; reset it first"
+    (Gpu_partition_helper.order_refusal_message Order.Mode_pending)
+
+let order_refusal_message_partitions_without_vfs () =
+  Alcotest.(check string)
+    "partitions_without_vfs"
+    "the GPU shows partitions while its VFs are disabled"
+    (Gpu_partition_helper.order_refusal_message Order.Partitions_without_vfs)
+
+let order_refusal_message_partitions_unreadable () =
+  Alcotest.(check string)
+    "partitions_unreadable" "the GPU's partitions could not be read; try again"
+    (Gpu_partition_helper.order_refusal_message Order.Partitions_unreadable)
+
+let order_refusal_message_contradiction () =
+  Alcotest.(check string)
+    "contradiction"
+    "two reads of the GPU disagree (for example its VF count changed between \
+     them); try again"
+    (Gpu_partition_helper.order_refusal_message Order.Contradiction)
+
+let refusal_texts =
+  [
+    Alcotest.test_case "order_refusal_reason of No_sriov" `Quick
+      order_refusal_reason_no_sriov
+  ; Alcotest.test_case "order_refusal_reason of Mode_unreadable" `Quick
+      order_refusal_reason_mode_unreadable
+  ; Alcotest.test_case "order_refusal_reason of Not_divisible" `Quick
+      order_refusal_reason_not_divisible
+  ; Alcotest.test_case "order_refusal_reason of Mode_pending" `Quick
+      order_refusal_reason_mode_pending
+  ; Alcotest.test_case "order_refusal_reason of Partitions_without_vfs" `Quick
+      order_refusal_reason_partitions_without_vfs
+  ; Alcotest.test_case "order_refusal_reason of Partitions_unreadable" `Quick
+      order_refusal_reason_partitions_unreadable
+  ; Alcotest.test_case "order_refusal_reason of Contradiction" `Quick
+      order_refusal_reason_contradiction
+  ; Alcotest.test_case "order_refusal_message of No_sriov" `Quick
+      order_refusal_message_no_sriov
+  ; Alcotest.test_case "order_refusal_message of Mode_unreadable" `Quick
+      order_refusal_message_mode_unreadable
+  ; Alcotest.test_case "order_refusal_message of Not_divisible" `Quick
+      order_refusal_message_not_divisible
+  ; Alcotest.test_case "order_refusal_message of Mode_pending" `Quick
+      order_refusal_message_mode_pending
+  ; Alcotest.test_case "order_refusal_message of Partitions_without_vfs" `Quick
+      order_refusal_message_partitions_without_vfs
+  ; Alcotest.test_case "order_refusal_message of Partitions_unreadable" `Quick
+      order_refusal_message_partitions_unreadable
+  ; Alcotest.test_case "order_refusal_message of Contradiction" `Quick
+      order_refusal_message_contradiction
+  ]
+
+let running =
+  [
+    Alcotest.test_case "run_steps runs the steps in the planned order" `Quick
+      runs_the_steps_in_the_order_they_were_planned
+  ; Alcotest.test_case "run_steps runs nothing for a plan with no step" `Quick
+      runs_nothing_for_a_plan_with_no_step
+  ; Alcotest.test_case "run_steps stops at the first failure and names its step"
+      `Quick stops_at_the_first_failure_and_names_the_first_step
+  ; Alcotest.test_case "run_steps names a later step that fails" `Quick
+      names_a_later_step_that_fails_after_the_earlier_ones_ran
+  ]
+
+let test =
+  starting_up
+  @ decoding
+  @ asking
+  @ answering
+  @ observing
+  @ writing
+  @ running
+  @ refusal_texts

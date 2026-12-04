@@ -155,35 +155,112 @@ val apply_operation_type : string
 (** The operation that OTHER_OPERATION_IN_PROGRESS names when a caller that
     waits for the host's GPU partitioning evaluations is refused as busy. *)
 
+val mark_destroying :
+  __context:Context.t -> self:API.ref_GPU_partition -> API.gpu_partition_state
+(** [mark_destroying ~__context ~self] sets the state of the row [self] to
+    [destroying], in one step with checking that no VM uses it, under the lock
+    that bookings of partitions are written under: [GPU_PARTITION_IN_USE_BY_VM]
+    otherwise, and the state is not changed. A row that is [destroying] is
+    marked again. Gives the state the row had. *)
+
+val destroy_marked :
+  __context:Context.t -> self:API.ref_GPU_partition -> (unit -> unit) -> unit
+(** [destroy_marked ~__context ~self forward] marks the row as
+    {!mark_destroying} does, then runs [forward], which sends {!destroy} to the
+    GPU's host: the coordinator does this. A refusal by [forward] that leaves
+    the card as it was gives the mark back, so the row is [present] again, but
+    only when this call found it [present]: a row that was [destroying] stays
+    so. The refusal is raised again. A refusal for a destroy that is partly
+    done, or whose outcome is not known, leaves the row [destroying]. *)
+
+(** Why the helper's command that removes a partition did not remove it *)
+type stopped =
+  | Declined of Gpu_partition_probe.refusal  (** the card is as it was *)
+  | Part_done of string  (** the card changed in part *)
+  | Outcome_unknown of string  (** the card may have changed *)
+
+val exec_step :
+     __context:Context.t
+  -> card:API.ref_PGPU
+  -> write:
+       (   __context:Context.t
+        -> card:API.ref_PGPU
+        -> profile_id:int
+        -> start:int
+        -> Gpu_partition_probe.destroy_outcome
+       )
+  -> ( 'c
+     , Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+     )
+     Gpu.Gpu_partition_order.step
+  -> (unit, stopped) result
+(** Runs one step of the plan that {!destroy} runs. [Destroy] asks [write] to
+    remove the GPU instance, by the profile id and the placement that the GPU
+    itself shows, and is [Ok] when [write] reports it removed. The other steps
+    are not built by {!destroy}, so reaching one is a bug: it raises
+    [INTERNAL_ERROR]. Exposed for testing. *)
+
 val destroy :
      __context:Context.t
   -> self:API.ref_GPU_partition
   -> read:
        (   __context:Context.t
         -> card:API.ref_PGPU
-        -> (('c, 'd) Gpu_partition_helper.observation, string) result
+        -> ( ( 'c
+             , Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+             )
+             Gpu_partition_helper.observation
+           , string
+           )
+           result
+       )
+  -> write:
+       (   __context:Context.t
+        -> card:API.ref_PGPU
+        -> profile_id:int
+        -> start:int
+        -> Gpu_partition_probe.destroy_outcome
        )
   -> hold:hold
   -> unit
-(** [destroy ~__context ~self ~read ~hold] deletes the row [self] when its
-    partition is not on the GPU; it removes no partition from the GPU. [read]
+(** [destroy ~__context ~self ~read ~write ~hold] removes the partition of the
+    row [self] from its GPU if it is there, and deletes the row. [read]
     observes the GPU, and runs inside [hold]; an [Error] says why it could not.
-    Raises [NOT_SUPPORTED_DURING_UPGRADE] while the pool is being updated or
-    upgraded.
-    If the GPU is gone from the database, the row is deleted and nothing is
-    read. Otherwise, with the GPU read:
-    - it shows the partition: [GPU_PARTITION_REQUEST_REFUSED], the row stays;
-    - it does not, and VMs use the row: [GPU_PARTITION_IN_USE_BY_VM];
-    - it does not, and no VM does: the row is deleted, and the partitions of
-      the read that this row kept from being recorded are recorded now;
-    - the GPU could not be read (its VF count included), or its observation
-      contradicts itself or cannot tell whether the GPU has partitions:
-      [GPU_PARTITION_HELPER_UNAVAILABLE];
+    [write] removes the GPU instance of a profile id that starts at a
+    placement, and runs inside [hold] too. Raises [NOT_SUPPORTED_DURING_UPGRADE]
+    while the pool is being updated or upgraded. If the GPU is gone from the
+    database, the row is deleted and nothing is read. Otherwise, with the GPU
+    observed:
+    - VMs use the row: [GPU_PARTITION_IN_USE_BY_VM];
+    - it does not show the partition: the row is deleted, and the partitions
+      of the read that this row kept from being recorded are recorded now;
+    - it shows the partition, and the observation allows removing it: [write]
+      runs. If it reports the partition removed or already gone, the row is
+      deleted, then the GPU is observed again and its partitions recorded,
+      unless that read fails;
+    - it shows the partition, and the observation does not allow removing it
+      (no SR-IOV, a mode that cannot be read or is pending, a GPU that cannot
+      be divided, partitions without VFs, partitions that cannot be read, or
+      readings that disagree): [GPU_PARTITION_REQUEST_REFUSED] with the reason
+      [no_sriov], [mode_unreadable], [not_divisible], [mode_pending],
+      [partitions_without_vfs], [partitions_unreadable] or [contradiction], and
+      a message; the row stays;
+    - [write] refuses, having changed nothing: [GPU_PARTITION_REQUEST_REFUSED];
+    - [write] removed part of the partition: [GPU_PARTITION_OPERATION_INCOMPLETE],
+      and the row stays [destroying];
+    - [write] has no known outcome: the GPU is observed again; the row is
+      deleted if that read no longer shows the partition, and otherwise stays
+      [destroying] with [GPU_PARTITION_HELPER_UNAVAILABLE];
+    - the GPU could not be read (its VF count included), or it shows no
+      partition and its observation contradicts itself or cannot tell whether
+      it has partitions: [GPU_PARTITION_HELPER_UNAVAILABLE] with the reason
+      [card_not_read], or the reason the read gives;
     - the hold stays busy: [OTHER_OPERATION_IN_PROGRESS].
 
-    A VGPU's partition reference to the deleted row is not cleared here: it
-    dangles until the garbage collector runs {!clear_destroyed_refs}, and
-    {!resolve_ref} reads it as [Destroyed] meanwhile. *)
+    A call again on a [destroying] row finishes the work. A VGPU's partition
+    reference to the deleted row is not cleared here: it dangles until the
+    garbage collector runs {!clear_destroyed_refs}, and {!resolve_ref} reads it
+    as [Destroyed] meanwhile. *)
 
 (** {2 Clearing} *)
 

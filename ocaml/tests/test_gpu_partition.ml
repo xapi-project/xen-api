@@ -554,6 +554,9 @@ let reads observation ~__context:_ ~card:_ = Ok (observation ())
 
 let reads_nothing ~__context:_ ~card:_ = Alcotest.fail "the card was read"
 
+let writes_nothing ~__context:_ ~card:_ ~profile_id:_ ~start:_ =
+  Alcotest.fail "the card was written"
+
 let holds f = f () ; `Ran
 
 let hold_never_taken _ = Alcotest.fail "the hold was taken"
@@ -567,12 +570,23 @@ let check_refused ~__context msg code args row f =
     true
     (row_exists ~__context row)
 
+let mark ~__context row =
+  let (_ : API.gpu_partition_state) = P.mark_destroying ~__context ~self:row in
+  ()
+
+(* The coordinator's part: the mark, then the host's destroy *)
+let destroy_marked ~__context row ~read ~write ~hold =
+  P.destroy_marked ~__context ~self:row (fun () ->
+      P.destroy ~__context ~self:row ~read ~write ~hold
+  )
+
 let test_destroy_card_gone () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   Db.PGPU.destroy ~__context ~self:card.pgpu ;
-  P.destroy ~__context ~self:row ~read:reads_nothing ~hold:hold_never_taken ;
+  P.destroy ~__context ~self:row ~read:reads_nothing ~write:writes_nothing
+    ~hold:hold_never_taken ;
   Alcotest.(check bool)
     "the row is deleted, with no read and no hold" false
     (row_exists ~__context row)
@@ -581,7 +595,8 @@ let test_destroy_row_not_shown () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
-  P.destroy ~__context ~self:row ~read:(reads shows_another) ~hold:holds ;
+  P.destroy ~__context ~self:row ~read:(reads shows_another)
+    ~write:writes_nothing ~hold:holds ;
   Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
 
 let test_destroy_card_none_carved () =
@@ -589,7 +604,8 @@ let test_destroy_card_none_carved () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   let none_carved () = observe [Test_gpu_partition_helper.mig_on_none_carved] in
-  P.destroy ~__context ~self:row ~read:(reads none_carved) ~hold:holds ;
+  P.destroy ~__context ~self:row ~read:(reads none_carved) ~write:writes_nothing
+    ~hold:holds ;
   Alcotest.(check bool)
     "a card that can be divided and is not has no partition: the row is deleted"
     false
@@ -601,7 +617,7 @@ let test_destroy_card_not_applicable () =
   let row = make_row ~__context card in
   P.destroy ~__context ~self:row
     ~read:(reads (fun () -> observe [Test_gpu_partition_helper.not_applicable]))
-    ~hold:holds ;
+    ~write:writes_nothing ~hold:holds ;
   Alcotest.(check bool)
     "a card that cannot be divided has no partition: the row is deleted" false
     (row_exists ~__context row)
@@ -615,31 +631,13 @@ let test_destroy_records_withheld () =
   let withheld = instance ~profile_name:"1g" ~start:1 ~size:1 in
   P.destroy ~__context ~self:row
     ~read:(reads (fun () -> shows_partitions [withheld]))
-    ~hold:holds ;
+    ~write:writes_nothing ~hold:holds ;
   let profiles =
     Db.PGPU.get_partitions ~__context ~self:card.pgpu
     |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
   in
   Alcotest.(check (list string))
     "the partition the row withheld is now a row" ["1g"] profiles
-
-let test_destroy_row_shown () =
-  let __context = Test_common.make_test_database () in
-  let card = make_card ~__context () in
-  let row = make_row ~__context card in
-  check_refused ~__context "a partition still on the card"
-    Api_errors.gpu_partition_request_refused
-    [
-      Ref.string_of card.pgpu
-    ; "partition_on_card"
-    ; "the partition "
-      ^ Db.GPU_partition.get_uuid ~__context ~self:row
-      ^ " is still on the GPU"
-    ]
-    row
-    (fun () ->
-      P.destroy ~__context ~self:row ~read:(reads shows_the_row) ~hold:holds
-    )
 
 let test_destroy_live_occupant () =
   let __context = Test_common.make_test_database () in
@@ -655,7 +653,8 @@ let test_destroy_live_occupant () =
     [Ref.string_of row; Ref.string_of vm]
     row
     (fun () ->
-      P.destroy ~__context ~self:row ~read:(reads shows_another) ~hold:holds
+      P.destroy ~__context ~self:row ~read:(reads shows_another)
+        ~write:writes_nothing ~hold:holds
     )
 
 (* Two VMs use the row: each is its own parameter after the partition's, as
@@ -676,7 +675,8 @@ let test_destroy_two_occupants () =
   let vm2 = use_row () in
   let refused =
     try
-      P.destroy ~__context ~self:row ~read:(reads shows_another) ~hold:holds ;
+      P.destroy ~__context ~self:row ~read:(reads shows_another)
+        ~write:writes_nothing ~hold:holds ;
       None
     with Api_errors.Server_error (code, args) -> Some (code, args)
   in
@@ -701,7 +701,8 @@ let test_destroy_stale_vgpu () =
     Test_common.make_vgpu ~__context ~resident_on:card.pgpu
       ~resident_on_partition:row ~partition_layout_generation:2L ()
   in
-  P.destroy ~__context ~self:row ~read:(reads shows_another) ~hold:holds ;
+  P.destroy ~__context ~self:row ~read:(reads shows_another)
+    ~write:writes_nothing ~hold:holds ;
   Alcotest.(check bool)
     "a VGPU bound before the last re-division does not block" false
     (row_exists ~__context row)
@@ -744,7 +745,7 @@ let test_destroy_unreadable () =
                     (Xcp_pci.address_of_string Test_gpu_partition_helper.card)
            )
           )
-        ~hold:holds
+        ~write:writes_nothing ~hold:holds
     ) ;
   Alcotest.(check bool) "the row is kept" true (row_exists ~__context row)
 
@@ -757,7 +758,7 @@ let test_destroy_start_sync_held_back () =
     (helper_unavailable ~__context card "card_not_read" why) (fun () ->
       P.destroy ~__context ~self:row
         ~read:(fun ~__context:_ ~card:_ -> Error why)
-        ~hold:holds
+        ~write:writes_nothing ~hold:holds
   ) ;
   Alcotest.(check bool) "the row is kept" true (row_exists ~__context row)
 
@@ -775,8 +776,411 @@ let test_destroy_hold_busy () =
     ]
     row
     (fun () ->
-      P.destroy ~__context ~self:row ~read:reads_nothing ~hold:(fun _ -> `Busy)
+      P.destroy ~__context ~self:row ~read:reads_nothing ~write:writes_nothing
+        ~hold:(fun _ -> `Busy
+      )
     )
+
+(* -- destroy: a partition still on the card ------------------------------ *)
+
+let state_of ~__context row = Db.GPU_partition.get_state ~__context ~self:row
+
+let check_state ~__context msg expected row =
+  Alcotest.(check string)
+    msg
+    (API.gpu_partition_state_to_string expected)
+    (API.gpu_partition_state_to_string (state_of ~__context row))
+
+(* A card read that answers each call with the next of these, and fails when
+   it is read more often *)
+let reads_in_turn answers =
+  let left = ref answers in
+  fun ~__context:_ ~card:_ ->
+    match !left with
+    | answer :: rest ->
+        left := rest ;
+        answer
+    | [] ->
+        Alcotest.fail "the card was read more often than expected"
+
+let none_carved () = observe [Test_gpu_partition_helper.mig_on_none_carved]
+
+(* A write that keeps what it was asked to remove, and answers [outcome] *)
+let writes (outcome : Gpu_partition_probe.destroy_outcome) calls ~__context:_
+    ~card:_ ~profile_id ~start =
+  calls := !calls @ [(profile_id, start)] ;
+  outcome
+
+let removed = Alcotest.(list (pair int int))
+
+let unavailable_unknown ~__context card message =
+  helper_unavailable ~__context card "destroy_outcome_unknown"
+    (message ^ "; call destroy again")
+
+let refused_with ~__context card reason message =
+  Api_errors.(
+    Server_error
+      (gpu_partition_request_refused, [Ref.string_of card.pgpu; reason; message])
+  )
+
+let test_destroy_on_card () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let calls = ref [] in
+  P.destroy ~__context ~self:row
+    ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+    ~write:(writes Reported calls) ~hold:holds ;
+  Alcotest.check removed "the helper is asked for the card's own profile id"
+    [(47, 0)]
+    !calls ;
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
+
+let test_destroy_marks_before_card_step () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let seen = ref None in
+  let write ~__context ~card:_ ~profile_id:_ ~start:_ =
+    seen := Some (state_of ~__context row) ;
+    Gpu_partition_probe.Reported
+  in
+  destroy_marked ~__context row
+    ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+    ~write ~hold:holds ;
+  Alcotest.(check (option string))
+    "the row is destroying when the card step runs" (Some "destroying")
+    (Option.map API.gpu_partition_state_to_string !seen)
+
+let test_destroy_deletes_before_re_read () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let row_gone_at_re_read = ref None in
+  let reads_after_delete =
+    let first = ref true in
+    fun ~__context ~card:_ ->
+      if !first then (
+        first := false ;
+        Ok (shows_the_row ())
+      ) else (
+        row_gone_at_re_read := Some (not (row_exists ~__context row)) ;
+        Ok (none_carved ())
+      )
+  in
+  P.destroy ~__context ~self:row ~read:reads_after_delete
+    ~write:(writes Reported (ref []))
+    ~hold:holds ;
+  Alcotest.(check (option bool))
+    "the card is read again, and the row is gone then" (Some true)
+    !row_gone_at_re_read ;
+  Alcotest.(check bool)
+    "the row is gone at the end" false
+    (row_exists ~__context row)
+
+let test_destroy_re_read_fails () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  P.destroy ~__context ~self:row
+    ~read:(reads_in_turn [Ok (shows_the_row ()); Error "not read"])
+    ~write:(writes Reported (ref []))
+    ~hold:holds ;
+  Alcotest.(check bool)
+    "the row is deleted on the helper's report" false
+    (row_exists ~__context row)
+
+let test_destroy_on_card_records_withheld () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let withheld = instance ~profile_name:"1g" ~start:1 ~size:1 in
+  P.destroy ~__context ~self:row
+    ~read:
+      (reads_in_turn [Ok (shows_the_row ()); Ok (shows_partitions [withheld])])
+    ~write:(writes Reported (ref []))
+    ~hold:holds ;
+  let profiles =
+    Db.PGPU.get_partitions ~__context ~self:card.pgpu
+    |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
+  in
+  Alcotest.(check (list string))
+    "the partition the row withheld is a row after the destroy" ["1g"] profiles
+
+(* The helper refuses before it changes the card: the row is as it was *)
+let refusal_gives_the_row_back name refusal =
+  let test () =
+    let __context = Test_common.make_test_database () in
+    let card = make_card ~__context () in
+    let row = make_row ~__context card in
+    Alcotest.check_raises "the destroy is refused"
+      (refused_with ~__context card
+         (Gpu_partition_probe.refusal_reason refusal)
+         (Gpu_partition_probe.refusal_message refusal)
+      )
+      (fun () ->
+        destroy_marked ~__context row
+          ~read:(reads_in_turn [Ok (shows_the_row ())])
+          ~write:(writes (Refused refusal) (ref []))
+          ~hold:holds
+      ) ;
+    check_state ~__context "the row is present again" `present row ;
+    Alcotest.(check bool) "the row is kept" true (row_exists ~__context row)
+  in
+  (name, `Quick, test)
+
+let test_destroy_partly_done () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  mark ~__context row ;
+  Alcotest.check_raises "the destroy is incomplete"
+    Api_errors.(
+      Server_error
+        ( gpu_partition_operation_incomplete
+        , [
+            Ref.string_of card.pgpu
+          ; "ci_destroyed_gi_kept"
+          ; "its GPU instance stayed; call destroy again"
+          ]
+        )
+    )
+    (fun () ->
+      P.destroy ~__context ~self:row
+        ~read:(reads_in_turn [Ok (shows_the_row ())])
+        ~write:(writes (Incomplete "its GPU instance stayed") (ref []))
+        ~hold:holds
+    ) ;
+  check_state ~__context "the row stays destroying" `destroying row
+
+let test_destroy_marked_partly_done_stays_destroying () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  check_state ~__context "the row starts present" `present row ;
+  let raised =
+    try
+      destroy_marked ~__context row
+        ~read:(reads_in_turn [Ok (shows_the_row ())])
+        ~write:(writes (Incomplete "its GPU instance stayed") (ref []))
+        ~hold:holds ;
+      false
+    with Api_errors.Server_error _ -> true
+  in
+  Alcotest.(check bool) "the destroy is refused" true raised ;
+  check_state ~__context "the mark is kept" `destroying row
+
+let test_destroy_marked_unknown_outcome_stays_destroying () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  check_state ~__context "the row starts present" `present row ;
+  Alcotest.check_raises "the destroy cannot say what happened"
+    (unavailable_unknown ~__context card "no answer") (fun () ->
+      destroy_marked ~__context row
+        ~read:(reads_in_turn [Ok (shows_the_row ()); Error "not read"])
+        ~write:(writes (Unknown_outcome "no answer") (ref []))
+        ~hold:holds
+  ) ;
+  check_state ~__context "the mark is kept" `destroying row
+
+(* A VM books the partition after the mark and before the host's check: the
+   refusal gives the mark back *)
+let test_destroy_marked_booked_after_the_mark () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let vm = Test_common.make_vm ~__context () in
+  let read ~__context ~card:c =
+    let _vgpu =
+      Test_common.make_vgpu ~__context ~vM:vm ~resident_on:card.pgpu
+        ~resident_on_partition:row ~partition_layout_generation:3L ()
+    in
+    reads shows_the_row ~__context ~card:c
+  in
+  check_refused ~__context "a partition booked after the mark"
+    Api_errors.gpu_partition_in_use_by_vm
+    [Ref.string_of row; Ref.string_of vm]
+    row
+    (fun () ->
+      destroy_marked ~__context row ~read ~write:writes_nothing ~hold:holds
+    ) ;
+  check_state ~__context "the mark is given back" `present row
+
+let test_destroy_unknown_outcome () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  mark ~__context row ;
+  Alcotest.check_raises "the destroy cannot say what happened"
+    (unavailable_unknown ~__context card "no answer") (fun () ->
+      P.destroy ~__context ~self:row
+        ~read:(reads_in_turn [Ok (shows_the_row ()); Error "not read"])
+        ~write:(writes (Unknown_outcome "no answer") (ref []))
+        ~hold:holds
+  ) ;
+  check_state ~__context "the row stays destroying" `destroying row
+
+let test_destroy_unknown_outcome_partition_still_shown () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  mark ~__context row ;
+  Alcotest.check_raises "the card still shows the partition"
+    (unavailable_unknown ~__context card "no answer") (fun () ->
+      P.destroy ~__context ~self:row
+        ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (shows_the_row ())])
+        ~write:(writes (Unknown_outcome "no answer") (ref []))
+        ~hold:holds
+  ) ;
+  check_state ~__context "the row stays destroying" `destroying row
+
+let test_destroy_unknown_outcome_partition_gone () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  mark ~__context row ;
+  P.destroy ~__context ~self:row
+    ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+    ~write:(writes (Unknown_outcome "no report") (ref []))
+    ~hold:holds ;
+  Alcotest.(check bool)
+    "a good read that no longer shows the partition deletes the row" false
+    (row_exists ~__context row)
+
+let test_destroy_recall_partition_gone () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.GPU_partition.set_state ~__context ~self:row ~value:`destroying ;
+  P.destroy ~__context ~self:row ~read:(reads shows_another)
+    ~write:writes_nothing ~hold:holds ;
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
+
+let test_destroy_recall_retries () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.GPU_partition.set_state ~__context ~self:row ~value:`destroying ;
+  let calls = ref [] in
+  P.destroy ~__context ~self:row
+    ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+    ~write:(writes Reported calls) ~hold:holds ;
+  Alcotest.check removed "the card step runs once more" [(47, 0)] !calls ;
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
+
+let test_destroy_bound_vgpu_before_mark () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let vm = Test_common.make_vm ~__context () in
+  let _vgpu =
+    Test_common.make_vgpu ~__context ~vM:vm ~resident_on:card.pgpu
+      ~resident_on_partition:row ~partition_layout_generation:3L ()
+  in
+  Alcotest.check_raises "a partition a VM uses is not marked"
+    Api_errors.(
+      Server_error
+        (gpu_partition_in_use_by_vm, [Ref.string_of row; Ref.string_of vm])
+    )
+    (fun () -> mark ~__context row) ;
+  check_state ~__context "the row is still present" `present row
+
+let test_destroy_hold_busy_restores_present () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  check_refused ~__context "a hold busy past its bound"
+    Api_errors.other_operation_in_progress
+    [
+      "host"
+    ; Ref.string_of card.host
+    ; "apply_gpu_partitioning"
+    ; Ref.string_of Ref.null
+    ]
+    row
+    (fun () ->
+      destroy_marked ~__context row ~read:reads_nothing ~write:writes_nothing
+        ~hold:(fun _ -> `Busy
+      )
+    ) ;
+  check_state ~__context "the mark is given back" `present row
+
+let test_destroy_entry_read_failure_restores_present () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Alcotest.check_raises "the card is not read"
+    (helper_unavailable ~__context card "card_not_read" "not read") (fun () ->
+      destroy_marked ~__context row
+        ~read:(reads_in_turn [Error "not read"])
+        ~write:writes_nothing ~hold:holds
+  ) ;
+  check_state ~__context "the mark is given back" `present row
+
+(* A call again that finds the row destroying, as an incomplete destroy or one
+   of unknown outcome left it, must not give the mark back when it is refused:
+   the card may be half destroyed *)
+let test_recall_after_incomplete_finds_busy_hold () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.GPU_partition.set_state ~__context ~self:row ~value:`destroying ;
+  check_refused ~__context "a hold busy past its bound"
+    Api_errors.other_operation_in_progress
+    [
+      "host"
+    ; Ref.string_of card.host
+    ; "apply_gpu_partitioning"
+    ; Ref.string_of Ref.null
+    ]
+    row
+    (fun () ->
+      destroy_marked ~__context row ~read:reads_nothing ~write:writes_nothing
+        ~hold:(fun _ -> `Busy
+      )
+    ) ;
+  check_state ~__context "the row stays destroying" `destroying row
+
+let test_recall_after_unknown_outcome_failed_entry_read () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.GPU_partition.set_state ~__context ~self:row ~value:`destroying ;
+  Alcotest.check_raises "the card is not read"
+    (helper_unavailable ~__context card "card_not_read" "not read") (fun () ->
+      destroy_marked ~__context row
+        ~read:(reads_in_turn [Error "not read"])
+        ~write:writes_nothing ~hold:holds
+  ) ;
+  check_state ~__context "the row stays destroying" `destroying row
+
+(* A step that destroy does not build is a bug, and is raised as one, before
+   anything is written *)
+let raises_internal_error_for_a_step_destroy_does_not_build step () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  Alcotest.check_raises "the step is not built by destroy"
+    Api_errors.(
+      Server_error
+        (internal_error, ["a step that GPU_partition.destroy does not build"])
+    )
+    (fun () ->
+      let (_ : (unit, P.stopped) result) =
+        P.exec_step ~__context ~card:card.pgpu ~write:writes_nothing step
+      in
+      ()
+    )
+
+let test_exec_vf_enable =
+  raises_internal_error_for_a_step_destroy_does_not_build Order.Vf_enable
+
+let test_exec_divide =
+  raises_internal_error_for_a_step_destroy_does_not_build (Order.Divide ())
+
+let test_exec_undivide =
+  raises_internal_error_for_a_step_destroy_does_not_build
+    (Order.Undivide (instance ~profile_name:"2g" ~start:0 ~size:2))
 
 let test_destroy_rolling_upgrade () =
   let __context = Test_common.make_test_database () in
@@ -787,7 +1191,8 @@ let test_destroy_rolling_upgrade () =
     ~key:Xapi_globs.rolling_upgrade_in_progress ~value:"true" ;
   check_refused ~__context "a rolling upgrade"
     Api_errors.not_supported_during_upgrade [] row (fun () ->
-      P.destroy ~__context ~self:row ~read:(reads shows_another) ~hold:holds
+      P.destroy ~__context ~self:row ~read:(reads shows_another)
+        ~write:writes_nothing ~hold:holds
   )
 
 (* Deleting the row writes nothing to the card, so a refusal of the order
@@ -807,7 +1212,8 @@ let deletes_the_row_despite expected observation () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
-  P.destroy ~__context ~self:row ~read:(reads observation) ~hold:holds ;
+  P.destroy ~__context ~self:row ~read:(reads observation) ~write:writes_nothing
+    ~hold:holds ;
   Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
 
 let refused_for_a_refusal_that_cannot_be_trusted expected observation reason
@@ -818,7 +1224,8 @@ let refused_for_a_refusal_that_cannot_be_trusted expected observation reason
   let row = make_row ~__context card in
   Alcotest.check_raises "an answer that cannot be trusted"
     (helper_unavailable ~__context card reason message) (fun () ->
-      P.destroy ~__context ~self:row ~read:(reads observation) ~hold:holds
+      P.destroy ~__context ~self:row ~read:(reads observation)
+        ~write:writes_nothing ~hold:holds
   ) ;
   Alcotest.(check bool) "the row is kept" true (row_exists ~__context row)
 
@@ -879,6 +1286,81 @@ let partitions_without_vfs () =
   shows_partitions ~num_vfs:(vfs (Some 0))
     [instance ~profile_name:"1g" ~start:4 ~size:1]
 
+(* The card shows the row's partition, and the observation does not allow
+   removing it: nothing is written, and the call is refused with the order's
+   refusal. The row stays *)
+let refused_on_the_card expected (reason, message) observation () =
+  check_refusal expected observation ;
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  check_refused ~__context "the card's state does not allow the removal"
+    Api_errors.gpu_partition_request_refused
+    [Ref.string_of card.pgpu; reason; message]
+    row
+    (fun () ->
+      P.destroy ~__context ~self:row ~read:(reads observation)
+        ~write:writes_nothing ~hold:holds
+    ) ;
+  check_state ~__context "the row is untouched" `present row
+
+let row_partition = instance ~profile_name:"2g" ~start:0 ~size:2
+
+let row_shown_without_vfs () =
+  shows_partitions ~num_vfs:(vfs (Some 0)) [row_partition]
+
+let row_shown_without_sriov () =
+  shows_partitions ~num_vfs:(vfs None) [row_partition]
+
+let row_shown_with_a_changing_vf_count () =
+  let counts = ref [Some 0; Some 16] in
+  let num_vfs _ =
+    match !counts with
+    | count :: rest ->
+        counts := rest ;
+        Ok count
+    | [] ->
+        Alcotest.fail "the VF count was read a third time"
+  in
+  shows_partitions ~num_vfs [row_partition]
+
+(* The partition is shown, and the card's mode changes at its next reset: the
+   reply is decoded as the helper's reply, so that the mode is the decoder's *)
+let row_shown_with_a_pending_mode () =
+  observe
+    [
+      Test_gpu_partition_helper.(
+        partitions_reply [row_partition] |> with_mig (mig_mode Enabled Disabled)
+      )
+    ]
+
+let test_destroy_shown_without_vfs =
+  refused_on_the_card Order.Partitions_without_vfs
+    ( "partitions_without_vfs"
+    , "the GPU shows partitions while its VFs are disabled"
+    )
+    row_shown_without_vfs
+
+let test_destroy_shown_without_sriov =
+  refused_on_the_card Order.No_sriov
+    ("no_sriov", "the GPU does not support SR-IOV")
+    row_shown_without_sriov
+
+let test_destroy_shown_with_a_changing_vf_count =
+  refused_on_the_card Order.Contradiction
+    ( "contradiction"
+    , "two reads of the GPU disagree (for example its VF count changed between \
+       them); try again"
+    )
+    row_shown_with_a_changing_vf_count
+
+let test_destroy_shown_with_a_pending_mode =
+  refused_on_the_card Order.Mode_pending
+    ( "mode_pending"
+    , "the partition mode changes at the GPU's next reset; reset it first"
+    )
+    row_shown_with_a_pending_mode
+
 let test_destroy_mixed_platform_versions () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
@@ -889,7 +1371,8 @@ let test_destroy_mixed_platform_versions () =
     ~key:Xapi_globs._platform_version "8.5.0" ;
   check_refused ~__context "hosts of different platform versions"
     Api_errors.not_supported_during_upgrade [] row (fun () ->
-      P.destroy ~__context ~self:row ~read:(reads shows_another) ~hold:holds
+      P.destroy ~__context ~self:row ~read:(reads shows_another)
+        ~write:writes_nothing ~hold:holds
   )
 
 let test =
@@ -948,7 +1431,6 @@ let test =
     , `Quick
     , test_destroy_records_withheld
     )
-  ; ("row_shown_by_read_is_refused_and_kept", `Quick, test_destroy_row_shown)
   ; ( "row_with_live_occupant_is_refused_and_kept"
     , `Quick
     , test_destroy_live_occupant
@@ -969,6 +1451,37 @@ let test =
     , `Quick
     , test_destroy_mixed_platform_versions
     )
+  ; ( "shown_partition_on_a_gpu_without_vfs_is_refused_and_kept"
+    , `Quick
+    , test_destroy_shown_without_vfs
+    )
+  ; ( "shown_partition_on_a_gpu_without_sriov_is_refused_and_kept"
+    , `Quick
+    , test_destroy_shown_without_sriov
+    )
+  ; ( "shown_partition_with_a_changing_vf_count_is_refused_and_kept"
+    , `Quick
+    , test_destroy_shown_with_a_changing_vf_count
+    )
+  ; ( "shown_partition_with_a_pending_mode_is_refused_and_kept"
+    , `Quick
+    , test_destroy_shown_with_a_pending_mode
+    )
+  ; ( "marked_row_stays_destroying_when_the_destroy_is_partly_done"
+    , `Quick
+    , test_destroy_marked_partly_done_stays_destroying
+    )
+  ; ( "marked_row_stays_destroying_when_the_outcome_is_unknown"
+    , `Quick
+    , test_destroy_marked_unknown_outcome_stays_destroying
+    )
+  ; ( "marked_row_is_given_back_when_booked_after_the_mark"
+    , `Quick
+    , test_destroy_marked_booked_after_the_mark
+    )
+  ; ("vf_enable_is_not_built_by_destroy", `Quick, test_exec_vf_enable)
+  ; ("divide_is_not_built_by_destroy", `Quick, test_exec_divide)
+  ; ("undivide_is_not_built_by_destroy", `Quick, test_exec_undivide)
   ; ("contradiction_is_refused_and_kept", `Quick, test_destroy_contradiction)
   ; ( "unreadable_partitions_are_refused_and_kept"
     , `Quick
@@ -994,5 +1507,80 @@ let test =
     , `Quick
     , deletes_the_row_despite Order.Partitions_without_vfs
         partitions_without_vfs
+    )
+  ; ( "on_card_partition_is_destroyed_then_row_deleted"
+    , `Quick
+    , test_destroy_on_card
+    )
+  ; ( "row_is_destroying_before_the_card_step"
+    , `Quick
+    , test_destroy_marks_before_card_step
+    )
+  ; ( "row_deleted_on_verb_report_before_re_read"
+    , `Quick
+    , test_destroy_deletes_before_re_read
+    )
+  ; ( "re_read_failure_after_reported_destroy_still_deletes_row"
+    , `Quick
+    , test_destroy_re_read_fails
+    )
+  ; ( "withheld_partition_is_recorded_after_on_card_destroy"
+    , `Quick
+    , test_destroy_on_card_records_withheld
+    )
+  ; refusal_gives_the_row_back "verb_refuses_in_use_row_back_to_present"
+      (In_use "a vGPU runs on it")
+  ; refusal_gives_the_row_back
+      "missing_write_verb_is_refused_row_back_to_present" No_write_verb
+  ; refusal_gives_the_row_back
+      "driver_below_floor_is_refused_row_back_to_present"
+      (Driver_too_old "595.79")
+  ; refusal_gives_the_row_back "expect_mismatch_is_refused_row_back_to_present"
+      (Expect_mismatch "another partition is there")
+  ; refusal_gives_the_row_back "gpu_lock_refused_row_back_to_present"
+      (Lock_refused "the lock stayed busy")
+  ; ( "partly_done_keeps_row_destroying_and_says_incomplete"
+    , `Quick
+    , test_destroy_partly_done
+    )
+  ; ( "unknown_outcome_keeps_row_destroying"
+    , `Quick
+    , test_destroy_unknown_outcome
+    )
+  ; ( "unknown_outcome_with_partition_still_shown_keeps_row_destroying"
+    , `Quick
+    , test_destroy_unknown_outcome_partition_still_shown
+    )
+  ; ( "unknown_outcome_then_good_read_without_partition_deletes_row"
+    , `Quick
+    , test_destroy_unknown_outcome_partition_gone
+    )
+  ; ( "recall_on_destroying_row_whose_partition_is_gone_deletes_it"
+    , `Quick
+    , test_destroy_recall_partition_gone
+    )
+  ; ( "recall_on_destroying_row_retries_the_card_step"
+    , `Quick
+    , test_destroy_recall_retries
+    )
+  ; ( "bound_vgpu_is_refused_before_the_mark"
+    , `Quick
+    , test_destroy_bound_vgpu_before_mark
+    )
+  ; ( "hold_busy_restores_present"
+    , `Quick
+    , test_destroy_hold_busy_restores_present
+    )
+  ; ( "recall_after_incomplete_that_finds_busy_hold_keeps_destroying"
+    , `Quick
+    , test_recall_after_incomplete_finds_busy_hold
+    )
+  ; ( "recall_after_unknown_outcome_with_failed_entry_read_keeps_destroying"
+    , `Quick
+    , test_recall_after_unknown_outcome_failed_entry_read
+    )
+  ; ( "entry_read_failure_restores_present"
+    , `Quick
+    , test_destroy_entry_read_failure_restores_present
     )
   ]
