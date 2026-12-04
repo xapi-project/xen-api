@@ -49,8 +49,8 @@ This design lets an SMAPIv1 SR use the backend mirror, VDI by VDI:
   from the same toolstack source that does not declare it is unaffected.
 - Implement the existing SMAPIv2 `DATA.mirror`, `DATA.stat` and
   `DATA.import_activate`, and a new `DATA.mirror_supported`, for SMAPIv1 SRs
-  on top of them; and add a SMAPIv2 `DATA.cancel` for both SMAPIv1 and
-  SMAPIv3 SRs, which today have no way to stop a backend mirror.
+  on top of them; and add a SMAPIv2 `DATA.cancel` for SMAPIv1 SRs, which
+  today have no way to stop a backend mirror.
 - Choose the migration implementation per VDI rather than per SR, before
   anything is created on the destination: a VDI whose SR declares
   `VDI_MIRROR_NBD` and whose backend answers that it mirrors it takes the
@@ -291,13 +291,13 @@ xapi learns that from `vdi_mirror_stat`.
 
 Two new SMAPIv2 calls are needed:
 
-- `DATA.mirror_supported dbg sr vdi`, returning a boolean. For SMAPIv3 SRs it
-  returns true without asking the plugin, because a SMAPIv3 backend always
-  mirrors its own VDIs.
-- `DATA.cancel dbg sr vdi vm operation`, stopping a backend mirror. For
-  SMAPIv3 SRs it calls the plugin's `Data.cancel`, which exists in the plugin
-  interface but which xapi has never called; the SMAPIv3 SXM work needs it
-  too.
+- `DATA.mirror_supported dbg sr vdi`, returning a boolean. xapi does not call
+  it for SMAPIv3 SRs: a SMAPIv3 backend always mirrors its own VDIs, so
+  xapi-storage-script leaves it unimplemented.
+- `DATA.cancel dbg sr vdi vm operation`, stopping a backend mirror. It is
+  unimplemented for SMAPIv3 SRs: their mirror stops when the VDI is
+  deactivated. Calling the plugin's `Data.cancel`, which xapi has never
+  called, is left to the SMAPIv3 SXM work.
 
 For SMAPIv1 SRs, `storage_smapiv1.ml` implements:
 
@@ -309,9 +309,8 @@ For SMAPIv1 SRs, `storage_smapiv1.ml` implements:
 - `DATA.stat dbg sr vdi vm operation`: call `vdi_mirror_stat`.
 - `DATA.cancel dbg sr vdi vm operation`: call `vdi_mirror_cancel`.
 
-Xapi's mirror stop and failure paths call `DATA.cancel` for every VDI that
-took the backend mirror, whichever SMAPI version its SR uses, so there is one
-cancel path for both.
+Xapi's mirror stop and failure paths call `DATA.cancel` for every VDI on a
+SMAPIv1 SR that took the backend mirror.
 
 `DATA.get_nbd_server` for SMAPIv1 SRs stops guessing tapdisk socket names
 when the datapath's attach result has an `Nbd` implementation, and returns

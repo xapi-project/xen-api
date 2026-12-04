@@ -205,6 +205,12 @@ module DATA = struct
   let stat ctx ~dbg ~sr ~vdi ~vm ~key =
     Storage_interface.unimplemented __FUNCTION__
 
+  (* A backend that does not implement [mirror] mirrors none of its VDIs. *)
+  let mirror_supported ctx ~dbg ~sr ~vdi = false
+
+  let cancel ctx ~dbg ~sr ~vdi ~vm ~key =
+    Storage_interface.unimplemented __FUNCTION__
+
   let import_activate ctx ~dbg ~dp ~sr ~vdi ~vm =
     Storage_interface.unimplemented __FUNCTION__
 

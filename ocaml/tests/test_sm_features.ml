@@ -148,6 +148,17 @@ let test_sequences =
     ; smapiv2_features= ["SR_PROBE/5"]
     ; sm= {capabilities= ["SR_PROBE"]; features= [("SR_PROBE", 5L)]}
     }
+  ; (* Test that VDI_MIRROR_NBD is known, and distinct from VDI_MIRROR. *)
+    {
+      raw= ["VDI_MIRROR"; "VDI_MIRROR_NBD"]
+    ; smapiv1_features= [(Vdi_mirror, 1L); (Vdi_mirror_nbd, 1L)]
+    ; smapiv2_features= ["VDI_MIRROR/1"; "VDI_MIRROR_NBD/1"]
+    ; sm=
+        {
+          capabilities= ["VDI_MIRROR"; "VDI_MIRROR_NBD"]
+        ; features= [("VDI_MIRROR", 1L); ("VDI_MIRROR_NBD", 1L)]
+        }
+    }
   ; (* Test that unversioned features are implicitly parsed as version 1. *)
     {
       raw= ["VDI_RESIZE"]
