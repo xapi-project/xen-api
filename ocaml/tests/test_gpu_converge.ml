@@ -263,7 +263,7 @@ let written answer =
   Db.PGPU.set_partition_mode ~__context ~self:pgpu ~value:`disabled ;
   Db.PGPU.set_partition_requested ~__context ~self:pgpu ~value:3L ;
   Db.PGPU.set_partition_applied ~__context ~self:pgpu ~value:2L ;
-  C.record_answer ~__context ~pgpu answer ;
+  C.record_answer ~__context ~pgpu ~retry:ignore answer ;
   ( API.partition_mode_to_string
       (Db.PGPU.get_partition_mode ~__context ~self:pgpu)
   , Db.PGPU.get_partition_applied ~__context ~self:pgpu
@@ -301,6 +301,32 @@ let answers =
       (C.Failed (C.Step_declined (Probe.Helper_refused "no")))
   ]
 
+(* How many times the host's GPUs were asked to be read again for an answer *)
+let retries_after answer expected name =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let __context, _, pgpu = host_setup () in
+  let asked = ref 0 in
+  C.record_answer ~__context ~pgpu ~retry:(fun () -> incr asked) answer ;
+  Alcotest.(check int) "reads asked for" expected !asked
+
+let retries =
+  [
+    retries_after
+      (C.Failed (C.Incomplete {message= "m"; read= false}))
+      1 "a run whose outcome is unknown queues the host's re-read"
+  ; retries_after
+      (C.Failed (C.Incomplete {message= "m"; read= true}))
+      1 "a run that left the mode off queues the host's re-read"
+  ; retries_after (C.Failed (C.Not_read "m")) 1
+      "a run whose GPU cannot be read queues the host's re-read"
+  ; retries_after (C.Failed (C.Refused Gpu.Gpu_partition_order.Not_divisible)) 0
+      "a refused run queues no re-read"
+  ; retries_after (C.Failed (C.Step_declined (Probe.Helper_refused "no"))) 0
+      "a declined step queues no re-read"
+  ; retries_after (C.Owed C.Occupied) 0 "an owed run queues no re-read"
+  ; retries_after C.Done 0 "a good run queues no re-read"
+  ]
+
 let host =
   [
     Alcotest.test_case "a request that no longer names itself is superseded"
@@ -313,4 +339,4 @@ let host =
       `Quick a_request_on_a_host_that_cannot_change_the_gpu_stays_owed
   ]
 
-let test = converges @ gates @ resolves @ answers @ host
+let test = converges @ gates @ resolves @ answers @ retries @ host

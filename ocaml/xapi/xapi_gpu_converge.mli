@@ -75,8 +75,16 @@ val describe_owed : owed -> string
 val raise_failure : card:API.ref_PGPU -> host:API.ref_host -> failure -> 'a
 (** The error that the setter's call answers *)
 
-val record_answer : __context:Context.t -> pgpu:API.ref_PGPU -> answer -> unit
+val record_answer :
+     __context:Context.t
+  -> pgpu:API.ref_PGPU
+  -> retry:(unit -> unit)
+  -> answer
+  -> unit
 (** Writes what the converge learnt: [partition_applied] follows
     [partition_requested] when done; a mode that waits for a reset is
     [enable_on_reboot]; a failed step that left the outcome unknown keeps the
-    GPU's mode [possibly_enabled]. Other answers write nothing *)
+    GPU's mode [possibly_enabled]. Other answers write nothing. A step whose
+    outcome is unknown or that left the mode off, or a GPU that could not be
+    read, also calls [retry], which the caller uses to have the GPUs read
+    again; no other answer does *)

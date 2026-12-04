@@ -301,8 +301,11 @@ let raise_failure ~card ~host failure =
 
 (* Writes what the converge learnt about the card, for a later converge to
    finish: the request's count on success, a mode that waits for a reset, or
-   a mode that may have changed *)
-let record_answer ~__context ~pgpu = function
+   a mode that may have changed. A run that failed to change the card or to
+   read it asks for the host's GPUs to be read again soon, which writes back
+   the mode they really have; a refusal or a declined step changed
+   nothing, so reading again would find nothing new *)
+let record_answer ~__context ~pgpu ~retry = function
   | Done ->
       Db.PGPU.set_partition_applied ~__context ~self:pgpu
         ~value:(Db.PGPU.get_partition_requested ~__context ~self:pgpu)
@@ -312,7 +315,9 @@ let record_answer ~__context ~pgpu = function
       ()
   | Failed (Incomplete {read= false; _}) ->
       Xapi_pgpu.set_possibly_enabled_or ~__context ~otherwise:`possibly_enabled
-        pgpu
-  | Failed
-      (Incomplete {read= true; _} | Not_read _ | Refused _ | Step_declined _) ->
+        pgpu ;
+      retry ()
+  | Failed (Incomplete {read= true; _} | Not_read _) ->
+      retry ()
+  | Failed (Refused _ | Step_declined _) ->
       ()

@@ -3445,7 +3445,7 @@ let refuse_superseded ~pgpu =
 
 (* The converge of one GPU toward turning its MIG mode on, under the hold.
    What it could not do is written for a later converge to finish *)
-let converge_partition_mode ~held ~__context ~host ~pgpu =
+let converge_partition_mode ~held ~__context ~host ~pgpu ~retry =
   let module C = Xapi_gpu_converge in
   let lock = Xapi_pgpu.gpu_lock in
   let gate () =
@@ -3470,7 +3470,7 @@ let converge_partition_mode ~held ~__context ~host ~pgpu =
       ~mode_on
       ~record:(Xapi_gpu_drain.record ~__context ~card:pgpu)
   in
-  C.record_answer ~__context ~pgpu answer ;
+  C.record_answer ~__context ~pgpu ~retry answer ;
   match answer with
   | C.Done ->
       ()
@@ -3503,6 +3503,7 @@ let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
     match Xapi_gpu_converge.resolve ~has_rows value with
     | `enabled ->
         converge_partition_mode ~held ~__context ~host ~pgpu
+          ~retry:retry_gpu_lock_switch
     | `inherited | `disabled | `adopted | `not_checked | `delegated ->
         debug "%s: GPU %s: nothing to apply for request %s" __FUNCTION__
           (Db.PGPU.get_uuid ~__context ~self:pgpu)
