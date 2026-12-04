@@ -732,9 +732,13 @@ val apply_gpu_partitioning_within :
 val apply_gpu_partitioning_by :
   __context:Context.t -> timeout:Mtime.Span.t -> unit
 (** {!apply_gpu_partitioning_within} with a limit, answering as PGPU.scan does:
-    success on [Done]; OPERATION_NOT_ALLOWED with a fixed reason on [Held];
-    OTHER_OPERATION_IN_PROGRESS, as {!apply_gpu_partitioning} raises it, on
-    [Retried] *)
+    succeeds when the evaluation ended well and every card run succeeded. It
+    raises, in this order: the host step's answer (OPERATION_NOT_ALLOWED with a
+    fixed reason on [Held]; OTHER_OPERATION_IN_PROGRESS, as
+    {!apply_gpu_partitioning} raises it, on [Retried]); then, when the
+    evaluation ended well, it runs {!scan_cards} for the time that is left of
+    [timeout], and raises OTHER_OPERATION_IN_PROGRESS for a busy lock, then the
+    first card failure. *)
 
 (** A proof that the lock of every evaluation of this host's GPU partitioning
     is held. Only the code that takes the lock makes one, and this module's
@@ -749,6 +753,21 @@ val with_gpu_partitioning_hold : (held -> unit) -> [`Ran | `Busy]
     the proof that the lock is held. If an
     evaluation keeps the lock for longer than 30 s (a provisional value), [f]
     does not run and the answer is [`Busy]. *)
+
+val scan_cards :
+     __context:Context.t
+  -> host:API.ref_host
+  -> timeout:Mtime.Span.t
+  -> converge:(held:held -> pgpu:API.ref_PGPU -> unit)
+  -> unit
+(** For each GPU of the host bound to the nvidia driver, runs [converge] when
+    the request stored on it resolves to turning the mode on, all under one
+    hold of the lock. Every GPU is run; the first failure is raised after the
+    last one ran. A GPU not bound to the driver is skipped, and nothing is
+    stored. Waits for the lock no longer than [timeout]; if the lock stays
+    busy, raises OTHER_OPERATION_IN_PROGRESS naming the host. The lock is held
+    for all the cards' converges, so the call can run longer than [timeout],
+    which bounds only the wait for the lock. *)
 
 val read_gpu :
      held:held
