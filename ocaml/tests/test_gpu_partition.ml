@@ -550,13 +550,15 @@ let shows_another () =
 
 (* What the reads of one observation give: [observation] is a function so
    that its phantom types are not weak *)
-let reads observation ~__context:_ ~card:_ = Ok (observation ())
+let reads observation ~held:_ ~__context:_ ~card:_ = Ok (observation ())
 
-let reads_nothing ~__context:_ ~card:_ = Alcotest.fail "the card was read"
+let reads_nothing ~held:_ ~__context:_ ~card:_ =
+  Alcotest.fail "the card was read"
 
-let writes_nothing ~__context:_ ~card:_ ~profile_id:_ ~start:_ =
+let writes_nothing ~held:_ ~__context:_ ~card:_ ~profile_id:_ ~start:_ =
   Alcotest.fail "the card was written"
 
+(* the hold's witness is a [unit] here: the host's is abstract *)
 let holds f = f () ; `Ran
 
 let hold_never_taken _ = Alcotest.fail "the hold was taken"
@@ -757,7 +759,7 @@ let test_destroy_start_sync_held_back () =
   Alcotest.check_raises "a read the start sync gate does not allow"
     (helper_unavailable ~__context card "card_not_read" why) (fun () ->
       P.destroy ~__context ~self:row
-        ~read:(fun ~__context:_ ~card:_ -> Error why)
+        ~read:(fun ~held:_ ~__context:_ ~card:_ -> Error why)
         ~write:writes_nothing ~hold:holds
   ) ;
   Alcotest.(check bool) "the row is kept" true (row_exists ~__context row)
@@ -795,7 +797,7 @@ let check_state ~__context msg expected row =
    it is read more often *)
 let reads_in_turn answers =
   let left = ref answers in
-  fun ~__context:_ ~card:_ ->
+  fun ~held:_ ~__context:_ ~card:_ ->
     match !left with
     | answer :: rest ->
         left := rest ;
@@ -806,8 +808,8 @@ let reads_in_turn answers =
 let none_carved () = observe [Test_gpu_partition_helper.mig_on_none_carved]
 
 (* A write that keeps what it was asked to remove, and answers [outcome] *)
-let writes (outcome : Gpu_partition_probe.destroy_outcome) calls ~__context:_
-    ~card:_ ~profile_id ~start =
+let writes (outcome : Gpu_partition_probe.destroy_outcome) calls ~held:_
+    ~__context:_ ~card:_ ~profile_id ~start =
   calls := !calls @ [(profile_id, start)] ;
   outcome
 
@@ -841,7 +843,7 @@ let test_destroy_marks_before_card_step () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   let seen = ref None in
-  let write ~__context ~card:_ ~profile_id:_ ~start:_ =
+  let write ~held:_ ~__context ~card:_ ~profile_id:_ ~start:_ =
     seen := Some (state_of ~__context row) ;
     Gpu_partition_probe.Reported
   in
@@ -859,7 +861,7 @@ let test_destroy_deletes_before_re_read () =
   let row_gone_at_re_read = ref None in
   let reads_after_delete =
     let first = ref true in
-    fun ~__context ~card:_ ->
+    fun ~held:_ ~__context ~card:_ ->
       if !first then (
         first := false ;
         Ok (shows_the_row ())
@@ -991,12 +993,12 @@ let test_destroy_marked_booked_after_the_mark () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   let vm = Test_common.make_vm ~__context () in
-  let read ~__context ~card:c =
+  let read ~held ~__context ~card:c =
     let _vgpu =
       Test_common.make_vgpu ~__context ~vM:vm ~resident_on:card.pgpu
         ~resident_on_partition:row ~partition_layout_generation:3L ()
     in
-    reads shows_the_row ~__context ~card:c
+    reads shows_the_row ~held ~__context ~card:c
   in
   check_refused ~__context "a partition booked after the mark"
     Api_errors.gpu_partition_in_use_by_vm
@@ -1167,7 +1169,8 @@ let raises_internal_error_for_a_step_destroy_does_not_build step () =
     )
     (fun () ->
       let (_ : (unit, P.stopped) result) =
-        P.exec_step ~__context ~card:card.pgpu ~write:writes_nothing step
+        P.exec_step ~__context ~card:card.pgpu ~write:(writes_nothing ~held:())
+          step
       in
       ()
     )

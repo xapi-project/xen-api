@@ -716,14 +716,23 @@ val apply_gpu_partitioning_by :
     OTHER_OPERATION_IN_PROGRESS, as {!apply_gpu_partitioning} raises it, on
     [Retried] *)
 
-val with_gpu_partitioning_hold : (unit -> unit) -> [`Ran | `Busy]
+(** A proof that the lock of every evaluation of this host's GPU partitioning
+    is held. Only the code that takes the lock makes one, and this module's
+    reads and writes of a GPU ask for it, so calling them outside the lock does
+    not compile. It proves the lock is held only while the function that was
+    given it runs: do not keep it. *)
+type held
+
+val with_gpu_partitioning_hold : (held -> unit) -> [`Ran | `Busy]
 (** [with_gpu_partitioning_hold f] runs [f] while holding the lock of every
-    evaluation of this host's GPU partitioning, and answers [`Ran]. If an
+    evaluation of this host's GPU partitioning, and answers [`Ran]. [f] is given
+    the proof that the lock is held. If an
     evaluation keeps the lock for longer than 30 s (a provisional value), [f]
     does not run and the answer is [`Busy]. *)
 
 val read_gpu :
-     __context:Context.t
+     held:held
+  -> __context:Context.t
   -> lock:Gpu_lock.t
   -> card:API.ref_PGPU
   -> (('c, 'd) Gpu_partition_helper.observation, string) result
@@ -732,10 +741,11 @@ val read_gpu :
     why the GPU was not read: the sync was held back or has not run, or the GPU
     lock is not engaged. A read that ran and failed is [Ok] of an unreadable
     reply. [Error] also says when the GPU's VF count cannot be read.
-    Callers hold the lock of {!with_gpu_partitioning_hold}. *)
+    Needs [held], so it runs inside {!with_gpu_partitioning_hold}. *)
 
 val destroy_instance_on_gpu :
-     __context:Context.t
+     held:held
+  -> __context:Context.t
   -> lock:Gpu_lock.t
   -> card:API.ref_PGPU
   -> profile_id:int
@@ -744,7 +754,7 @@ val destroy_instance_on_gpu :
 (** Removes the GPU instance of [profile_id] that starts at [start] from the
     one GPU [card], when this start's GPU sync has refreshed the GPU records,
     as {!read_gpu} requires; otherwise [Refused (Lock_refused _)], and nothing
-    ran. Callers hold the lock of {!with_gpu_partitioning_hold}. *)
+    ran. Needs [held], so it runs inside {!with_gpu_partitioning_hold}. *)
 
 (* Below exposed only for ease of testing *)
 

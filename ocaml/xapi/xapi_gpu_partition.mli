@@ -148,8 +148,11 @@ val occupants :
 
 (** Runs a function holding the lock that keeps the GPU's partitions from
     changing, and answers [`Ran]; or answers [`Busy], without running it, when
-    the lock stays taken for too long. *)
-type hold = (unit -> unit) -> [`Ran | `Busy]
+    the lock stays taken for too long. It gives the function a witness that the
+    lock is held, which the card's reads and writes ask for. The witness type
+    is a parameter: this module cannot make one, so its writes run only inside
+    the callback of the hold that makes it. *)
+type 'held hold = ('held -> unit) -> [`Ran | `Busy]
 
 val apply_operation_type : string
 (** The operation that OTHER_OPERATION_IN_PROGRESS names when a caller that
@@ -204,7 +207,8 @@ val destroy :
      __context:Context.t
   -> self:API.ref_GPU_partition
   -> read:
-       (   __context:Context.t
+       (   held:'held
+        -> __context:Context.t
         -> card:API.ref_PGPU
         -> ( ( 'c
              , Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
@@ -215,19 +219,21 @@ val destroy :
            result
        )
   -> write:
-       (   __context:Context.t
+       (   held:'held
+        -> __context:Context.t
         -> card:API.ref_PGPU
         -> profile_id:int
         -> start:int
         -> Gpu_partition_probe.destroy_outcome
        )
-  -> hold:hold
+  -> hold:'held hold
   -> unit
 (** [destroy ~__context ~self ~read ~write ~hold] removes the partition of the
     row [self] from its GPU if it is there, and deletes the row. [read]
-    observes the GPU, and runs inside [hold]; an [Error] says why it could not.
-    [write] removes the GPU instance of a profile id that starts at a
-    placement, and runs inside [hold] too. Raises [NOT_SUPPORTED_DURING_UPGRADE]
+    observes the GPU, and runs inside [hold], with the witness that [hold]
+    gives; an [Error] says why it could not. [write] removes the GPU instance
+    of a profile id that starts at a placement, and runs inside [hold] too.
+    Raises [NOT_SUPPORTED_DURING_UPGRADE]
     while the pool is being updated or upgraded. If the GPU is gone from the
     database, the row is deleted and nothing is read. Otherwise, with the GPU
     observed:
