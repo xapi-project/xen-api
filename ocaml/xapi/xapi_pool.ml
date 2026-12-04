@@ -1200,6 +1200,13 @@ let rec create_or_get_host_on_master __context rpc session_id (host_ref, host) :
           )
           ()
       ) ;
+      (* Copy logging remote destination *)
+      no_exn
+        (fun () ->
+          Client.Host.set_logging ~rpc ~session_id ~self:ref
+            ~value:host.API.host_logging
+        )
+        () ;
       ref
   in
   new_host_ref
@@ -2505,6 +2512,13 @@ let eject_self ~__context ~host =
             Xapi_host.disable_ssh ~__context ~self:host
       with e ->
         warn "Caught %s while restoring ssh service. Ignoring"
+          (Printexc.to_string e)
+    ) ;
+    ( try
+        Db.Host.set_logging ~__context ~self:host ~value:[] ;
+        Xapi_host.syslog_reconfigure ~__context ~host
+      with e ->
+        warn "Caught %s while removing remote syslog. Ignoring"
           (Printexc.to_string e)
     ) ;
 
