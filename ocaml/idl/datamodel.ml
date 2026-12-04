@@ -7859,6 +7859,25 @@ module GPU_group = struct
       ~params:[(Ref _gpu_group, "self", "The GPU group to update")]
       ~allowed_roles:_R_POOL_OP ()
 
+  let set_partition_mode_intent =
+    call ~name:"set_partition_mode_intent" ~lifecycle:[]
+      ~doc:
+        "Set what is wanted of the division into partitions of the pGPUs in \
+         this group that do not hold a value of their own. This version \
+         accepts inherited and adopted. With adopted, each host reads its \
+         pGPUs in the group and adopts them: each gets its own value, enabled \
+         or disabled, from the MIG mode it is found in, and its partitions are \
+         kept as they are. A host that GPU partitioning is not active on \
+         adopts nothing until it is."
+      ~params:
+        [
+          (Ref _gpu_group, "self", "The GPU group")
+        ; (partition_mode_intent, "value", "The value to set")
+        ]
+      ~errs:
+        [Api_errors.value_not_supported; Api_errors.operation_partially_failed]
+      ~allowed_roles:_R_POOL_OP ()
+
   let get_remaining_capacity =
     call ~name:"get_remaining_capacity"
       ~lifecycle:[(Published, rel_vgpu_tech_preview, "")]
@@ -7905,6 +7924,7 @@ module GPU_group = struct
         ; update_enabled_VGPU_types
         ; update_supported_VGPU_types
         ; get_remaining_capacity
+        ; set_partition_mode_intent
         ]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None

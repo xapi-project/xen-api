@@ -4164,6 +4164,14 @@ functor
         let remote_fn = Client.Host.apply_gpu_partitioning ~host in
         do_op_on ~local_fn ~__context ~host ~remote_fn
 
+      let adopt_gpus ~__context ~host ~pgpus =
+        info "Host.adopt_gpus: host = '%s'; pgpus = [%s]"
+          (host_uuid ~__context host)
+          (String.concat ", " (List.map (pgpu_uuid ~__context) pgpus)) ;
+        let local_fn = Local.Host.adopt_gpus ~host ~pgpus in
+        let remote_fn = Client.Host.adopt_gpus ~host ~pgpus in
+        do_op_on ~local_fn ~__context ~host ~remote_fn
+
       let mxgpu_vf_setup ~__context ~host =
         info "Host.mxgpu_vf_setup: host = '%s'" (host_uuid ~__context host) ;
         let local_fn = Local.Host.mxgpu_vf_setup ~host in
@@ -6259,6 +6267,18 @@ functor
     module PGPU = struct
       include Local.PGPU
 
+      (* A move is a call on a GPU that already has a group: xapi's own first
+         placement of a new GPU makes the same call, and adopts nothing
+         (V2-R1). The move's read runs on the GPU's host *)
+      let set_GPU_group ~__context ~self ~value =
+        info "PGPU.set_GPU_group: pgpu = '%s'; gpu_group = '%s'"
+          (pgpu_uuid ~__context self)
+          (gpu_group_uuid ~__context value) ;
+        let before = Db.PGPU.get_GPU_group ~__context ~self in
+        Local.PGPU.set_GPU_group ~__context ~self ~value ;
+        if Db.is_valid_ref __context before && before <> value then
+          Xapi_pgpu_adoption.adopt_moved ~__context ~self
+
       let enable_dom0_access ~__context ~self =
         info "PGPU.enable_dom0_access: pgpu = '%s'" (pgpu_uuid ~__context self) ;
         let host = Db.PGPU.get_host ~__context ~self in
@@ -6313,6 +6333,19 @@ functor
           (gpu_group_uuid ~__context self)
           (vgpu_type_uuid ~__context vgpu_type) ;
         Local.GPU_group.get_remaining_capacity ~__context ~self ~vgpu_type
+
+      (* Stored on the coordinator; with adopted, the member GPUs' hosts then
+         read them, and those reads adopt them *)
+      let set_partition_mode_intent ~__context ~self ~value =
+        info "GPU_group.set_partition_mode_intent: gpu_group = '%s'; value = %s"
+          (gpu_group_uuid ~__context self)
+          (Record_util.partition_mode_intent_to_string value) ;
+        Local.GPU_group.set_partition_mode_intent ~__context ~self ~value ;
+        match value with
+        | `adopted ->
+            Xapi_pgpu_adoption.adopt_group ~__context ~group:self
+        | `inherited | `enabled | `disabled | `not_checked | `_external ->
+            ()
     end
 
     module VGPU = struct

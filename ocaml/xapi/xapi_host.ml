@@ -3304,6 +3304,20 @@ let apply_gpu_partitioning ~__context ~host =
   | Retried cause ->
       raise_not_applied ~self:host cause
 
+(* The coordinator's call for the GPUs of this host that the GPU group setter
+   or a move asks to adopt: one evaluation, whose reads adopt them. As
+   apply_gpu_partitioning, it fails only when the evaluation is retried *)
+let adopt_gpus ~__context ~host ~pgpus =
+  request_adoption (Gpus pgpus) ;
+  match
+    apply_gpu_partitioning_within ~__context
+      ~timeout:(Some !Xapi_globs.gpu_partitioning_apply_timeout)
+  with
+  | Done | Held (_ : API.ref_PGPU list) ->
+      ()
+  | Retried cause ->
+      raise_not_applied ~self:host cause
+
 (* The file is written first, so that the setting holds even if applying it
    now fails. In emergency mode, or before xapi's start step has run, which
    follows its database synchronisation, the evaluation's database calls can

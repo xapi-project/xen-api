@@ -4663,6 +4663,11 @@ let gpu_group_record rpc session_id gpu_group =
             Record_util.partition_mode_intent_to_string
               (x ()).API.gPU_group_partition_mode_intent
           )
+          ~set:(fun value ->
+            Client.GPU_group.set_partition_mode_intent ~rpc ~session_id
+              ~self:!_ref
+              ~value:(Record_util.partition_mode_intent_of_string value)
+          )
           ()
       ]
   }

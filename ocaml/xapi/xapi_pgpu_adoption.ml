@@ -137,3 +137,93 @@ let finish ?(send = Xapi_alert.add) ~__context {self; own; adopting; _}
       info "%s: PGPU %s: %s" fn (uuid ()) (Adoption.describe observation) ;
       message ~send ~__context ~self observation
   )
+
+(* An offline host reads its GPUs at its next start, which adopts nothing; a
+   host of a version without the call has no adoption. Neither is a failure
+   of the call that adopts *)
+let call_adopt_gpus ~rpc ~session_id (host, pgpus) =
+  match Client.Client.Host.adopt_gpus ~rpc ~session_id ~host ~pgpus with
+  | () ->
+      ()
+  | exception Api_errors.Server_error (code, _)
+    when code = Api_errors.host_offline
+         || code = Api_errors.message_method_unknown ->
+      info "%s: host %s does not adopt its GPUs now: %s" __FUNCTION__
+        (Ref.string_of host) code
+  | exception e ->
+      let fn = __FUNCTION__ in
+      Xapi_stdext_unix.Unixext.raise_with_preserved_backtrace e (fun () ->
+          warn "%s: host %s: %s" fn (Ref.string_of host) (Printexc.to_string e)
+      )
+
+let by_host ~__context pgpus =
+  List.fold_left
+    (fun acc self ->
+      let host = Db.PGPU.get_host ~__context ~self in
+      let others = Option.value (List.assoc_opt host acc) ~default:[] in
+      (host, self :: others) :: List.remove_assoc host acc
+    )
+    [] pgpus
+
+let adopt_on_hosts ~__context pgpus =
+  if pgpus = [] || not (Xapi_pgpu.gpu_partitioning_enabled ~__context) then
+    []
+  else
+    let calls = by_host ~__context pgpus in
+    Helpers.call_api_functions ~__context (fun rpc session_id ->
+        let raised =
+          Xapi_stdext_threads.Threadext.thread_iter_all_exns
+            (call_adopt_gpus ~rpc ~session_id)
+            calls
+        in
+        List.filter_map
+          (fun ((host, _) as call) ->
+            if List.mem_assoc call raised then
+              Some host
+            else
+              None
+          )
+          calls
+    )
+
+let members_following ~__context ~group =
+  Db.GPU_group.get_PGPUs ~__context ~self:group
+  |> List.filter (fun self ->
+      Db.PGPU.get_partition_mode_intent ~__context ~self = `inherited
+  )
+
+let adopt_group ~__context ~group =
+  match adopt_on_hosts ~__context (members_following ~__context ~group) with
+  | [] ->
+      ()
+  | failed ->
+      raise
+        Api_errors.(
+          Server_error
+            ( operation_partially_failed
+            , [
+                Printf.sprintf
+                  "GPU_group.set_partition_mode_intent: the value is stored, \
+                   but these hosts did not read their GPUs of the group now; \
+                   set it again to adopt them: %s"
+                  (String.concat ", "
+                     (List.map
+                        (fun self -> Db.Host.get_uuid ~__context ~self)
+                        failed
+                     )
+                  )
+              ]
+            )
+        )
+
+let adopt_moved ~__context ~self =
+  if Xapi_pgpu.effective_partition_mode_intent ~__context ~self = `adopted then
+    match adopt_on_hosts ~__context [self] with
+    | [] ->
+        ()
+    | _ :: _ ->
+        warn
+          "%s: PGPU %s was moved, but its host did not read it now; its next \
+           read that adopts adopts it"
+          __FUNCTION__
+          (Db.PGPU.get_uuid ~__context ~self)

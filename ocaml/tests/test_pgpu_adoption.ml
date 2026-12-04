@@ -159,6 +159,47 @@ let does_not_adopt name ?group ?own ?partition expected_own =
   check_own ~__context self expected_own ;
   check_sent sent 0
 
+(* The GPU group setter stores the values this version accepts, and refuses
+   the others with the group unchanged *)
+let setter value expected () =
+  let __context = Test_common.make_test_database () in
+  let self = Test_common.make_gpu_group ~__context () in
+  let outcome =
+    match Xapi_gpu_group.set_partition_mode_intent ~__context ~self ~value with
+    | () ->
+        "stored"
+    | exception Api_errors.Server_error (code, _) ->
+        code
+  in
+  Alcotest.(check (pair string string))
+    "outcome; the group's value" expected
+    ( outcome
+    , intent_to_string (Db.GPU_group.get_partition_mode_intent ~__context ~self)
+    )
+
+let refused = Api_errors.value_not_supported
+
+let members_that_follow_the_group () =
+  let __context = Test_common.make_test_database () in
+  let group = Test_common.make_gpu_group ~__context () in
+  let member partition_mode_intent =
+    Test_common.make_pgpu ~__context ~gPU_group:group ~partition_mode_intent ()
+  in
+  let follows = member `inherited in
+  let (_ : API.ref_PGPU) = member `enabled in
+  let (_ : API.ref_PGPU) = member `disabled in
+  let (_ : API.ref_PGPU) =
+    Test_common.make_pgpu ~__context
+      ~gPU_group:(Test_common.make_gpu_group ~__context ())
+      ()
+  in
+  Alcotest.(check (list string))
+    "the members that follow the group"
+    [Ref.string_of follows]
+    (List.map Ref.string_of
+       (Xapi_pgpu_adoption.members_following ~__context ~group)
+    )
+
 (* Requests merge until an evaluation takes them, and a take leaves none *)
 let requests_merge_until_taken () =
   let a = Ref.make () and b = Ref.make () in
@@ -184,7 +225,20 @@ let requests_merge_until_taken () =
 
 let test =
   [
-    ("requests merge until taken", `Quick, requests_merge_until_taken)
+    ( "setter stores inherited"
+    , `Quick
+    , setter `inherited ("stored", "inherited")
+    )
+  ; ("setter stores adopted", `Quick, setter `adopted ("stored", "adopted"))
+  ; ("setter refuses enabled", `Quick, setter `enabled (refused, "inherited"))
+  ; ("setter refuses disabled", `Quick, setter `disabled (refused, "inherited"))
+  ; ( "setter refuses not_checked"
+    , `Quick
+    , setter `not_checked (refused, "inherited")
+    )
+  ; ("setter refuses external", `Quick, setter `_external (refused, "inherited"))
+  ; ("members that follow the group", `Quick, members_that_follow_the_group)
+  ; ("requests merge until taken", `Quick, requests_merge_until_taken)
   ; ("adopts once", `Quick, adopts_once)
   ; ("MIG off adopts as disabled", `Quick, mig_off_adopts_disabled)
   ; ("a layout that cannot be kept warns", `Quick, unrepresentable_warns)

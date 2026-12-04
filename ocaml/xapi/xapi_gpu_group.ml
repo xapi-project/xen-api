@@ -185,3 +185,23 @@ let get_remaining_capacity ~__context ~self ~vgpu_type =
       0L
   | Ok capacity ->
       capacity
+
+let set_partition_mode_intent ~__context ~self ~value =
+  let refuse why =
+    raise
+      Api_errors.(
+        Server_error
+          ( value_not_supported
+          , ["value"; Record_util.partition_mode_intent_to_string value; why]
+          )
+      )
+  in
+  match value with
+  | `inherited | `adopted ->
+      Db.GPU_group.set_partition_mode_intent ~__context ~self ~value
+  | `enabled | `disabled ->
+      refuse
+        "this version does not divide or undivide the GPUs of a group; use \
+         adopted to have xapi keep the partitions found on them"
+  | `not_checked | `_external ->
+      refuse "not accepted in this version"

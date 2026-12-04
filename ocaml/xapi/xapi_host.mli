@@ -534,6 +534,12 @@ val apply_gpu_partitioning : __context:Context.t -> host:API.ref_host -> unit
 (** The coordinator's call to each host after the pool's setting is stored.
     Its evaluation's reads may adopt each of the host's GPUs *)
 
+val adopt_gpus :
+  __context:Context.t -> host:API.ref_host -> pgpus:API.ref_PGPU list -> unit
+(** The coordinator's call to the host of [pgpus], for the GPU group setter
+    and a move of a GPU into another group: as {!apply_gpu_partitioning}, but
+    its evaluation's reads may adopt only [pgpus] *)
+
 val emergency_disable_gpu_partitioning : __context:Context.t -> unit
 (** Writes the host's own setting that forces GPU partitioning off, then
     applies it, except in emergency mode or before xapi's start step has

@@ -77,3 +77,23 @@ val finish :
     reply could not be read has no observation, so the GPU waits for the next
     read that adopts. The caller holds what keeps any other writer of the
     GPU's partition_mode_intent out from {!start} to [finish] *)
+
+val adopt_group : __context:Context.t -> group:API.ref_GPU_group -> unit
+(** The GPU group setter's reads, on the coordinator, after it stores
+    adopted: asks the host of each member GPU that follows the group, idle or
+    busy, to read it, and so to adopt it. Does nothing while the pool's GPU
+    partitioning setting is not enabled. A host that is offline, or of a
+    version without the call, is skipped; any other host that fails is named
+    in OPERATION_PARTIALLY_FAILED *)
+
+val adopt_moved : __context:Context.t -> self:API.ref_PGPU -> unit
+(** A move's read, on the coordinator, after PGPU.set_GPU_group moved [self]
+    from one group into another: if [self] resolves to adopted, asks its host
+    to read it, and so to adopt it. A failure is logged: the GPU waits for
+    the next read that adopts it *)
+
+(* Below exposed only for ease of testing *)
+
+val members_following :
+  __context:Context.t -> group:API.ref_GPU_group -> API.ref_PGPU list
+(** The group's member GPUs that hold no value of their own *)

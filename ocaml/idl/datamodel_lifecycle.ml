@@ -355,6 +355,8 @@ let prototyped_of_message = function
       Some "25.7.0"
   | "Repository", "introduce_bundle" ->
       Some "24.23.0"
+  | "GPU_group", "set_partition_mode_intent" ->
+      Some "26.24.0-next"
   | "PGPU", "scan" ->
       Some "26.24.0-next"
   | "PCI", "get_dom0_access_status" ->
@@ -429,6 +431,8 @@ let prototyped_of_message = function
       Some "26.24.0-next"
   | "host", "set_numa_affinity_policy" ->
       Some "24.0.0"
+  | "host", "adopt_gpus" ->
+      Some "26.24.0-next"
   | "host", "apply_gpu_partitioning" ->
       Some "26.24.0-next"
   | "VM", "sysprep" ->
