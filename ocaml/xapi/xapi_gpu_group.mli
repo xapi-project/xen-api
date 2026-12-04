@@ -27,8 +27,18 @@ val create :
 val destroy : __context:Context.t -> self:[`GPU_group] Ref.t -> unit
 (** Destroy a GPU group. *)
 
-val find_or_create : __context:Context.t -> [`PGPU] Ref.t -> [`GPU_group] Ref.t
-(** Find a GPU group for a given pGPU, or create a new one. *)
+val find_or_create :
+     __context:Context.t
+  -> partitioning_enabled:bool
+  -> [`PGPU] Ref.t
+  -> [`GPU_group] Ref.t
+(** Find a GPU group for a given pGPU, or create a new one. While GPU
+    partitioning is enabled, a new GPU joins the group that xapi made for its
+    model. *)
+
+val mark_model_groups : __context:Context.t -> unit
+(** Mark, for each model that has groups and none marked, the group that has the
+    name xapi gives a model's group, else the one with the lowest uuid. *)
 
 val update_enabled_VGPU_types :
   __context:Context.t -> self:[`GPU_group] Ref.t -> unit
