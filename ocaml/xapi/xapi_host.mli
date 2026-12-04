@@ -840,12 +840,42 @@ val gpu_partitioning_m : Mutex.t
 val gpu_partitioning_started : bool Atomic.t
 (** Set by {!write_gpu_partitioning_at_start}; tests set it themselves *)
 
+val gpu_drain_attempt_cap : int
+(** How many evaluations in a row may find a GPU not drained, or may fail a
+    card's owed request in a way that asks for a retry, before the GPU or card
+    is held with an error log *)
+
 val sync_gpu_partitioning_on :
-     lock:Gpu_lock.t
+     ?read:
+       (   __context:Context.t
+        -> host:API.ref_host
+        -> read_card:(string -> Gpu_partition_probe.reply)
+        -> API.ref_PGPU list
+       )
+  -> ?converge:(held:held -> pgpu:API.ref_PGPU -> Xapi_gpu_converge.answer)
+  -> ?turn_off:(held:held -> pgpu:API.ref_PGPU -> Xapi_gpu_converge.answer)
+  -> lock:Gpu_lock.t
   -> retry:(unit -> unit)
   -> __context:Context.t
+  -> unit
   -> gpu_partitioning_outcome
-(** One evaluation on the given GPU lock, which tests make their own *)
+(** One evaluation on the given GPU lock, which tests make their own. [read]
+    reads the GPUs, by default as {!Gpu_partition_helper.read_cards_at_start}
+    does, and answers the GPUs it left unread. When every GPU was read, the
+    evaluation runs [converge] (or [turn_off], for a request that is disabled)
+    on each card whose request is owed, as the host does with its own
+    converges. Each pass that asks for a retry, or whose converge raises, is
+    counted on the card. A card whose request did so [gpu_drain_attempt_cap]
+    evaluations in a row is held: the evaluation no longer converges it and
+    asks for no retry for it *)
+
+val converge_cards :
+     __context:Context.t
+  -> cards:(API.ref_PGPU * API.pCI_t) list
+  -> run:(API.ref_PGPU -> unit)
+  -> (exn * Printexc.raw_backtrace) option
+(** Runs [run] on every card, whatever one of them raises (except what cannot
+    be survived), and answers the first failure with its backtrace *)
 
 val set_gpu_partitioning_forced :
      __context:Context.t
