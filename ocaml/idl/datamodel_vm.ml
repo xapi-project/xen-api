@@ -1929,7 +1929,8 @@ module Other_config = struct
 end
 
 module Platform = struct
-  let protected_keys = [("hvm_serial", _R_POOL_ADMIN)]
+  let protected_keys =
+    [("hvm_serial", _R_POOL_ADMIN); ("max_grant_version", _R_POOL_ADMIN)]
 
   let call =
     call
