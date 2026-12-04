@@ -41,7 +41,8 @@ val get_local_pci_refs : __context:Context.t -> API.ref_PCI list
 (** A list of refs for the PCI DB objects of the local host *)
 
 val update_pcis : __context:Context.t -> unit
-(** Synchronise the PCI objects in the database with the actual devices in the local host. *)
+(** Synchronise the PCI objects in the database with the actual devices in the local host.
+    Runs are serialised on the host, so callers need no lock of their own. *)
 
 val update_pcis_using :
   read_pcis:(unit -> Xapi_pci_helpers.pci list) -> __context:Context.t -> unit
