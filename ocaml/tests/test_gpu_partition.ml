@@ -79,9 +79,10 @@ let with_lock_engaged engaged f =
 module P = struct
   include Xapi_gpu_partition
 
-  let destroy ~__context ~self ~read ~write ~hold =
+  let destroy ~__context ~self ~read ~write ~hold ~card_occupied =
     with_lock_engaged true (fun () ->
         Xapi_gpu_partition.destroy ~__context ~self ~read ~write ~hold
+          ~card_occupied
     )
 end
 
@@ -600,10 +601,16 @@ let mark ~__context row =
   let (_ : API.gpu_partition_state) = P.mark_destroying ~__context ~self:row in
   ()
 
+(* No VM runs on the card, unless a test says so *)
+let nothing_runs ~__context:_ ~card:_ = false
+
+let destroy ~__context ~self ~read ~write ~hold =
+  P.destroy ~__context ~self ~read ~write ~hold ~card_occupied:nothing_runs
+
 (* The coordinator's part: the mark, then the host's destroy *)
 let destroy_marked ~__context row ~read ~write ~hold =
   P.destroy_marked ~__context ~self:row (fun () ->
-      P.destroy ~__context ~self:row ~read ~write ~hold
+      destroy ~__context ~self:row ~read ~write ~hold
   )
 
 let test_destroy_card_gone () =
@@ -611,7 +618,7 @@ let test_destroy_card_gone () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   Db.PGPU.destroy ~__context ~self:card.pgpu ;
-  P.destroy ~__context ~self:row ~read:reads_nothing ~write:writes_nothing
+  destroy ~__context ~self:row ~read:reads_nothing ~write:writes_nothing
     ~hold:hold_never_taken ;
   Alcotest.(check bool)
     "the row is deleted, with no read and no hold" false
@@ -621,8 +628,8 @@ let test_destroy_row_not_shown () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
-  P.destroy ~__context ~self:row ~read:(reads shows_another)
-    ~write:writes_nothing ~hold:holds ;
+  destroy ~__context ~self:row ~read:(reads shows_another) ~write:writes_nothing
+    ~hold:holds ;
   Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
 
 let test_destroy_card_none_carved () =
@@ -630,7 +637,7 @@ let test_destroy_card_none_carved () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   let none_carved () = observe [Test_gpu_partition_helper.mig_on_none_carved] in
-  P.destroy ~__context ~self:row ~read:(reads none_carved) ~write:writes_nothing
+  destroy ~__context ~self:row ~read:(reads none_carved) ~write:writes_nothing
     ~hold:holds ;
   Alcotest.(check bool)
     "a card that can be divided and is not has no partition: the row is deleted"
@@ -641,7 +648,7 @@ let test_destroy_card_not_applicable () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
-  P.destroy ~__context ~self:row
+  destroy ~__context ~self:row
     ~read:(reads (fun () -> observe [Test_gpu_partition_helper.not_applicable]))
     ~write:writes_nothing ~hold:holds ;
   Alcotest.(check bool)
@@ -655,7 +662,7 @@ let test_destroy_records_withheld () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   let withheld = instance ~profile_name:"1g" ~start:1 ~size:1 in
-  P.destroy ~__context ~self:row
+  destroy ~__context ~self:row
     ~read:(reads (fun () -> shows_partitions [withheld]))
     ~write:writes_nothing ~hold:holds ;
   let profiles =
@@ -679,7 +686,7 @@ let test_destroy_live_occupant () =
     [Ref.string_of row; Ref.string_of vm]
     row
     (fun () ->
-      P.destroy ~__context ~self:row ~read:(reads shows_another)
+      destroy ~__context ~self:row ~read:(reads shows_another)
         ~write:writes_nothing ~hold:holds
     )
 
@@ -701,7 +708,7 @@ let test_destroy_two_occupants () =
   let vm2 = use_row () in
   let refused =
     try
-      P.destroy ~__context ~self:row ~read:(reads shows_another)
+      destroy ~__context ~self:row ~read:(reads shows_another)
         ~write:writes_nothing ~hold:holds ;
       None
     with Api_errors.Server_error (code, args) -> Some (code, args)
@@ -727,8 +734,8 @@ let test_destroy_stale_vgpu () =
     Test_common.make_vgpu ~__context ~resident_on:card.pgpu
       ~resident_on_partition:row ~partition_layout_generation:2L ()
   in
-  P.destroy ~__context ~self:row ~read:(reads shows_another)
-    ~write:writes_nothing ~hold:holds ;
+  destroy ~__context ~self:row ~read:(reads shows_another) ~write:writes_nothing
+    ~hold:holds ;
   Alcotest.(check bool)
     "a VGPU bound before the last re-division does not block" false
     (row_exists ~__context row)
@@ -756,7 +763,7 @@ let test_destroy_unreadable () =
        ("the GPU could not be read: " ^ name)
     )
     (fun () ->
-      P.destroy ~__context ~self:row
+      destroy ~__context ~self:row
         ~read:
           (reads (fun () ->
                Gpu_partition_probe.decode
@@ -782,7 +789,7 @@ let test_destroy_start_sync_held_back () =
   let why = "this start's GPU sync was held back" in
   Alcotest.check_raises "a read the start sync gate does not allow"
     (helper_unavailable ~__context card "card_not_read" why) (fun () ->
-      P.destroy ~__context ~self:row
+      destroy ~__context ~self:row
         ~read:(fun ~held:_ ~__context:_ ~card:_ -> Error why)
         ~write:writes_nothing ~hold:holds
   ) ;
@@ -802,7 +809,7 @@ let test_destroy_hold_busy () =
     ]
     row
     (fun () ->
-      P.destroy ~__context ~self:row ~read:reads_nothing ~write:writes_nothing
+      destroy ~__context ~self:row ~read:reads_nothing ~write:writes_nothing
         ~hold:(fun _ -> `Busy
       )
     )
@@ -854,7 +861,7 @@ let test_destroy_on_card () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   let calls = ref [] in
-  P.destroy ~__context ~self:row
+  destroy ~__context ~self:row
     ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
     ~write:(writes Reported calls) ~hold:holds ;
   Alcotest.check removed "the helper is asked for the card's own profile id"
@@ -894,7 +901,7 @@ let test_destroy_deletes_before_re_read () =
         Ok (none_carved ())
       )
   in
-  P.destroy ~__context ~self:row ~read:reads_after_delete
+  destroy ~__context ~self:row ~read:reads_after_delete
     ~write:(writes Reported (ref []))
     ~hold:holds ;
   Alcotest.(check (option bool))
@@ -908,7 +915,7 @@ let test_destroy_re_read_fails () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
-  P.destroy ~__context ~self:row
+  destroy ~__context ~self:row
     ~read:(reads_in_turn [Ok (shows_the_row ()); Error "not read"])
     ~write:(writes Reported (ref []))
     ~hold:holds ;
@@ -921,7 +928,7 @@ let test_destroy_on_card_records_withheld () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   let withheld = instance ~profile_name:"1g" ~start:1 ~size:1 in
-  P.destroy ~__context ~self:row
+  destroy ~__context ~self:row
     ~read:
       (reads_in_turn [Ok (shows_the_row ()); Ok (shows_partitions [withheld])])
     ~write:(writes Reported (ref []))
@@ -972,7 +979,7 @@ let test_destroy_partly_done () =
         )
     )
     (fun () ->
-      P.destroy ~__context ~self:row
+      destroy ~__context ~self:row
         ~read:(reads_in_turn [Ok (shows_the_row ())])
         ~write:(writes (Incomplete "its GPU instance stayed") (ref []))
         ~hold:holds
@@ -1040,7 +1047,7 @@ let test_destroy_unknown_outcome () =
   mark ~__context row ;
   Alcotest.check_raises "the destroy cannot say what happened"
     (unavailable_unknown ~__context card "no answer") (fun () ->
-      P.destroy ~__context ~self:row
+      destroy ~__context ~self:row
         ~read:(reads_in_turn [Ok (shows_the_row ()); Error "not read"])
         ~write:(writes (Unknown_outcome "no answer") (ref []))
         ~hold:holds
@@ -1054,7 +1061,7 @@ let test_destroy_unknown_outcome_partition_still_shown () =
   mark ~__context row ;
   Alcotest.check_raises "the card still shows the partition"
     (unavailable_unknown ~__context card "no answer") (fun () ->
-      P.destroy ~__context ~self:row
+      destroy ~__context ~self:row
         ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (shows_the_row ())])
         ~write:(writes (Unknown_outcome "no answer") (ref []))
         ~hold:holds
@@ -1066,7 +1073,7 @@ let test_destroy_unknown_outcome_partition_gone () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   mark ~__context row ;
-  P.destroy ~__context ~self:row
+  destroy ~__context ~self:row
     ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
     ~write:(writes (Unknown_outcome "no report") (ref []))
     ~hold:holds ;
@@ -1079,8 +1086,8 @@ let test_destroy_recall_partition_gone () =
   let card = make_card ~__context () in
   let row = make_row ~__context card in
   Db.GPU_partition.set_state ~__context ~self:row ~value:`destroying ;
-  P.destroy ~__context ~self:row ~read:(reads shows_another)
-    ~write:writes_nothing ~hold:holds ;
+  destroy ~__context ~self:row ~read:(reads shows_another) ~write:writes_nothing
+    ~hold:holds ;
   Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
 
 let test_destroy_recall_retries () =
@@ -1089,7 +1096,7 @@ let test_destroy_recall_retries () =
   let row = make_row ~__context card in
   Db.GPU_partition.set_state ~__context ~self:row ~value:`destroying ;
   let calls = ref [] in
-  P.destroy ~__context ~self:row
+  destroy ~__context ~self:row
     ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
     ~write:(writes Reported calls) ~hold:holds ;
   Alcotest.check removed "the card step runs once more" [(47, 0)] !calls ;
@@ -1163,6 +1170,7 @@ let test_destroy_lock_engaged_proceeds () =
   with_lock_engaged true (fun () ->
       Xapi_gpu_partition.destroy ~__context ~self:row
         ~read:(reads shows_another) ~write:writes_nothing ~hold:holds
+        ~card_occupied:nothing_runs
   ) ;
   Alcotest.(check bool)
     "the lock is engaged: the card is read and the row is deleted" false
@@ -1176,6 +1184,7 @@ let test_destroy_lock_not_engaged_present () =
       with_lock_engaged false (fun () ->
           Xapi_gpu_partition.destroy ~__context ~self:row ~read:reads_nothing
             ~write:writes_nothing ~hold:hold_never_taken
+            ~card_occupied:nothing_runs
       )
   ) ;
   check_state ~__context "a present row stays present" `present row
@@ -1189,6 +1198,7 @@ let test_destroy_lock_not_engaged_pending () =
       with_lock_engaged false (fun () ->
           Xapi_gpu_partition.destroy ~__context ~self:row ~read:reads_nothing
             ~write:writes_nothing ~hold:hold_never_taken
+            ~card_occupied:nothing_runs
       )
   ) ;
   check_state ~__context "a pending row stays pending" `pending row
@@ -1202,6 +1212,7 @@ let test_destroy_marked_lock_not_engaged_restores_present () =
           P.destroy_marked ~__context ~self:row (fun () ->
               Xapi_gpu_partition.destroy ~__context ~self:row
                 ~read:reads_nothing ~write:writes_nothing ~hold:hold_never_taken
+                ~card_occupied:nothing_runs
           )
       )
   ) ;
@@ -1218,6 +1229,7 @@ let test_destroy_marked_lock_not_engaged_keeps_pending_mark () =
           P.destroy_marked ~__context ~self:row (fun () ->
               Xapi_gpu_partition.destroy ~__context ~self:row
                 ~read:reads_nothing ~write:writes_nothing ~hold:hold_never_taken
+                ~card_occupied:nothing_runs
           )
       )
   ) ;
@@ -1312,7 +1324,7 @@ let test_destroy_rolling_upgrade () =
     ~key:Xapi_globs.rolling_upgrade_in_progress ~value:"true" ;
   check_refused ~__context "a rolling upgrade"
     Api_errors.not_supported_during_upgrade [] row (fun () ->
-      P.destroy ~__context ~self:row ~read:(reads shows_another)
+      destroy ~__context ~self:row ~read:(reads shows_another)
         ~write:writes_nothing ~hold:holds
   )
 
@@ -1344,7 +1356,7 @@ let deletes_the_row_after ~check observation () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
-  P.destroy ~__context ~self:row ~read:(reads observation) ~write:writes_nothing
+  destroy ~__context ~self:row ~read:(reads observation) ~write:writes_nothing
     ~hold:holds ;
   Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
 
@@ -1362,7 +1374,7 @@ let refused_for_a_refusal_that_cannot_be_trusted expected observation reason
   let row = make_row ~__context card in
   Alcotest.check_raises "an answer that cannot be trusted"
     (helper_unavailable ~__context card reason message) (fun () ->
-      P.destroy ~__context ~self:row ~read:(reads observation)
+      destroy ~__context ~self:row ~read:(reads observation)
         ~write:writes_nothing ~hold:holds
   ) ;
   Alcotest.(check bool) "the row is kept" true (row_exists ~__context row)
@@ -1438,7 +1450,7 @@ let refused_on_the_card expected (reason, message) observation () =
     [Ref.string_of card.pgpu; reason; message]
     row
     (fun () ->
-      P.destroy ~__context ~self:row ~read:(reads observation)
+      destroy ~__context ~self:row ~read:(reads observation)
         ~write:writes_nothing ~hold:holds
     ) ;
   check_state ~__context "the row is untouched" `present row
@@ -1483,7 +1495,7 @@ let test_destroy_shown_without_vfs () =
   let row = make_row ~__context card in
   let calls = ref [] in
   let withheld = instance ~profile_name:"1g" ~start:1 ~size:1 in
-  P.destroy ~__context ~self:row
+  destroy ~__context ~self:row
     ~read:
       (reads_in_turn
          [Ok (row_shown_without_vfs ()); Ok (shows_partitions [withheld])]
@@ -1530,9 +1542,133 @@ let test_destroy_mixed_platform_versions () =
     ~key:Xapi_globs._platform_version "8.5.0" ;
   check_refused ~__context "hosts of different platform versions"
     Api_errors.not_supported_during_upgrade [] row (fun () ->
-      P.destroy ~__context ~self:row ~read:(reads shows_another)
+      destroy ~__context ~self:row ~read:(reads shows_another)
         ~write:writes_nothing ~hold:holds
   )
+
+(* A destroy of the card's own partition while another VM runs on the card *)
+let busy_card () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let (_ : API.ref_VGPU) =
+    Test_common.make_vgpu ~__context ~resident_on:card.pgpu ()
+  in
+  (__context, card, row)
+
+let destroy_on_busy_card ~__context ~row ~scope ~calls =
+  Test_gpu_partition_helper.with_write_scope scope (fun () ->
+      P.destroy ~__context ~self:row
+        ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+        ~write:(writes Reported calls) ~hold:holds
+        ~card_occupied:Xapi_gpu_drain.card_occupied
+  )
+
+let test_destroy_whole_card_refuses_a_busy_card () =
+  let __context, card, row = busy_card () in
+  let calls = ref [] in
+  check_refused ~__context "the call is refused as vgpu_resident"
+    Api_errors.gpu_partition_request_refused
+    [
+      Ref.string_of card.pgpu
+    ; "vgpu_resident"
+    ; "a VM runs on the GPU, and the host allows a write only when none does"
+    ]
+    row
+    (fun () ->
+      destroy_on_busy_card ~__context ~row ~scope:Xapi_globs.Whole_card ~calls
+    ) ;
+  Alcotest.check removed "nothing was written" [] !calls
+
+(* The observation's own refusal is answered before the scope is looked at *)
+let test_destroy_whole_card_answers_the_observations_own_refusal () =
+  let __context, card, row = busy_card () in
+  check_refused ~__context "a mode that is pending, on a card where a VM runs"
+    Api_errors.gpu_partition_request_refused
+    [
+      Ref.string_of card.pgpu
+    ; "mode_pending"
+    ; "the partition mode changes at the GPU's next reset; reset it first"
+    ]
+    row
+    (fun () ->
+      Test_gpu_partition_helper.with_write_scope Xapi_globs.Whole_card
+        (fun () ->
+          P.destroy ~__context ~self:row
+            ~read:(reads row_shown_with_a_pending_mode)
+            ~write:writes_nothing ~hold:holds
+            ~card_occupied:Xapi_gpu_drain.card_occupied
+      )
+    )
+
+let test_destroy_targeted_allows_a_busy_card () =
+  let __context, _, row = busy_card () in
+  let calls = ref [] in
+  destroy_on_busy_card ~__context ~row ~scope:Xapi_globs.Targeted ~calls ;
+  Alcotest.check removed "the card's own profile id is written" [(47, 0)] !calls ;
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
+
+let write_scope =
+  Alcotest.testable
+    (fun ppf scope ->
+      Format.pp_print_string ppf
+        (Xapi_globs.string_of_gpu_partitioning_write_scope scope)
+    )
+    Xapi_globs.equal_gpu_partitioning_write_scope
+
+let test_write_scope_default () =
+  Alcotest.check write_scope "targeted is the default" Xapi_globs.Targeted
+    !Xapi_globs.gpu_partitioning_write_scope
+
+let test_write_scope_targeted_parses () =
+  Alcotest.check write_scope "the key's value targeted" Xapi_globs.Targeted
+    (Xapi_globs.gpu_partitioning_write_scope_of_string "targeted")
+
+let test_write_scope_whole_card_parses () =
+  Alcotest.check write_scope "the key's value whole-card" Xapi_globs.Whole_card
+    (Xapi_globs.gpu_partitioning_write_scope_of_string "whole-card")
+
+(* The partition's own VM is refused as in use before the scope is looked at *)
+let test_destroy_whole_card_refuses_the_partitions_own_vm_as_in_use () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let vm = Test_common.make_vm ~__context () in
+  let (_ : API.ref_VGPU) =
+    Test_common.make_vgpu ~__context ~vM:vm ~resident_on:card.pgpu
+      ~resident_on_partition:row ~partition_layout_generation:3L ()
+  in
+  Test_gpu_partition_helper.with_write_scope Xapi_globs.Whole_card (fun () ->
+      check_refused ~__context "the partition's own VM"
+        Api_errors.gpu_partition_in_use_by_vm
+        [Ref.string_of row; Ref.string_of vm]
+        row
+        (fun () ->
+          P.destroy ~__context ~self:row
+            ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+            ~write:writes_nothing ~hold:holds
+            ~card_occupied:Xapi_gpu_drain.card_occupied
+        )
+  )
+
+let test_destroy_whole_card_destroys_where_no_vm_runs () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let calls = ref [] in
+  Test_gpu_partition_helper.with_write_scope Xapi_globs.Whole_card (fun () ->
+      P.destroy ~__context ~self:row
+        ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+        ~write:(writes Reported calls) ~hold:holds
+        ~card_occupied:Xapi_gpu_drain.card_occupied
+  ) ;
+  Alcotest.check removed "the card's own profile id is written" [(47, 0)] !calls ;
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
+
+let test_write_scope_unknown_value () =
+  Alcotest.check write_scope "an unknown value gives targeted"
+    Xapi_globs.Targeted
+    (Xapi_globs.gpu_partitioning_write_scope_of_string "whole_card")
 
 let test =
   [
@@ -1573,6 +1709,40 @@ let test =
     , test_reserve_refuses_destroyed
     )
   ; ("Reserve: records the generation", `Quick, test_reserve_records_generation)
+  ; ( "Destroy: whole-card refuses destroying a free partition on a card where \
+       a VM runs"
+    , `Quick
+    , test_destroy_whole_card_refuses_a_busy_card
+    )
+  ; ( "Destroy: whole-card answers the observation's own refusal on a busy card"
+    , `Quick
+    , test_destroy_whole_card_answers_the_observations_own_refusal
+    )
+  ; ( "Destroy: targeted destroys a free partition on a card where a VM runs"
+    , `Quick
+    , test_destroy_targeted_allows_a_busy_card
+    )
+  ; ( "Destroy: whole-card destroys a free partition on a card where no VM runs"
+    , `Quick
+    , test_destroy_whole_card_destroys_where_no_vm_runs
+    )
+  ; ( "Destroy: whole-card refuses a VM on the partition itself as in use"
+    , `Quick
+    , test_destroy_whole_card_refuses_the_partitions_own_vm_as_in_use
+    )
+  ; ("Write scope: targeted is the default", `Quick, test_write_scope_default)
+  ; ( "Write scope: the value targeted parses"
+    , `Quick
+    , test_write_scope_targeted_parses
+    )
+  ; ( "Write scope: the value whole-card parses"
+    , `Quick
+    , test_write_scope_whole_card_parses
+    )
+  ; ( "Write scope: an unknown key value falls back to targeted"
+    , `Quick
+    , test_write_scope_unknown_value
+    )
   ; ("Confirm: keeps the generation", `Quick, test_confirm_keeps_generation)
   ; ( "Confirm: a new partition records the generation"
     , `Quick
