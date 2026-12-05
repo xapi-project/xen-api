@@ -190,6 +190,12 @@ val shutdown :
 (** Tell the domain to shutdown with reason 'shutdown_reason'. Don't wait for an
     ack *)
 
+val withdraw_shutdown :
+  xs:Ezxenstore_core.Xenstore.Xs.xsh -> domid -> shutdown_reason -> bool
+(** Remove the request that [shutdown] wrote for 'shutdown_reason', if the
+    domain has not acknowledged it yet (it is still there, unchanged). Return
+    whether it did. *)
+
 val shutdown_wait_for_ack :
      Xenops_task.Xenops_task.task_handle
   -> timeout:float

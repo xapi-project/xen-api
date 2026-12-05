@@ -2761,12 +2761,32 @@ module VM = struct
               failwith "undefined domain type: cannot save"
         in
         let domid = di.Xenctrl.domid in
+        (* A request the guest has not acknowledged stays in
+           control/shutdown, and the guest acts on it whenever it reads it,
+           when nothing expects it any more: a late suspend is then seen as an
+           unexpected one, and VM_check_state shuts the VM down. Remove it,
+           unless the guest has already taken it. *)
+        let withdraw () =
+          let reason_str = Domain.string_of_shutdown_reason reason in
+          try
+            if Domain.withdraw_shutdown ~xs domid reason then
+              info "VM = %s; domid = %d; withdrew the unacknowledged %s request"
+                vm.Vm.id domid reason_str
+          with e ->
+            (* Best effort: the timeout or the cancellation stays the result *)
+            warn "VM = %s; domid = %d; could not withdraw the %s request: %s"
+              vm.Vm.id domid reason_str (Printexc.to_string e)
+        in
         try
           Domain.shutdown ~xc ~xs domid reason ;
           Domain.shutdown_wait_for_ack task ~timeout:ack_delay ~xc ~xs domid
             domain_type reason ;
           true
-        with Watch.Timeout _ -> false
+        with
+        | Watch.Timeout _ ->
+            withdraw () ; false
+        | Xenopsd_error (Cancelled _) as e ->
+            withdraw () ; raise e
     )
 
   let wait_shutdown task vm _reason timeout =
