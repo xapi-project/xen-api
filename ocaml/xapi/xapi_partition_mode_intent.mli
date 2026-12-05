@@ -46,10 +46,14 @@ val resolve :
     asks nothing or adopts; a group's own request reaches the GPUs that follow
     it even when they hold rows *)
 
+val card_can_be_divided : __context:Context.t -> self:API.ref_PGPU -> bool
+(** Whether the GPU can be divided at all: false only when its partition_mode
+    is [`not_supported] *)
+
 val group_request :
   __context:Context.t -> self:API.ref_PGPU -> API.partition_mode_intent
-(** What the GPU's group asks of the GPUs that follow it; a GPU with no group
-    follows no request ([`inherited]) *)
+(** What the GPU's group asks of the GPUs that follow it; a GPU with no group,
+    or that cannot be divided, follows no request ([`inherited]) *)
 
 val holds_rows : __context:Context.t -> pgpu:API.ref_PGPU -> bool
 (** Whether the database holds a partition row of the GPU, in any state *)
@@ -70,3 +74,17 @@ val assert_partition_mode_intent_accepted :
   value:API.partition_mode_intent -> unit
 (** Raises VALUE_NOT_SUPPORTED for a value this release does not accept:
     [`adopted], [`not_checked] and [`delegated] *)
+
+val host_is_live : __context:Context.t -> API.ref_host -> bool
+(** Whether the host is among the pool's live hosts *)
+
+val name_other_failed_cards :
+     __context:Context.t
+  -> first_card:API.ref_PGPU
+  -> others:(API.ref_PGPU * exn * Printexc.raw_backtrace) list
+  -> exn
+  -> exn
+(** The error that a run over several GPUs raises: the first failure, [first]
+    of [first_card], unchanged. When [others] failed too, they are logged once
+    with each one's exception, and, if the first failure is one of the GPU
+    partition errors, named at the end of its last parameter, the free message *)

@@ -3296,42 +3296,56 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
   |> finish_converge ~__context ~host ~pgpu ~retry
 
 (* What a GPU's stored request asks of a converge: [turn_off] runs for a
-   request that is [disabled] itself, [converge] for one that resolves to
-   enabled, and nothing runs for the others. An [inherited] request that
-   resolves to disabled is left alone: a GPU with no request, no partition
-   rows and a group that asks nothing was never divided by a request. The result is what the run returned,
-   or what [nothing ()] returns when nothing ran: it marks the request as
-   applied, so that a request that resolves to nothing is not owed and is not
-   run again. Before any read or step, a host behind the pool's newest version
-   answers [owed Host_behind], whatever the request, and a request that takes
-   the GPU back to undivided answers [owed Update_running] while the pool is
-   being updated: the GPU is taken back once the update has ended *)
+   request that is [disabled] itself, and for an [inherited] one whose group
+   asks [disabled], [converge] for one that resolves to enabled, and nothing
+   runs for the others. An [inherited] request that resolves to disabled
+   because its group asks nothing is left alone: a GPU with no request, no
+   partition rows and a group that asks nothing was never divided by a
+   request. The result is what the run returned, or what [nothing ()] returns
+   when nothing ran: it marks the request as applied, so that a request that
+   resolves to nothing is not owed and is not run again. Before any read or
+   step, a host behind the pool's newest version answers [owed Host_behind],
+   whatever the request, and a request that takes the GPU back to undivided
+   answers [owed Update_running] while the pool is being updated: the GPU is
+   taken back once the update has ended *)
 let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~converge ~turn_off
     ~nothing =
   let has_rows () = Xapi_partition_mode_intent.holds_rows ~__context ~pgpu in
-  let group () =
-    Xapi_partition_mode_intent.group_request ~__context ~self:pgpu
+  let group_once =
+    lazy (Xapi_partition_mode_intent.group_request ~__context ~self:pgpu)
   in
+  let group () = Lazy.force group_once in
   let nothing () =
     debug "%s: GPU %s: nothing to apply for request %s" __FUNCTION__
       (Db.PGPU.get_uuid ~__context ~self:pgpu)
       (API.partition_mode_intent_to_string value) ;
     nothing ()
   in
+  let take_back () =
+    if Xapi_partition_mode_intent.pool_is_updating ~__context then
+      owed Xapi_gpu_converge.Update_running
+    else
+      turn_off ()
+  in
   if Xapi_pgpu.sync_held_back ~__context ~host then
     owed Xapi_gpu_converge.Host_behind
   else
     match value with
     | `disabled ->
-        if Xapi_partition_mode_intent.pool_is_updating ~__context then
-          owed Xapi_gpu_converge.Update_running
-        else
-          turn_off ()
+        take_back ()
     | `inherited | `enabled | `adopted | `not_checked | `delegated -> (
       match Xapi_partition_mode_intent.resolve ~has_rows ~group value with
       | `enabled ->
           converge ()
-      | `inherited | `disabled | `adopted | `not_checked | `delegated ->
+      | `disabled -> (
+        (* only a GPU that follows its group resolves here *)
+        match group () with
+        | `disabled ->
+            take_back ()
+        | `inherited | `enabled | `adopted | `not_checked | `delegated ->
+            nothing ()
+      )
+      | `inherited | `adopted | `not_checked | `delegated ->
           nothing ()
     )
 
@@ -3989,67 +4003,6 @@ let reapply_partition_mode_intent ~__context ~host ~pgpu =
 let scan_busy_cause =
   "the host's own evaluation of GPU requests held the GPUs; try again"
 
-(* The scan raises the first failure, whose code stays the run's own. When
-   other cards failed too, and the first failure is one of the GPU partition
-   errors, they are named at the end of its last parameter, the free message,
-   and logged once with each one's exception *)
-let name_other_failed_cards ~__context ~first_card ~others first =
-  let partition_family code =
-    List.exists (String.equal code)
-      Api_errors.
-        [
-          gpu_partition_request_refused
-        ; gpu_partition_operation_incomplete
-        ; gpu_partition_helper_unavailable
-        ]
-  in
-  let uuid_of_card pgpu = Db.PGPU.get_uuid ~__context ~self:pgpu in
-  let uuid_of (pgpu, (_ : exn), (_ : Printexc.raw_backtrace)) =
-    uuid_of_card pgpu
-  in
-  match others with
-  | [] ->
-      first
-  | _ :: _ -> (
-      error "%s: %d GPUs failed, the first being %s: %s" __FUNCTION__
-        (List.length others + 1)
-        (uuid_of_card first_card)
-        (String.concat "; "
-           (Printf.sprintf "%s: %s" (uuid_of_card first_card)
-              (Printexc.to_string first)
-           :: List.map
-                (fun ((_, e, _) as failed) ->
-                  Printf.sprintf "%s: %s" (uuid_of failed) (Printexc.to_string e)
-                )
-                others
-           )
-        ) ;
-      match first with
-      | Api_errors.Server_error (code, params) when partition_family code -> (
-        match List.rev params with
-        | message :: before ->
-            Api_errors.Server_error
-              ( code
-              , List.rev
-                  (Printf.sprintf
-                     "%s; %d other GPU%s also failed: %s (see the host log)"
-                     message (List.length others)
-                     ( if List.length others = 1 then
-                         ""
-                       else
-                         "s"
-                     )
-                     (String.concat ", " (List.map uuid_of others))
-                  :: before
-                  )
-              )
-        | [] ->
-            first
-      )
-      | _ ->
-          first
-    )
-
 (* One converge for each GPU of the host bound to the nvidia driver, toward
    the request stored on it, under one hold taken for the whole pass. Every
    GPU runs, and the first failure is raised after the last one ran. A GPU
@@ -4090,7 +4043,9 @@ let scan_cards ~__context ~host ~timeout ~converge ~turn_off =
         ()
     | (first_card, first, backtrace) :: others ->
         Printexc.raise_with_backtrace
-          (name_other_failed_cards ~__context ~first_card ~others first)
+          (Xapi_partition_mode_intent.name_other_failed_cards ~__context
+             ~first_card ~others first
+          )
           backtrace
   )
 

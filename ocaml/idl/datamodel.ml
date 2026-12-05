@@ -7930,20 +7930,34 @@ module GPU_group = struct
     call ~name:"set_partition_mode_intent" ~lifecycle:[]
       ~doc:
         "Store what an administrator asks of the GPUs of this group whose own \
-         request is 'inherited'. Refused during a pool update or upgrade, also \
-         while the hosts' versions differ with no rolling pool upgrade marked. \
-         Only 'inherited' is accepted for now"
+         request is 'inherited', and make each such GPU's host carry the \
+         request out. Refused during a pool update or upgrade, also while the \
+         hosts' versions differ with no rolling pool upgrade marked. A request \
+         that makes those GPUs divided ('enabled') is also refused while a \
+         host has not reported its GPU partitioning status, and needs a pool \
+         license that includes GPU features. The request is stored first: if a \
+         GPU is used by a VM, it is changed later; a GPU that its host cannot \
+         change raises that GPU's error. The request stays stored, and the \
+         call can be made again"
       ~params:
         [
           (Ref _gpu_group, "self", "The GPU group")
         ; ( partition_mode_intent
           , "value"
-          , "The request. Only 'inherited' is accepted for now"
+          , "The request. 'enabled', 'disabled' and 'inherited' are accepted; \
+             'inherited' asks nothing of the GPUs that follow the group"
           )
         ]
       ~errs:
         [
-          Api_errors.value_not_supported; Api_errors.not_supported_during_upgrade
+          Api_errors.value_not_supported
+        ; Api_errors.not_supported_during_upgrade
+        ; Api_errors.feature_restricted
+        ; Api_errors.gpu_partitioning_status_not_reported
+        ; Api_errors.other_operation_in_progress
+        ; Api_errors.gpu_partition_request_refused
+        ; Api_errors.gpu_partition_operation_incomplete
+        ; Api_errors.gpu_partition_helper_unavailable
         ]
       ~allowed_roles:_R_POOL_OP ()
 

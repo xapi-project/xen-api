@@ -330,19 +330,7 @@ let sync_held_back ~__context ~host =
        )
 
 (* Whether the GPU can be divided at all *)
-let card_can_be_divided ~__context ~self =
-  match Db.PGPU.get_partition_mode ~__context ~self with
-  | `not_supported ->
-      false
-  | `disabled
-  | `enable_on_reboot
-  | `enabled
-  | `disable_on_reboot
-  | `unknown
-  | `not_checked
-  | `not_in_use
-  | `possibly_enabled ->
-      true
+let card_can_be_divided = Xapi_partition_mode_intent.card_can_be_divided
 
 (* The request can never be reached on a GPU that cannot be divided, and the
    refusal says what the host's refusal of the same GPU says *)
@@ -688,11 +676,6 @@ let log_skipped_move ~__context ~self skip =
       info "%s: GPU %s: its host is not live: its start's scan runs the request"
         __FUNCTION__ uuid
 
-let host_is_live ~__context host =
-  List.exists
-    (fun live -> Int.equal (Ref.compare live host) 0)
-    (Helpers.get_live_hosts ~__context)
-
 (* The request already stored on the GPU is run again on its host, outside
    pgpu_m. The group has been moved already, and stays if the run fails *)
 let run_after_move ~__context ~self ~old_group =
@@ -705,7 +688,8 @@ let run_after_move ~__context ~self ~old_group =
         (fun () -> Xapi_partition_mode_intent.pool_is_updating ~__context)
     ; gpu_feature= (fun () -> Pool_features.is_enabled ~__context Features.GPU)
     ; divisible= (fun () -> card_can_be_divided ~__context ~self)
-    ; host_live= (fun () -> host_is_live ~__context host)
+    ; host_live=
+        (fun () -> Xapi_partition_mode_intent.host_is_live ~__context host)
     }
   in
   match decide_move_run reads with

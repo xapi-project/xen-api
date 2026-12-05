@@ -55,6 +55,13 @@ val set_partition_mode_intent :
   -> unit
 (** Raises NOT_SUPPORTED_DURING_UPGRADE as
     {!Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled} does,
-    then VALUE_NOT_SUPPORTED for every value but [`inherited]; [`enabled] and
-    [`disabled] are not accepted on a GPU group yet. Otherwise stores the value
-    on the group, a pool-wide record: no host is called *)
+    then VALUE_NOT_SUPPORTED for [`adopted], [`not_checked] and [`delegated],
+    and, for a request that makes the GPUs following the group divided,
+    FEATURE_RESTRICTED or GPU_PARTITIONING_STATUS_NOT_REPORTED as
+    {!Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_turned_on}
+    does. Otherwise stores the value on the group, then runs the request of each
+    GPU in the group that has none of its own again on its host, the hosts in
+    parallel; a host that is not live runs it at its start. Raises the first
+    failure, with the value stored: asking again runs the GPUs again.
+    OTHER_OPERATION_IN_PROGRESS stops the other GPUs of the host that was
+    busy *)

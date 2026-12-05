@@ -998,12 +998,13 @@ let scan_setup () =
   let host = Helpers.get_localhost ~__context in
   (__context, host)
 
-let card ~__context ~host ?(driver_name = "nvidia") ?(rows = false) ~pci_id () =
+let card ~__context ~host ?(driver_name = "nvidia") ?(rows = false) ?group
+    ~pci_id () =
   let pCI =
     Test_common.make_pci ~__context ~host ~vendor_id:"10de" ~driver_name ~pci_id
       ()
   in
-  let pgpu = Test_common.make_pgpu ~__context ~pCI ~host () in
+  let pgpu = Test_common.make_pgpu ~__context ~pCI ~host ?gPU_group:group () in
   if rows then ignore (Test_common.make_gpu_partition ~__context ~pGPU:pgpu ()) ;
   pgpu
 
@@ -1058,6 +1059,71 @@ let the_scan_leaves_an_inherited_gpu_that_resolved_to_disabled_alone () =
   let turned_off = ref [] in
   let _, answer = scan_cards ~turned_off ~__context ~host ignore in
   Alcotest.check refs "turned off" [] !turned_off ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+(* Planted fault: the arm for a resolved [`disabled] leaves the GPU alone
+   whatever its group asked *)
+let a_groups_disabled_takes_a_following_gpu_that_holds_rows_back_to_undivided ()
+    =
+  let __context, host = scan_setup () in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`disabled ()
+  in
+  let pgpu =
+    card ~__context ~host ~group ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  let turned_off = ref [] in
+  let converged, answer = scan_cards ~turned_off ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.check refs "turned off" [pgpu] !turned_off ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+(* Planted fault: the group arm of [`disabled] calls [turn_off] directly, not
+   through the update check *)
+let a_groups_disabled_on_a_following_gpu_with_rows_is_left_owed_during_an_update
+    () =
+  let __context, host = scan_setup () in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`disabled ()
+  in
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~group ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  Db.Pool.add_to_other_config ~__context
+    ~self:(Helpers.get_pool ~__context)
+    ~key:Xapi_globs.rolling_upgrade_in_progress ~value:"true" ;
+  let turned_off = ref [] in
+  let converged, answer = scan_cards ~turned_off ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.check refs "not turned off" [] !turned_off ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+(* Planted fault: the arm for a resolved [`disabled] takes the GPU back
+   whatever its group asked *)
+let a_group_that_asks_nothing_leaves_a_following_gpu_without_rows_alone () =
+  let __context, host = scan_setup () in
+  let group = Test_common.make_gpu_group ~__context () in
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~group ~pci_id:"0000:01:00.0" ()
+  in
+  let turned_off = ref [] in
+  let converged, answer = scan_cards ~turned_off ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.check refs "turned off" [] !turned_off ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+(* Planted fault: [resolve] gives a group's [`enabled] as [`adopted] *)
+let a_groups_enabled_reaches_a_following_gpu_with_rows_made_under_adoption () =
+  let __context, host = scan_setup () in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`adopted ()
+  in
+  let pgpu =
+    card ~__context ~host ~group ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  Db.GPU_group.set_partition_mode_intent ~__context ~self:group ~value:`enabled ;
+  let converged, answer = scan_cards ~__context ~host ignore in
+  Alcotest.check refs "converged" [pgpu] converged ;
   Alcotest.(check bool) "no error" true (Option.is_none answer)
 
 let the_scan_skips_a_gpu_not_bound_to_nvidia () =
@@ -1279,6 +1345,24 @@ let scan =
   ; Alcotest.test_case
       "scan leaves an inherited GPU that resolved to disabled alone" `Quick
       the_scan_leaves_an_inherited_gpu_that_resolved_to_disabled_alone
+  ; Alcotest.test_case
+      "a group's disabled takes a following GPU that holds rows back to \
+       undivided when it is free"
+      `Quick
+      a_groups_disabled_takes_a_following_gpu_that_holds_rows_back_to_undivided
+  ; Alcotest.test_case
+      "a group's disabled on a following GPU with rows is left owed during an \
+       update"
+      `Quick
+      a_groups_disabled_on_a_following_gpu_with_rows_is_left_owed_during_an_update
+  ; Alcotest.test_case
+      "a group that asks nothing leaves a following GPU without rows alone"
+      `Quick a_group_that_asks_nothing_leaves_a_following_gpu_without_rows_alone
+  ; Alcotest.test_case
+      "a group's enabled reaches a following GPU whose rows were made under an \
+       adopted group"
+      `Quick
+      a_groups_enabled_reaches_a_following_gpu_with_rows_made_under_adoption
   ; Alcotest.test_case "the scan skips a GPU not bound to nvidia" `Quick
       the_scan_skips_a_gpu_not_bound_to_nvidia
   ; Alcotest.test_case "the scan answers its card run's error" `Quick
