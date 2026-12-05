@@ -170,6 +170,10 @@ module type S = sig
 
     val get_state : Vm.t -> Vm.state
 
+    val get_memory_offset : Vm.t -> int64
+    (** The memory, in bytes, that [get_state] counts in [memory_actual] but
+        the guest does not see (squeezed's memory-offset), 0 if unknown *)
+
     val request_rdp : Vm.t -> bool -> unit
 
     val run_script : Xenops_task.task_handle -> Vm.t -> string -> Rpc.t
@@ -187,7 +191,18 @@ module type S = sig
 
     val set_internal_state : Vm.t -> string -> unit
 
-    val wait_ballooning : Xenops_task.task_handle -> Vm.t -> unit
+    val wait_ballooning :
+         ?stall_timeout:float
+      -> ?may_end_early:(unit -> bool)
+      -> Xenops_task.task_handle
+      -> Vm.t
+      -> unit
+    (** Wait while the balloon driver of the VM reports itself active, for at
+        most additional-ballooning-timeout. With [stall_timeout], also end the
+        wait once the memory of the domain has not changed for that many
+        seconds, if [may_end_early ()], true by default, called only then,
+        returns true.
+        Raise Ballooning_timeout_before_migration if it is still active. *)
 
     val minimum_reboot_delay : float
   end

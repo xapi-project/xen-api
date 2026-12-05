@@ -71,6 +71,18 @@ let backend = ref None
 
 let migration_compressor = ref "stream"
 
+(* Let the balloon driver of a VM finish before it is suspended for a
+   migration: pin the VM again above its guest when the driver is still active
+   after the first wait. False (the default) to keep the pin, as before. *)
+let migration_settle_balloon_driver = ref false
+
+(* Once a VM is pinned for a migration, stop waiting for its balloon driver
+   when the memory of its domain has not changed for that many seconds, if
+   the VM can then be pinned again above its guest, which needs
+   migration_settle_balloon_driver. 0 (the default) to wait for all of
+   additional-ballooning-timeout. *)
+let migration_ballooning_stall_timeout = ref 0.
+
 let feature_flags_path = ref "/etc/xenserver/features.d"
 
 let get_backend () =
@@ -2422,6 +2434,32 @@ and perform_exn ?result (op : operation) (t : Xenops_task.task_handle) : unit =
           ~path:(Uri.path_unencoded url ^ snippet ^ id_str)
           ~query:(Uri.query url) ()
       in
+      (* True while the domain known as id has a pinned memory dynamic range:
+         from the pin below (written to xenstore only) until that domain is
+         suspended and renamed to new_src_id. If the migration fails or is
+         cancelled meanwhile, the domain keeps running here: restore its
+         range, otherwise it stays ballooned down. *)
+      let range_pinned = ref false in
+      let restore_memory_dynamic_range_on_failure f =
+        try f ()
+        with e ->
+          Backtrace.is_important e ;
+          if !range_pinned then (
+            let min = vm.memory_dynamic_min and max = vm.memory_dynamic_max in
+            debug "VM.migrate %s: restoring memory dynamic range (%Ld, %Ld)" id
+              min max ;
+            (* t may have been cancelled, and then every atomic performed with
+               it fails: use a new task, like the cleanup actions *)
+            try
+              immediate_operation dbg id
+                (Atomic (VM_set_memory_dynamic_range (id, min, max)))
+            with e' ->
+              warn "VM.migrate %s: failed to restore memory dynamic range: %s"
+                id (Printexc.to_string e')
+          ) ;
+          raise e
+      in
+      restore_memory_dynamic_range_on_failure @@ fun () ->
       (* CA-78365: set the memory dynamic range to a single value
          to stop ballooning, if ballooning is enabled at all *)
       ( if vm.memory_dynamic_min <> vm.memory_dynamic_max then
@@ -2435,17 +2473,103 @@ and perform_exn ?result (op : operation) (t : Xenops_task.task_handle) : unit =
             else
               vm.memory_dynamic_min
           in
-          let atomic =
-            VM_set_memory_dynamic_range
-              (id, new_balloon_target, new_balloon_target)
-          in
-          let (_ : unit) =
+          let set_pin size =
+            let atomic = VM_set_memory_dynamic_range (id, size, size) in
+            range_pinned := true ;
             perform_atomic ~progress_callback:(fun _ -> ()) atomic t
           in
+          let (_ : unit) = set_pin new_balloon_target in
           (* Waiting here is not essential but adds a degree of safety and
              reducess unnecessary memory copying. *)
-          try B.VM.wait_ballooning t vm
-          with Xenopsd_error Ballooning_timeout_before_migration -> ()
+          let stall_timeout =
+            if
+              !migration_settle_balloon_driver
+              && !migration_ballooning_stall_timeout > 0.
+            then
+              Some !migration_ballooning_stall_timeout
+            else
+              None
+          in
+          (* VM_save waits for the balloon driver again, and fails with this
+             error if it is still active, because the Windows PV drivers
+             ignore a suspend request while their balloon is active
+             (CA-259579). They set control/balloon-active when their target
+             changes and clear it only once their balloon has moved to the
+             target: a guest that cannot shrink to the pin keeps it set, and
+             so would a target at the size it holds, which leaves them nothing
+             to do. If the wait ends while the driver is active, pin the VM 1
+             MiB above the size of its guest instead, which it reaches by
+             taking memory, and send it at that size: squeezed raises the
+             maxmem of the domain with its target, so memory_limit, read after
+             this, covers it. Within dynamic_max, and only if that is more
+             than 256 KiB above the size computed here, which can be up to
+             256 KiB below what the driver holds (a page per grant table frame,
+             64 frames for most domains): a pin closer to it could be what the
+             driver holds, leaving it nothing to do, where the pin at
+             dynamic_min still lets a guest that starts to shrink late finish
+             before VM_save gives up. Only with migration_settle_balloon_driver:
+             the VM can then be sent larger than at dynamic_min. *)
+          let guest_size () =
+            (* memory_actual also counts the pages the guest does not see
+               (squeezed's memory-offset) *)
+            Int64.sub (B.VM.get_state vm).memory_actual
+              (B.VM.get_memory_offset vm)
+          in
+          let repin guest =
+            let size' =
+              Int64.add guest 1048576L (* 1 MiB *)
+              |> Int64.min vm.memory_dynamic_max
+              |> Int64.max vm.memory_dynamic_min
+            in
+            if
+              !migration_settle_balloon_driver
+              && Int64.sub size' guest > 262144L (* 256 KiB *)
+              && size' <> new_balloon_target
+            then
+              Some size'
+            else
+              None
+          in
+          (* End the wait early, once the memory of the domain has not changed
+             for the stall timeout, only if the VM can then be pinned again as
+             above: the driver then has a target above its balloon, which it
+             reaches by taking memory, and VM_save waits for it for the whole
+             timeout. Otherwise, as for a guest that still holds dynamic_max,
+             the driver may move again later, which only the whole wait leaves
+             time for. *)
+          let early = ref None in
+          let may_end_early () =
+            let guest = guest_size () in
+            match repin guest with
+            | Some size' ->
+                early := Some (guest, size') ;
+                true
+            | None ->
+                false
+          in
+          try B.VM.wait_ballooning ?stall_timeout ~may_end_early t vm
+          with Xenopsd_error Ballooning_timeout_before_migration -> (
+            let repin =
+              match !early with
+              | Some _ as repin ->
+                  repin
+              | None when not !migration_settle_balloon_driver ->
+                  (* as before: keep the pin, read nothing more *)
+                  None
+              | None ->
+                  let guest = guest_size () in
+                  Option.map (fun size' -> (guest, size')) (repin guest)
+            in
+            match repin with
+            | Some (guest, size') ->
+                info
+                  "VM.migrate %s: the balloon driver is still active with the \
+                   guest at %Ld bytes, target %Ld: pinning the VM at %Ld bytes"
+                  id guest new_balloon_target size' ;
+                set_pin size'
+            | None ->
+                ()
+          )
       ) ;
       (* Find out the VM's current memory_limit: this will be used to allocate
          memory on the receiver *)
@@ -2567,6 +2691,7 @@ and perform_exn ?result (op : operation) (t : Xenops_task.task_handle) : unit =
                   ; VM_rename (id, new_src_id, Pre_migration)
                   ]
                   t ;
+                range_pinned := false ;
                 debug "VM.migrate: Synchronisation point 2"
             )
           in

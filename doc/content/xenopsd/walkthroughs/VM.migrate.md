@@ -95,6 +95,36 @@ where `XXX...` is the reference id of the original VM.
 One of the first steps the setup of the VM's memory: The backend checks that there
 is no ballooning operation in progress. If so, the migration could fail.
 
+If the VM can balloon (its dynamic-min and dynamic-max differ), the sender
+first sets its dynamic range to a single value, so that the balloon does not
+move during the migration: dynamic-min for a migration to another host, the
+current size of the VM for a migration on the same host. It then waits up to
+`additional-ballooning-timeout` seconds (120 by default) until the balloon
+driver of the guest no longer reports `control/balloon-active` = 1 in xenstore.
+`VM_save` waits for it again before it asks the guest to suspend, and fails
+with `Ballooning_timeout_before_migration` if the driver is still active,
+because the Windows PV drivers ignore a suspend request while their balloon is
+active. They keep the key at 1 while the guest cannot shrink to its target, and
+also when the target is changed to the size the guest holds, which leaves them
+nothing to do. So if the first wait times out with the driver still active, and
+`migration-settle-balloon-driver` is true (it is false by default), the
+sender pins the VM 1 MiB above the size of its guest instead, within
+dynamic-max: the guest takes that memory back, the driver clears the key, and
+the VM is sent at that size. The size the sender computes can be up to 256 KiB
+below what the driver holds, so a guest nearer to dynamic-max is left pinned at
+dynamic-min, and still migrates if it finishes shrinking before `VM_save` gives
+up; otherwise its migration fails, as before. The first wait also ends, before
+the timeout, once the memory of the domain has not changed for
+`migration-ballooning-stall-timeout` seconds, if that option is set (it is 0 by
+default), but only if the VM can then be pinned again as above, which needs
+`migration-settle-balloon-driver`; the wait before
+the suspend is not shortened. If the host can give the guest that memory,
+ending the first wait early never makes the migration fail on the balloon
+driver, but the VM is then sent at the size of its guest plus 1 MiB, which can
+be more than the whole wait would have left it at, and a destination with room
+only for the smaller size refuses it. Guests that do not write the key, such as
+Linux guests, are not waited for.
+
 Once memory has been checked, the daemon will get the state of the VM (running, halted, ...) and
 The backend retrieves the domain's platform data (memory, vCPUs setc) from the Xenstore.
 
