@@ -944,21 +944,22 @@ let force_state_reset_keep_current_operations ~__context ~self ~value:state =
           (* XSI-995 pci does not exist, so remove it from the vm record *)
           Db.VM.remove_attached_PCIs ~__context ~self ~value:pci
     ) ;
-    List.iter
-      (fun pci ->
+    (* Read all PCI records with one database call: on a pool member each
+       call is a round trip to the coordinator. *)
+    Db.PCI.get_internal_records_where ~__context
+      ~expr:Xapi_database.Db_filter_types.True
+    |> List.iter (fun (pci, pci_r) ->
         (* The following should not be necessary if many-to-many relations in the DB
          * work properly. People have reported issues that may indicate that this is
          * not the case, but we have not yet found the root cause. Therefore, the
          * following code is there "just to be sure".*)
-        if List.mem self (Db.PCI.get_attached_VMs ~__context ~self:pci) then
+        if List.mem self pci_r.Db_actions.pCI_attached_VMs then
           Db.PCI.remove_attached_VMs ~__context ~self:pci ~value:self ;
         (* Clear any PCI device reservations for this VM. *)
-        if Db.PCI.get_scheduled_to_be_attached_to ~__context ~self:pci = self
-        then
+        if pci_r.Db_actions.pCI_scheduled_to_be_attached_to = self then
           Db.PCI.set_scheduled_to_be_attached_to ~__context ~self:pci
             ~value:Ref.null
-      )
-      (Db.PCI.get_all ~__context)
+    )
   ) ;
   update_allowed_operations ~__context ~self ;
   if old_state <> state && (old_state = `Running || state = `Running) then
