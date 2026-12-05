@@ -7724,6 +7724,28 @@ let gpu_group_get_remaining_capacity printer rpc session_id params =
   in
   printer (Cli_printer.PMsg (Int64.to_string result))
 
+let gpu_partition_create printer rpc session_id params =
+  let pGPU =
+    Client.PGPU.get_by_uuid ~rpc ~session_id
+      ~uuid:(Cli_args.get "pgpu-uuid" params)
+  in
+  let profile = Cli_args.get "profile" params in
+  (* -1 asks the server to choose the start, as the call's default does *)
+  let placement_start =
+    match Cli_args.get_opt "placement-start" params with
+    | Some start ->
+        Int64.of_string start
+    | None ->
+        -1L
+  in
+  let partition =
+    Client.GPU_partition.create ~rpc ~session_id ~pGPU ~profile ~placement_start
+  in
+  printer
+    (Cli_printer.PList
+       [Client.GPU_partition.get_uuid ~rpc ~session_id ~self:partition]
+    )
+
 let gpu_partition_destroy _printer rpc session_id params =
   let uuid = Cli_args.get "uuid" params in
   let self = Client.GPU_partition.get_by_uuid ~rpc ~session_id ~uuid in

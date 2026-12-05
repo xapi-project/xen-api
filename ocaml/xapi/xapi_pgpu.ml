@@ -431,6 +431,40 @@ let assert_card_can_be_divided ~__context ~self =
           )
       )
 
+(* The VMs that have the whole GPU: those the GPU's PCI device is attached to,
+   and those with a vGPU that is resident on the GPU or scheduled to it and
+   whose type needs the whole function passed through. A vGPU of another kind
+   shares the GPU and does not count *)
+let passthrough_users ~__context ~self =
+  let attached =
+    Db.PCI.get_attached_VMs ~__context ~self:(Db.PGPU.get_PCI ~__context ~self)
+  in
+  let takes_whole_function vgpu =
+    match
+      Xapi_vgpu_type.requires_passthrough ~__context
+        ~self:(Db.VGPU.get_type ~__context ~self:vgpu)
+    with
+    | Some `PF ->
+        true
+    | Some `VF | None ->
+        false
+  in
+  let by_vgpu =
+    Xapi_pgpu_helpers.get_allocated_VGPUs ~__context ~self
+    |> List.filter takes_whole_function
+    |> List.map (fun vgpu -> Db.VGPU.get_VM ~__context ~self:vgpu)
+  in
+  Listext.List.setify (attached @ by_vgpu)
+
+(* A GPU that a VM has passed through whole cannot be divided under it *)
+let assert_not_passed_through ~__context ~self =
+  match passthrough_users ~__context ~self with
+  | [] ->
+      ()
+  | vms ->
+      raise
+        Api_errors.(Server_error (pgpu_in_use_by_vm, List.map Ref.string_of vms))
+
 (* The request is stored on the GPU's host, which is told the fence: the
    newest call that names a GPU is the one that stores. Calls that arrive
    together are ordered by their writes of the fence *)

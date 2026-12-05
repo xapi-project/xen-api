@@ -70,6 +70,24 @@ val assert_gpu_partitioning_can_be_turned_on : __context:Context.t -> unit
     does, then GPU_PARTITIONING_STATUS_NOT_REPORTED naming the hosts that have
     not reported their GPU partitioning status *)
 
+val card_can_be_divided : __context:Context.t -> self:API.ref_PGPU -> bool
+(** Whether the GPU can be divided at all: false only when its partition_mode
+    is [`not_supported] *)
+
+val assert_card_can_be_divided :
+  __context:Context.t -> self:API.ref_PGPU -> unit
+(** Raises GPU_PARTITION_REQUEST_REFUSED with the reason not_divisible, when
+    {!card_can_be_divided} is false *)
+
+val passthrough_users :
+  __context:Context.t -> self:API.ref_PGPU -> API.ref_VM list
+(** The VMs that have the whole GPU: those its PCI device is attached to, and
+    those with a vGPU resident on the GPU or scheduled to it whose type needs
+    the whole function passed through *)
+
+val assert_not_passed_through : __context:Context.t -> self:API.ref_PGPU -> unit
+(** Raises PGPU_IN_USE_BY_VM naming {!passthrough_users}, when there are any *)
+
 val set_partition_mode_intent :
      __context:Context.t
   -> self:API.ref_PGPU

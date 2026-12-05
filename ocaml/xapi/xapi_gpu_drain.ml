@@ -329,4 +329,4 @@ let card_occupied_by_shown_rows ~__context ~card =
    waited for the GPU lock in vain, as unknown: the drain's own run changed
    the GPU, so the earlier mode must not stay *)
 let record ~__context ~card (reply : Probe.reply) =
-  Gpu_partition_helper.record_probe ~__context ~self:card reply.probe
+  Gpu_partition_helper.record_reply ~__context ~self:card reply

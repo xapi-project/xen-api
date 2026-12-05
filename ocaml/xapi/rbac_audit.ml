@@ -190,6 +190,7 @@ let action_params_whitelist =
       ]
     )
   ; ("host.set_address", ["value"])
+  ; ("GPU_partition.create", ["profile"])
   ; ("VM.migrate", ["dest"; "live"])
   ; ("VM.start_on", ["start_paused"; "force"])
   ; ("VM.start", ["start_paused"; "force"])

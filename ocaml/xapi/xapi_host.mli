@@ -829,6 +829,17 @@ val destroy_instance_on_gpu :
     as {!read_gpu} requires; otherwise [Refused (Lock_refused _)], and nothing
     ran. Needs [held], so it runs inside {!with_gpu_partitioning_hold}. *)
 
+val run_for_new_row :
+     held:held
+  -> __context:Context.t
+  -> host:API.ref_host
+  -> pgpu:API.ref_PGPU
+  -> Xapi_gpu_partition.run_end
+(** The run that {!Xapi_gpu_partition.create} asks for after it inserted a
+    [pending] row: counts one more request on the GPU, converges it, and settles
+    the request counts as the intent's setter does. Needs [held], so it runs
+    inside {!with_gpu_partitioning_hold}. *)
+
 val set_mig_mode_on_gpu :
      held:held
   -> __context:Context.t

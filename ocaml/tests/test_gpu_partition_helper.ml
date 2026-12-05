@@ -181,7 +181,7 @@ let rec replaced path value rpc =
 let not_declared (r : Probe.reply) =
   ["command"]
   :: Option.fold ~none:[]
-       ~some:(fun _ -> [["data"; "geometry"; "profiles"]])
+       ~some:(fun _ -> [["data"; "geometry"; "type_profiles"]])
        r.data.geometry
 
 (* The members that a page after the first keeps: those of the envelope's
@@ -1005,6 +1005,31 @@ let reads_case_and_creatable name pages expected =
   |> Alcotest.(check (pair reading creatable_view))
        "case, partition mode and creatable vGPU types" expected
 
+(* Fault: the mode view reads the catalogue's member, so a catalogue that
+   cannot be decoded makes the mode unreadable. A page whose [profiles]
+   member is not a list costs only the catalogue *)
+let a_faulty_profiles_costs_only_the_catalogue_not_the_mode_read () =
+  let page =
+    edit_members
+      (fun members ->
+        match List.assoc_opt "data" members with
+        | Some data ->
+            ("data", replaced ["geometry"; "profiles"] (Rpc.Int 1L) data)
+            :: List.remove_assoc "data" members
+        | None ->
+            Alcotest.fail "a page without its data"
+      )
+      partitions
+  in
+  let reply = decoded [page] in
+  Alcotest.(check bool)
+    "the catalogue is not read" true
+    (Option.is_none (ask Catalogue reply)) ;
+  Alcotest.check reading "the mode is still read" partitioned
+    (let probe = ask Mode reply in
+     (probe, Partition_mode.(to_api (of_observations (axes probe))))
+    )
+
 let a_decoded_reply_records_its_request () =
   let {bdf; page_size; sections; _} = (decoded [written partitions]).request in
   (bdf, page_size, (sections : Wire.Section_token.t list :> string list))
@@ -1077,6 +1102,9 @@ let answering =
          (List.map (holding [not_an_entry]) (pages ~count:4 [1; 2; 3; 4]))
       )
       partitioned
+  ; Alcotest.test_case
+      "a faulty profiles costs only the catalogue, not the mode read" `Quick
+      a_faulty_profiles_costs_only_the_catalogue_not_the_mode_read
   ; Alcotest.test_case "a decoded reply records the request it was decoded with"
       `Quick a_decoded_reply_records_its_request
   ; (* A run that asked, from a helper that does not write the section *)

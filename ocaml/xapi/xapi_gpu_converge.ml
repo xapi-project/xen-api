@@ -32,6 +32,27 @@ let resolve ~has_rows = function
   | (`enabled | `disabled | `adopted | `not_checked | `delegated) as own ->
       own
 
+(* Whether the database holds a partition row of the GPU *)
+let holds_rows ~__context ~pgpu =
+  match Db.PGPU.get_partitions ~__context ~self:pgpu with
+  | [] ->
+      false
+  | _ :: _ ->
+      true
+
+(* Whether the GPU's stored request makes it divided, which is what a call that
+   needs a divided GPU asks before it writes anything *)
+let resolves_enabled ~__context ~pgpu =
+  match
+    resolve
+      ~has_rows:(fun () -> holds_rows ~__context ~pgpu)
+      (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+  with
+  | `enabled ->
+      true
+  | `disabled | `adopted | `not_checked | `delegated ->
+      false
+
 (* Why a step must not run now. No step is run without the value that the
    gate makes for the GPU *)
 module Gate : sig
@@ -549,22 +570,23 @@ let describe_owed = function
         )
         Probe.driver_floor_text
 
-let refuse code args = raise (Api_errors.Server_error (code, args))
-
-(* What the setter's call answers, once the pair and the mode are written *)
-let raise_failure ~card:pgpu ~host failure =
+(* The error that the setter's call answers, once the pair and the mode are
+   written. [Xapi_gpu_partition.create] answers it as well, after a run for
+   a row *)
+let failure_error ~card:pgpu ~host failure =
+  let error code args = Api_errors.Server_error (code, args) in
   let card = Ref.string_of pgpu in
   match failure with
   | Not_read message ->
-      refuse Api_errors.gpu_partition_helper_unavailable
+      error Api_errors.gpu_partition_helper_unavailable
         [Ref.string_of host; Gpu_partition_helper.card_not_read; message]
   | Refused refusal ->
-      refuse Api_errors.gpu_partition_request_refused
+      error Api_errors.gpu_partition_request_refused
         [
           card; Order.reason_of_refusal refusal; Order.message_of_refusal refusal
         ]
   | Step_declined (Probe.No_write_verb as refusal) ->
-      refuse Api_errors.gpu_partition_request_refused
+      error Api_errors.gpu_partition_request_refused
         [
           card
         ; Probe.refusal_reason refusal
@@ -572,17 +594,17 @@ let raise_failure ~card:pgpu ~host failure =
            needs"
         ]
   | Step_declined refusal ->
-      refuse Api_errors.gpu_partition_request_refused
+      error Api_errors.gpu_partition_request_refused
         [card; Probe.refusal_reason refusal; Probe.refusal_message refusal]
   | Incomplete {message= _; read= true} ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [
           card
         ; "mode_not_changed"
         ; "the GPU's MIG mode is still off after the step"
         ]
   | Step_unsure message ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [
           card
         ; "step_outcome_unknown"
@@ -591,7 +613,7 @@ let raise_failure ~card:pgpu ~host failure =
           ^ message
         ]
   | Incomplete {message; read= false} ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [
           card
         ; "mode_outcome_unknown"
@@ -599,29 +621,31 @@ let raise_failure ~card:pgpu ~host failure =
           ^ message
         ]
   | Drain_unsettled message ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [card; "drain_unsettled"; "the GPU is not yet undivided: " ^ message]
   | Drain_partly message ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [card; "drain_partly_done"; "the GPU is not undivided: " ^ message]
   | Drain_stuck message ->
-      refuse Api_errors.gpu_partition_request_refused
+      error Api_errors.gpu_partition_request_refused
         [card; "drain_stuck"; "the GPU is not undivided: " ^ message]
   | Rows_not_restored message ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [
           card
         ; "partitions_not_restored"
         ; "the kept partitions are still not on the card: " ^ message
         ]
   | Vfs_not_enabled Vf_busy ->
-      raise (Xapi_gpu_partition.pgpu_busy pgpu)
+      Xapi_gpu_partition.pgpu_busy pgpu
   | Vfs_not_enabled (Vf_misconfigured message) ->
-      refuse Api_errors.gpu_partition_request_refused
+      error Api_errors.gpu_partition_request_refused
         [card; "nvidia_sriov_misconfigured"; message]
   | Vfs_not_enabled (Vf_failed message) ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [card; "vf_enable_failed"; "the GPU's VFs are not enabled: " ^ message]
+
+let raise_failure ~card ~host failure = raise (failure_error ~card ~host failure)
 
 (* The failure in words, for a log line *)
 let describe_failure = function
