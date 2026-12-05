@@ -123,7 +123,11 @@ module VM = struct
 
   let set_internal_state _ _ = ()
 
-  let wait_ballooning _ _ = ()
+  let balloon_driver_active _ = false
+
+  let wait_ballooning ?timeout:_ ?stall_timeout:_ ?may_end_early:_ _ _ = ()
+
+  let get_memory_offset _ = 0L
 
   let minimum_reboot_delay = 0.
 end

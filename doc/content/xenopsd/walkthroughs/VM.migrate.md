@@ -95,6 +95,81 @@ where `XXX...` is the reference id of the original VM.
 One of the first steps the setup of the VM's memory: The backend checks that there
 is no ballooning operation in progress. If so, the migration could fail.
 
+If the VM can balloon (its dynamic-min and dynamic-max differ), the sender
+first sets its dynamic range to a single value, so that the balloon does not
+move during the migration. By default, for a migration to another host, this
+value is dynamic-min: the VM is ballooned down, and the destination needs less
+memory. For a migration on the same host, it is the memory Xen counts for the
+domain (memory-actual), which can be above dynamic-max; with
+`migration-settle-balloon-driver=true`, it is the current size of the guest,
+within its dynamic range: its current target if the guest is within
+1 MiB of it, so that its balloon driver has nothing to do (the size the sender
+computes from memory-actual and memory-offset can be a few pages off); 1 MiB
+above what the guest holds if it holds more than its target, so that the
+driver reaches the value by taking memory; otherwise what it holds.
+
+A balloon driver of the Windows PV drivers that reports itself active
+(`control/balloon-active` is 1) while its balloon is at its target, as after a
+migration that failed while its guest could not move, stays active until its
+target changes, and the guest would then ignore the suspend request. So, with
+`migration-settle-balloon-driver=true`, if the value would leave the target of
+the VM unchanged, the driver is active, the size of the guest is within 256 KiB
+of that target (as far as the sender can tell: a driver with nothing to do),
+and the memory of the domain does not change for 2 seconds, the sender moves
+the target: 1 MiB above what the guest holds, or to dynamic-max if that is more
+than 256 KiB higher, which the driver reaches by taking memory; otherwise 1 MiB
+below the target for up to 3 seconds, then back to the target. The VM is then
+sent at the target it was left at, up to about 1.25 MiB above the target it
+had; if its driver stalls on the way up and the VM is then pinned again 1 MiB
+above its guest after the first wait, as described below, up to about 2.25 MiB
+above it. A guest that could not give back any memory then still fails to
+suspend, as before. A guest further from its target, or still moving, as when
+squeezed has already set it to dynamic-min, is pinned and waited for as before.
+VMs whose dynamic-min and dynamic-max are equal are never pinned, so never
+moved.
+
+With `migration-balloon-down-first=false` in `xenopsd.conf`, which is read on
+the sending host only, a migration to another host also keeps the VM at its
+current size, with the rule above for a migration on the same host. The
+destination must then reserve that size before any memory is
+sent, and it squeezes its other VMs toward their dynamic-min to make room. If
+it still cannot (`Cannot_free_this_much_memory` or `Vms_failed_to_cooperate`),
+it answers only after retrying its reservation for about a minute; the sender
+then balloons the VM down to dynamic-min and, if that makes the VM smaller,
+opens a new connection to try again, once, so that case is slower than with
+the default. VMs with a vGPU are ballooned down first, as by default, because
+they cannot be sent a second time. xapi's admission check still assumes
+dynamic-min, so concurrent VM starts or migrations onto a nearly full host can
+be refused or delayed where they were not before. While it migrates at its
+current size, the VM cannot be squeezed on the sending host.
+
+Once the VM is pinned, the sender waits up to `additional-ballooning-timeout`
+seconds (120 by default) until the balloon driver of the guest no longer
+reports `control/balloon-active` = 1 in xenstore. `VM_save` waits for it again
+before it asks the guest to suspend, and fails with
+`Ballooning_timeout_before_migration` if the driver is still active, because
+the Windows PV drivers ignore a suspend request while their balloon is active.
+They keep the key at 1 while the guest cannot shrink to its target, and also
+when the target is changed to the size the guest holds, which leaves them
+nothing to do. So if the first wait times out with the driver still active, and
+`migration-settle-balloon-driver` is true (it is false by default), the sender
+pins the VM 1 MiB above the size of its guest instead, within
+dynamic-max: the guest takes that memory back, the driver clears the key, and
+the VM is sent at that size. The size the sender computes can be up to 256 KiB
+below what the driver holds, so a guest within 256 KiB of dynamic-max is left
+pinned at dynamic-min, and still migrates if it finishes shrinking before
+`VM_save` gives up; otherwise its migration fails, as before. The first wait
+also ends, before the timeout, once the memory of the domain has not changed
+for `migration-ballooning-stall-timeout` seconds, if that option is set (it is
+0 by default), but only if the VM can then be pinned again as above, which
+needs `migration-settle-balloon-driver`; the wait
+before the suspend is not shortened. If the host can give the guest that
+memory, ending the first wait early never makes the migration fail on the
+balloon driver, but the VM is then sent at the size of its guest plus 1 MiB,
+which can be more than the whole wait would have left it at, and a destination
+with room only for the smaller size refuses it. Guests that do not write the
+key, such as Linux guests, are not waited for.
+
 Once memory has been checked, the daemon will get the state of the VM (running, halted, ...) and
 The backend retrieves the domain's platform data (memory, vCPUs setc) from the Xenstore.
 
