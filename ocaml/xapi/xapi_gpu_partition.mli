@@ -327,6 +327,8 @@ module Create_reason : sig
   val placement_not_valid : string
 
   val in_use_on_card : string
+
+  val partition_not_present : string
 end
 
 val assert_card_enabled :
@@ -349,6 +351,16 @@ val assert_profile_offered :
   -> remaining:string list
   -> unit
 (** {!assert_profile_supported}, then {!assert_profile_fits} *)
+
+val start_extra_args : __context:Context.t -> Db_actions.vGPU_t -> string
+(** The arguments that a start hands to xenopsd for the given VGPU. It reads the
+    VGPU's two partition references and its [extra_args] itself. For a start
+    (a scheduled partition): [extra_args] with the partition's GPU-instance id,
+    never stored in the VGPU, refusing with VALUE_NOT_SUPPORTED an [extra_args]
+    that holds an id of its own, and refusing a partition that is not present.
+    For a running VGPU (a resident partition, nothing scheduled): [extra_args]
+    with the resident partition's id in place of any id of its own, and never
+    raises. With neither set, [extra_args] unchanged *)
 
 val assert_placement :
      card:[`PGPU] Ref.t

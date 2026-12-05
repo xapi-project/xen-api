@@ -19,6 +19,7 @@ let () =
      ; ("Test_gpu_converge", Test_gpu_converge.test)
      ; ("Test_gpu_partition_reconcile", Test_gpu_partition_reconcile.test)
      ; ("Test_gpu_partition_create", Test_gpu_partition_create.test)
+     ; ("Test_gpu_partition_instance_id", Test_gpu_partition_instance_id.test)
      ; ("Test_host_helpers", Test_host_helpers.test)
      ; ("Test_sr_update_vdis", Test_sr_update_vdis.test)
      ; ("Test_xapi_db_upgrade", Test_xapi_db_upgrade.test)

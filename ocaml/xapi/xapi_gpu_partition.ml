@@ -542,6 +542,8 @@ module Create_reason = struct
   let placement_not_valid = "placement_not_valid"
 
   let in_use_on_card = "in_use_on_card"
+
+  let partition_not_present = "partition_not_present"
 end
 
 let request_refused ~card reason message =
@@ -934,6 +936,23 @@ let bindings_set (eff : _ Lifecycle.outcome) =
   in
   set Resident eff.resident @ set Scheduled eff.scheduled
 
+(* A VGPU is booked only on a partition that the card's last read showed: the
+   row of a partition that is still to be made, or is being destroyed, names no
+   GPU instance that the start could use *)
+let assert_partition_present ~__context ~card partition =
+  match Db.GPU_partition.get_state ~__context ~self:partition with
+  | `present ->
+      ()
+  | `pending | `destroying ->
+      raise
+        (request_refused ~card Create_reason.partition_not_present
+           (Printf.sprintf
+              "the partition %s is not on the GPU yet, or is being destroyed; \
+               a VGPU is booked only on a partition that the GPU shows"
+              (Db.GPU_partition.get_uuid ~__context ~self:partition)
+           )
+        )
+
 (* A pick is admitted when the partition still exists and is on the card the
    VGPU holds at the card level for every reference the transition would set
    with it. Returns the partition's location so its generation can be
@@ -951,6 +970,7 @@ let admit ~__context ~self transition partition =
           (Ref.string_of partition) ;
         None
     | Some ({card; _} as location) -> (
+        assert_partition_present ~__context ~card partition ;
         let off_card =
           List.filter
             (fun (binding, _) ->
@@ -1008,6 +1028,92 @@ let apply ~__context ~self ?choose transition =
   Helpers.with_global_lock (fun () ->
       apply_nolock ~__context ~self ?choose transition
   )
+
+(* {2 The GPU-instance id at a start} *)
+
+(* The argument that tells the vGPU daemon which GPU instance to use; the vGPU
+   daemon refuses a start whose id is not the instance's own *)
+let instance_id_key = "mig-gpu-instance-id"
+
+let is_instance_id_argument arg =
+  String.starts_with ~prefix:(instance_id_key ^ "=") arg
+  || String.equal arg instance_id_key
+
+(* The GPU instance's id as the vendor numbers it: the same for every manager
+   of the row today, but each is named so that a new manager must be decided *)
+let instance_id_of_row ~__context ~partition =
+  match Db.GPU_partition.get_managed_by ~__context ~self:partition with
+  | `manual | `xapi_managed | `delegated ->
+      Db.GPU_partition.get_vendor_slot_id ~__context ~self:partition
+
+(* The arguments that a start hands to xenopsd for a VGPU: its own [extra_args]
+   and, when it is booked on a partition, that partition's GPU-instance id.
+   The id is never stored in the VGPU: it follows the partition, which can be
+   another one at the next start. An id that an administrator put in
+   [extra_args] is refused at a start, because it would name an instance that
+   the booking did not choose. A VGPU that is running (resident, nothing
+   scheduled) is described again from its resident partition, and this never
+   raises: the VM is already running, so a refusal would only break a refresh
+   of its metadata *)
+let start_extra_args ~__context vgpu =
+  let scheduled = vgpu.Db_actions.vGPU_scheduled_to_be_resident_on_partition in
+  let resident = vgpu.Db_actions.vGPU_resident_on_partition in
+  let extra_args = vgpu.Db_actions.vGPU_extra_args in
+  let is_null r = Ref.compare r Ref.null |> Int.equal 0 in
+  if is_null scheduled && not (is_null resident) then
+    if Db.is_valid_ref __context resident then
+      let args =
+        String.split_on_char ',' extra_args
+        |> List.map String.trim
+        |> List.filter (fun arg ->
+            (not (String.equal arg "")) && not (is_instance_id_argument arg)
+        )
+      in
+      let id = instance_id_of_row ~__context ~partition:resident in
+      String.concat "," (args @ [Printf.sprintf "%s=%Ld" instance_id_key id])
+    else
+      extra_args
+  else if is_null scheduled then
+    extra_args
+  else
+    let () =
+      assert_partition_present ~__context
+        ~card:(Db.GPU_partition.get_PGPU ~__context ~self:scheduled)
+        scheduled
+    in
+    let args =
+      String.split_on_char ',' extra_args
+      |> List.map String.trim
+      |> List.filter (fun arg -> not (String.equal arg ""))
+    in
+    match List.find_opt is_instance_id_argument args with
+    | Some arg ->
+        let value =
+          match String.index_opt arg '=' with
+          | Some i ->
+              String.sub arg (i + 1) (String.length arg - i - 1)
+          | None ->
+              ""
+        in
+        warn
+          "%s: the extra_args hold %s, which only the partition's booking may \
+           set"
+          __FUNCTION__ instance_id_key ;
+        raise
+          Api_errors.(
+            Server_error
+              ( value_not_supported
+              , [
+                  instance_id_key
+                ; value
+                ; "the GPU instance is chosen by the partition that the VGPU \
+                   is booked on"
+                ]
+              )
+          )
+    | None ->
+        let id = instance_id_of_row ~__context ~partition:scheduled in
+        String.concat "," (args @ [Printf.sprintf "%s=%Ld" instance_id_key id])
 
 (* The host's GPU partitioning evaluation is in Xapi_host, which depends on the
    modules that free partitions, so it registers its wake-up here when it
