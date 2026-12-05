@@ -327,6 +327,8 @@ module Create_reason : sig
   val placement_not_valid : string
 
   val in_use_on_card : string
+
+  val partition_not_present : string
 end
 
 val assert_card_enabled :
@@ -344,6 +346,17 @@ val assert_profile_offered :
     and with [profile_unavailable] when it is not in [remaining]. A caller that
     has no read of the GPU, and whose stored [supported] is empty, does not
     ask *)
+
+val start_extra_args :
+     __context:Context.t
+  -> scheduled:API.ref_GPU_partition
+  -> extra_args:string
+  -> string
+(** The arguments that a start hands to xenopsd for a VGPU whose [extra_args]
+    are given and whose scheduled partition is [scheduled]: [extra_args] when
+    [scheduled] is null, else [extra_args] with the partition's GPU-instance
+    id, never stored in the VGPU. Refuses with VALUE_NOT_SUPPORTED an
+    [extra_args] that holds an id of its own *)
 
 val assert_placement :
      card:[`PGPU] Ref.t
