@@ -64,7 +64,8 @@ val apply :
     reservation made stale before it was confirmed stays stale. *)
 
 val set_evaluation_waker : (unit -> unit) -> unit
-(** Registers what {!wake_evaluation_if_leaving} runs. Xapi_host sets it to
+(** Registers what {!wake_evaluation_if_leaving} and
+    {!wake_evaluation_if_waiting} run. Xapi_host sets it to
     request a GPU partitioning evaluation; tests set their own. *)
 
 val wake_evaluation_if_leaving : __context:Context.t -> unit
@@ -72,6 +73,19 @@ val wake_evaluation_if_leaving : __context:Context.t -> unit
     [leaving], so that a GPU held back because a VM used it is looked at again
     at once and not at the next retry. Does nothing in any other
     status, and never raises. Takes no lock itself: do not call it inside
+    [Helpers.with_global_lock]. *)
+
+val card_owed : __context:Context.t -> API.ref_PGPU -> bool
+(** Whether the card's stored request has not been applied yet: it was
+    requested more times than it was applied. Reads the database only. *)
+
+val wake_evaluation_if_waiting : __context:Context.t -> unit
+(** Runs the registered wake-up when a card of this host waits for a converge,
+    or the host is leaving, so that a card held back because a VM used it is
+    finished at once when that VM goes. Every card of the host that the
+    database lists counts, bound to the driver or not, so that a card that
+    cannot be changed may cause one needless evaluation. Does nothing
+    otherwise, and never raises. Takes no lock itself: do not call it inside
     [Helpers.with_global_lock]. *)
 
 val apply_nolock :

@@ -3394,12 +3394,7 @@ let gpu_converge_failures = Owed_counts.create 4
 (* The cards whose request is owed: stored, and not yet applied *)
 let owed_cards ~__context ~host =
   List.filter
-    (fun (pgpu, (_ : API.pCI_t)) ->
-      Int64.compare
-        (Db.PGPU.get_partition_requested ~__context ~self:pgpu)
-        (Db.PGPU.get_partition_applied ~__context ~self:pgpu)
-      > 0
-    )
+    (fun (pgpu, (_ : API.pCI_t)) -> Xapi_gpu_partition.card_owed ~__context pgpu)
     (Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
 
 (* Sends an alert; tests replace it *)
