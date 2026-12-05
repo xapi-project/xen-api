@@ -978,6 +978,52 @@ let a_withheld_partition_is_told_once_in_a_message () =
        !sent
     )
 
+(* The alert sent at a read of a card that shows partitions, under [request] *)
+let alert_body ?rows ~request () =
+  read_asking ?rows ~request partitions
+  @@ fun ~__context:_ ~self:_ ~read ~sent ->
+  let (_ : API.ref_PGPU list) = read () in
+  match !sent with
+  | [(_, body)] ->
+      body
+  | other ->
+      Alcotest.failf "%d alerts were sent, not one" (List.length other)
+
+let names_the_command ?rows ~request intent =
+  let body = alert_body ?rows ~request () in
+  Astring.String.is_infix
+    ~affix:
+      (Printf.sprintf "partition-mode-intent=%s"
+         (API.partition_mode_intent_to_string intent)
+      )
+    body
+
+(* Planted fault: [next_step_of] names only [enabled], as it did before *)
+let the_alert_for_a_disabled_card_offers_enabled_and_adopted () =
+  Alcotest.(check (pair bool bool))
+    "the alert names enabled, and adopted" (true, true)
+    ( names_the_command ~request:`disabled `enabled
+    , names_the_command ~request:`disabled `adopted
+    )
+
+(* Planted fault: [next_step_of] offers [adopted] whether or not the GPU holds
+   rows. The setter refuses [adopted] for a GPU that holds rows *)
+let the_alert_for_a_disabled_card_that_holds_rows_offers_enabled_not_adopted ()
+    =
+  Alcotest.(check (pair bool bool))
+    "the alert names enabled, and not adopted" (true, false)
+    ( names_the_command ~rows:1 ~request:`disabled `enabled
+    , names_the_command ~rows:1 ~request:`disabled `adopted
+    )
+
+(* Planted fault: [next_step_of] names only [enabled] for [`inherited] *)
+let the_alert_for_an_inherited_card_offers_enabled_and_adopted () =
+  Alcotest.(check (pair bool bool))
+    "the alert names enabled, and adopted" (true, true)
+    ( names_the_command ~request:`inherited `enabled
+    , names_the_command ~request:`inherited `adopted
+    )
+
 (* Planted fault: [tell_not_recorded] forgets nothing when a read withholds
    none, or when the request changes, so that a later withheld partition is not
    told again *)
@@ -1059,6 +1105,15 @@ let recording_by_request =
         a_read_still_marks_the_existing_rows_of_a_card_whose_request_is_disabled
     ; test_case "a withheld partition is told once in a message" `Quick
         a_withheld_partition_is_told_once_in_a_message
+    ; test_case "the alert for a disabled card offers enabled and adopted"
+        `Quick the_alert_for_a_disabled_card_offers_enabled_and_adopted
+    ; test_case
+        "the alert for a disabled card that holds rows offers enabled, not \
+         adopted"
+        `Quick
+        the_alert_for_a_disabled_card_that_holds_rows_offers_enabled_not_adopted
+    ; test_case "the alert for an inherited card offers enabled and adopted"
+        `Quick the_alert_for_an_inherited_card_offers_enabled_and_adopted
     ; test_case "a changed request tells the same partition again" `Quick
         a_changed_request_tells_the_same_partition_again
     ; test_case
@@ -1449,6 +1504,139 @@ let observing =
   ; Alcotest.test_case
       "a VF count that changes between the reads is a contradiction" `Quick
       a_vf_count_that_changes_between_the_reads_is_a_contradiction
+  ]
+
+(* The decision on a read of an [adopted] GPU, as text *)
+let adoption_text = function
+  | Ok Gpu_partition_helper.Adopt ->
+      "adopt"
+  | Ok Gpu_partition_helper.Nothing_to_adopt ->
+      "nothing to adopt"
+  | Error why ->
+      "error: " ^ why
+
+let adoption_of probe =
+  adoption_text (Gpu_partition_helper.adoption_of_probe probe)
+
+(* The probe of a read that shows partitions *)
+let probe_showing_partitions () =
+  (observed ~vfs:(Some 16) [partitions]).Gpu_partition_helper.reply.probe
+
+(* Planted fault: the arms for [Partitions] and [None_carved] are swapped *)
+let a_read_that_shows_partitions_is_adopted () =
+  Alcotest.(check string)
+    "the decision" "adopt"
+    (adoption_of (probe_showing_partitions ()))
+
+(* Planted fault: the arm for [None_carved] gives [Adopt] *)
+let a_read_that_shows_none_adopts_nothing () =
+  Alcotest.(check string)
+    "the decision for a divided GPU with none" "nothing to adopt"
+    (adoption_of (None_carved {mode= Partition_mode.Enabled}))
+
+(* Planted fault: the arm for [Not_applicable] gives [Adopt] *)
+let a_read_of_a_gpu_that_cannot_be_divided_adopts_nothing () =
+  Alcotest.(check string)
+    "the decision for a GPU that cannot be divided" "nothing to adopt"
+    (adoption_of Not_applicable)
+
+(* Planted fault: the arm for [Unreadable] gives [Nothing_to_adopt], or drops
+   the reason *)
+let an_unreadable_read_is_not_adopted () =
+  let reason = Xapi Helper_crashed in
+  Alcotest.(check string)
+    "the decision, with the reason's name"
+    ("error: " ^ string_of_reason reason)
+    (adoption_of (Unreadable {mode= None; reason}))
+
+(* Adopts the helper's reply [reply] on a GPU asking [request], then runs [f]
+   on the GPU *)
+let adopting ~request reply f =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let self = gpu ~__context ~host card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:request ;
+  let (_ : (unit, string) result) =
+    Gpu_partition_helper.adopt_reply ~__context ~self
+      (observed ~vfs:(Some 16) [reply]).Gpu_partition_helper.reply
+  in
+  f ~__context ~self
+
+let request_of ~__context self =
+  API.partition_mode_intent_to_string
+    (Db.PGPU.get_partition_mode_intent ~__context ~self)
+
+(* Planted fault: the own request is not set, or the rows are not recorded *)
+let an_adopted_gpu_that_shows_partitions_turns_enabled_with_its_rows () =
+  adopting ~request:`adopted partitions @@ fun ~__context ~self ->
+  Alcotest.(check (pair string (list string)))
+    "the request, and the rows"
+    ("enabled", ["MIG 1g.24gb"])
+    (request_of ~__context self, profiles_of ~__context self)
+
+(* Planted fault: the own request is set to [enabled] in every arm *)
+let an_adopted_gpu_that_shows_no_partitions_stays_adopted () =
+  adopting ~request:`adopted none_carved @@ fun ~__context ~self ->
+  Alcotest.(check (pair string (list string)))
+    "the request, and the rows" ("adopted", [])
+    (request_of ~__context self, profiles_of ~__context self)
+
+(* Planted fault: an [Error] decision sets the own request to [enabled] *)
+let an_adopted_gpu_that_cannot_be_read_stays_adopted () =
+  adopting ~request:`adopted (failed (Known Lock_timeout))
+  @@ fun ~__context ~self ->
+  Alcotest.(check (pair string (list string)))
+    "the request, and the rows" ("adopted", [])
+    (request_of ~__context self, profiles_of ~__context self)
+
+(* Planted fault: [adopt_read] adopts whatever reply it is given, whatever the
+   state of the read *)
+let an_adopted_gpu_whose_read_state_is_refused_stays_adopted () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let self = gpu ~__context ~host card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`adopted ;
+  let counts = ref [Some 0; Some 16] in
+  let num_vfs _ =
+    match !counts with
+    | count :: rest ->
+        counts := rest ;
+        Ok count
+    | [] ->
+        Alcotest.fail "the VF count was read a third time"
+  in
+  let observation = observed ~num_vfs ~vfs:None [partitions] in
+  Alcotest.(check bool)
+    "the read shows partitions, in a refused state" true
+    (Result.is_error observation.Gpu_partition_helper.state) ;
+  let (_ : (unit, string) result) =
+    Gpu_partition_helper.adopt_read ~__context ~self (Ok observation)
+  in
+  Alcotest.(check (pair string (list string)))
+    "the request, and the rows" ("adopted", [])
+    (request_of ~__context self, profiles_of ~__context self)
+
+let adoption =
+  [
+    Alcotest.test_case "a read that shows partitions is adopted" `Quick
+      a_read_that_shows_partitions_is_adopted
+  ; Alcotest.test_case "a read that shows none adopts nothing" `Quick
+      a_read_that_shows_none_adopts_nothing
+  ; Alcotest.test_case "a read of a GPU that cannot be divided adopts nothing"
+      `Quick a_read_of_a_gpu_that_cannot_be_divided_adopts_nothing
+  ; Alcotest.test_case "an unreadable read is not adopted" `Quick
+      an_unreadable_read_is_not_adopted
+  ; Alcotest.test_case
+      "an adopted GPU that shows partitions turns enabled, with its partitions \
+       recorded as rows"
+      `Quick an_adopted_gpu_that_shows_partitions_turns_enabled_with_its_rows
+  ; Alcotest.test_case "an adopted GPU that shows no partitions stays adopted"
+      `Quick an_adopted_gpu_that_shows_no_partitions_stays_adopted
+  ; Alcotest.test_case "an adopted GPU that cannot be read stays adopted" `Quick
+      an_adopted_gpu_that_cannot_be_read_stays_adopted
+  ; Alcotest.test_case
+      "an adopted GPU whose read state is refused stays adopted" `Quick
+      an_adopted_gpu_whose_read_state_is_refused_stays_adopted
   ]
 
 (* The helper's version reply and its reply to the command that removes a
@@ -2330,6 +2518,7 @@ let test =
   @ asking
   @ answering
   @ observing
+  @ adoption
   @ writing
   @ running
 

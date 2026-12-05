@@ -763,6 +763,21 @@ let a_gpus_request_may_be_adopted () =
        (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
     )
 
+(* Planted fault: the setter's [~not_read] marks the request applied, so that
+   a request whose read failed counts as done *)
+let a_set_to_adopted_whose_read_fails_leaves_the_request_owed () =
+  let __context, host, pgpu = host_setup () in
+  Db.PGPU.set_PCI ~__context ~self:pgpu
+    ~value:(Test_common.make_pci ~__context ~host ~vendor_id:"10de" ()) ;
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
+  Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu ~value:`adopted
+    ~fence:"this" ;
+  Alcotest.(check (pair int64 int64))
+    "requested one more than applied" (1L, 0L)
+    ( Db.PGPU.get_partition_requested ~__context ~self:pgpu
+    , Db.PGPU.get_partition_applied ~__context ~self:pgpu
+    )
+
 (* Planted fault: the check of the rows is removed, or placed after the
    store, so that the request is stored before it is refused *)
 let a_gpu_that_holds_rows_refuses_an_adopted_request () =
@@ -1054,6 +1069,9 @@ let host =
       `Quick a_request_on_a_host_that_cannot_change_the_gpu_stays_owed
   ; Alcotest.test_case "a GPU's request may be adopted" `Quick
       a_gpus_request_may_be_adopted
+  ; Alcotest.test_case
+      "a set to adopted whose read fails leaves the request owed" `Quick
+      a_set_to_adopted_whose_read_fails_leaves_the_request_owed
   ; Alcotest.test_case
       "a GPU that holds partition rows refuses an adopted request, and keeps \
        its request"
@@ -1495,6 +1513,19 @@ let the_hosts_run_requests_the_stored_request_again_and_writes_no_request () =
     , Db.PGPU.get_partition_requested ~__context ~self:pgpu
     )
 
+(* Planted fault: the reapply's [~not_read] marks the request applied, so that
+   a request whose read failed counts as done *)
+let a_reapplied_adopted_request_whose_read_fails_stays_owed () =
+  let __context, host = scan_setup () in
+  let pgpu = card ~__context ~host ~pci_id:"0000:01:00.0" () in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`adopted ;
+  reapplied ~__context ~host pgpu ;
+  Alcotest.(check (pair int64 int64))
+    "requested one more than applied" (1L, 0L)
+    ( Db.PGPU.get_partition_requested ~__context ~self:pgpu
+    , Db.PGPU.get_partition_applied ~__context ~self:pgpu
+    )
+
 (* Planted fault: in answer_hold, answer unit for a hold that was not taken *)
 let a_busy_host_answers_other_operation_in_progress_for_the_card () =
   let __context, host = scan_setup () in
@@ -1518,6 +1549,8 @@ let host_reapply =
        request"
       `Quick
       the_hosts_run_requests_the_stored_request_again_and_writes_no_request
+  ; Alcotest.test_case "a reapplied adopted request whose read fails stays owed"
+      `Quick a_reapplied_adopted_request_whose_read_fails_stays_owed
   ; Alcotest.test_case
       "a busy host answers OTHER_OPERATION_IN_PROGRESS for the card" `Quick
       a_busy_host_answers_other_operation_in_progress_for_the_card
@@ -1639,6 +1672,88 @@ let scan_named_card =
       a_scan_naming_a_gpu_whose_run_fails_answers_that_runs_error
   ]
 
+(* [converge_by_intent] for [pgpu] with stub steps: gives what it answered,
+   and the steps it ran. [adopt] stands in for the read of the GPU *)
+let by_intent ?(adopt = fun () -> Ok ()) ~__context ~host ~pgpu value =
+  let ran = ref [] in
+  let step name answer () =
+    ran := name :: !ran ;
+    answer
+  in
+  let answer =
+    Xapi_host.converge_by_intent ~__context ~host ~pgpu ~value
+      ~owed:(fun _ -> "owed")
+      ~adopt:(fun () ->
+        ran := "adopt" :: !ran ;
+        adopt ()
+      )
+      ~not_read:(fun why -> "not read: " ^ why)
+      ~converge:(step "converge" "converged")
+      ~turn_off:(step "turn_off" "turned off")
+      ~nothing:(fun () -> "nothing")
+  in
+  (answer, List.rev !ran)
+
+(* Planted fault: the arm for [`adopted] is left in the group that runs
+   nothing, so that the step is not run *)
+let an_adopted_request_runs_the_adoption_step_and_answers_nothing () =
+  let __context, host, pgpu = host_setup () in
+  Alcotest.(check (pair string (list string)))
+    "the answer, and the steps run" ("nothing", ["adopt"])
+    (by_intent ~__context ~host ~pgpu `adopted)
+
+(* Planted fault: an adopt read that failed answers [nothing], so that the
+   request counts as done and is not tried again *)
+let an_adopted_request_whose_read_failed_answers_not_read () =
+  let __context, host, pgpu = host_setup () in
+  Alcotest.(check (pair string (list string)))
+    "the answer, and the steps run"
+    ("not read: the GPU could not be read", ["adopt"])
+    (by_intent
+       ~adopt:(fun () -> Error "the GPU could not be read")
+       ~__context ~host ~pgpu `adopted
+    )
+
+(* Planted fault: only an own [`adopted] request adopts: the group's reaches
+   no GPU *)
+let a_gpu_that_follows_an_adopted_group_and_shows_partitions_turns_enabled () =
+  let __context, host, pgpu = host_setup () in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`adopted ()
+  in
+  Db.PGPU.set_GPU_group ~__context ~self:pgpu ~value:group ;
+  let observation =
+    Test_gpu_partition_helper.(observed ~vfs:(Some 16) [partitions])
+  in
+  let adopt () =
+    Gpu_partition_helper.adopt_reply ~__context ~self:pgpu
+      observation.Gpu_partition_helper.reply
+  in
+  let answer = by_intent ~adopt ~__context ~host ~pgpu `inherited in
+  Alcotest.(check (triple (pair string (list string)) string (list string)))
+    "the answer and steps, the GPU's own request, and its rows"
+    (("nothing", ["adopt"]), "enabled", ["MIG 1g.24gb"])
+    ( answer
+    , API.partition_mode_intent_to_string
+        (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+    , Test_gpu_partition_helper.profiles_of ~__context pgpu
+    )
+
+let adopting =
+  [
+    Alcotest.test_case
+      "the converge of an adopted request runs the adoption step and answers \
+       nothing"
+      `Quick an_adopted_request_runs_the_adoption_step_and_answers_nothing
+  ; Alcotest.test_case
+      "the converge of an adopted request whose read failed answers not read"
+      `Quick an_adopted_request_whose_read_failed_answers_not_read
+  ; Alcotest.test_case
+      "a GPU that follows an adopted group and shows partitions turns enabled"
+      `Quick
+      a_gpu_that_follows_an_adopted_group_and_shows_partitions_turns_enabled
+  ]
+
 let test =
   converges
   @ restoring
@@ -1651,6 +1766,7 @@ let test =
   @ host
   @ host_disabled
   @ host_wakes
+  @ adopting
   @ scan
   @ host_reapply
   @ scan_named_card

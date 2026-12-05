@@ -3295,6 +3295,15 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
   converge_partition_mode_off_answer ~held ~__context ~host ~pgpu
   |> finish_converge ~__context ~host ~pgpu ~retry
 
+(* The step for a request that resolves [adopted], under the hold: the GPU is
+   read once, and a GPU that shows partitions has its own request set to
+   [enabled] and its partitions recorded. A read that fails, or whose state is
+   refused, leaves the GPU [adopted] with a warning and answers [Error], for
+   the caller to ask for a retry *)
+let adopt_gpu ~held ~__context ~pgpu =
+  read_gpu ~held ~__context ~lock:Xapi_pgpu.gpu_lock ~card:pgpu
+  |> Gpu_partition_helper.adopt_read ~__context ~self:pgpu
+
 (* What a GPU's stored request asks of a converge: [turn_off] runs for a
    request that is [disabled] itself, and for an [inherited] one whose group
    asks [disabled], [converge] for one that resolves to enabled, and nothing
@@ -3307,9 +3316,13 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
    step, a host behind the pool's newest version answers [owed Host_behind],
    whatever the request, and a request that takes the GPU back to undivided
    answers [owed Update_running] while the pool is being updated: the GPU is
-   taken back once the update has ended *)
-let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~converge ~turn_off
-    ~nothing =
+   taken back once the update has ended. A request that resolves [adopted]
+   has the GPU read once, by [adopt]: a GPU that shows partitions has its own
+   request set to [enabled] and its partitions recorded; the answer is
+   [nothing] either way, except when the read failed: it is then what
+   [not_read] returns for the reason *)
+let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~adopt ~not_read
+    ~converge ~turn_off ~nothing =
   let has_rows () = Xapi_partition_mode_intent.holds_rows ~__context ~pgpu in
   let group_once =
     lazy (Xapi_partition_mode_intent.group_request ~__context ~self:pgpu)
@@ -3345,7 +3358,10 @@ let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~converge ~turn_off
         | `inherited | `enabled | `adopted | `not_checked | `delegated ->
             nothing ()
       )
-      | `inherited | `adopted | `not_checked | `delegated ->
+      | `adopted -> (
+        match adopt () with Ok () -> nothing () | Error why -> not_read why
+      )
+      | `inherited | `not_checked | `delegated ->
           nothing ()
     )
 
@@ -3498,6 +3514,8 @@ let converge_owed_cards ~held ~__context ~host ~retry ~converge ~turn_off =
         converge_by_intent ~__context ~host ~pgpu
           ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
           ~owed:(fun reason -> C.Owed reason)
+          ~adopt:(fun () -> adopt_gpu ~held ~__context ~pgpu)
+          ~not_read:(fun why -> C.Failed (C.Not_read why))
           ~converge:(fun () -> converge ~held ~pgpu)
           ~turn_off:(fun () -> turn_off ~held ~pgpu)
           ~nothing:(fun () -> C.Done)
@@ -3941,6 +3959,16 @@ let mark_request_applied ~__context ~pgpu () =
   Xapi_gpu_converge.record_answer ~__context ~pgpu ~retry:ignore
     Xapi_gpu_converge.Done
 
+(* A request whose adopt read failed is not applied: it stays owed, and a retry
+   of the evaluation is asked, which reads the GPU again *)
+let leave_request_owed ~__context ~pgpu why =
+  warn "%s: GPU %s: the request stays owed, the GPU is not read: %s"
+    __FUNCTION__
+    (Db.PGPU.get_uuid ~__context ~self:pgpu)
+    why ;
+  Xapi_gpu_converge.record_answer ~__context ~pgpu ~retry:retry_gpu_lock_switch
+    (Xapi_gpu_converge.Failed (Xapi_gpu_converge.Not_read why))
+
 (* Stores the request if [fence] still names the newest call, then carries it
    out, all under the hold *)
 let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
@@ -3967,6 +3995,8 @@ let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
     store_partition_mode_intent ~__context ~pgpu value ;
     converge_by_intent ~__context ~host ~pgpu ~value
       ~owed:(owed_card_run ~__context ~host ~pgpu)
+      ~adopt:(fun () -> adopt_gpu ~held ~__context ~pgpu)
+      ~not_read:(leave_request_owed ~__context ~pgpu)
       ~converge:(fun () -> converge_card_run ~held ~__context ~host ~pgpu)
       ~turn_off:(fun () -> turn_off_card_run ~held ~__context ~host ~pgpu)
       ~nothing:(mark_request_applied ~__context ~pgpu)
@@ -3994,6 +4024,8 @@ let reapply_partition_mode_intent_within ~hold ~__context ~host ~pgpu ~converge
       converge_by_intent ~__context ~host ~pgpu
         ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
         ~owed:(owed_card_run ~__context ~host ~pgpu)
+        ~adopt:(fun () -> adopt_gpu ~held ~__context ~pgpu)
+        ~not_read:(leave_request_owed ~__context ~pgpu)
         ~converge:(fun () -> converge ~held ~pgpu)
         ~turn_off:(fun () -> turn_off ~held ~pgpu)
         ~nothing:(mark_request_applied ~__context ~pgpu)
@@ -4033,6 +4065,8 @@ let scan_cards ~__context ~host ~timeout ~converge ~turn_off =
     converge_by_intent ~__context ~host ~pgpu
       ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
       ~owed:(owed_card_run ~__context ~host ~pgpu)
+      ~adopt:(fun () -> adopt_gpu ~held ~__context ~pgpu)
+      ~not_read:ignore
       ~converge:(fun () -> converge ~held ~pgpu)
       ~turn_off:(fun () -> turn_off ~held ~pgpu)
       ~nothing:ignore

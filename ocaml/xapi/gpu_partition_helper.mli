@@ -183,6 +183,38 @@ val record_reply :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.reply -> unit
 (** {!record_probe} of the reply's case, then {!record_profile_sets} *)
 
+(** What the converge of an [adopted] GPU does with a read of it *)
+type adoption =
+  | Adopt  (** the read shows partitions: take them over *)
+  | Nothing_to_adopt  (** the read shows none, or the GPU cannot be divided *)
+
+val adoption_of_probe : Gpu_partition_probe.t -> (adoption, string) result
+(** [Partitions] is adopted; [None_carved] and [Not_applicable] have nothing to
+    adopt; [Unreadable] is [Error] with the reason's name *)
+
+val adopt_reply :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> Gpu_partition_probe.reply
+  -> (unit, string) result
+(** For a reply that {!adoption_of_probe} adopts, sets the GPU's own request to
+    [enabled], then {!record_reply}: the request comes first so that the
+    partitions are recorded as rows. Otherwise it changes nothing and logs why;
+    the answer is [Error] with the reason only when the reply is unreadable,
+    and [Ok] when it shows nothing to adopt. It sets no run owed: the GPU is
+    divided and recorded under the caller's hold. Callers hold
+    gpu_partitioning_m, as for {!record_reply} *)
+
+val adopt_read :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> (('c, 'd) observation, string) result
+  -> (unit, string) result
+(** {!adopt_reply} for the result of one read of the GPU, when the read gave a
+    usable state. A read that failed, or whose state is refused (the mode
+    changes at the next reset, or two reads disagree), changes nothing, warns
+    and answers [Error] with the reason. Callers hold gpu_partitioning_m *)
+
 val observe_card :
      ?num_vfs:(string -> (int option, string) result)
   -> read_card:(string -> Gpu_partition_probe.reply)

@@ -1465,7 +1465,7 @@ let a_pass_that_asks_no_retry_resets_the_count () =
    marked applied and stays owed on every evaluation *)
 let a_request_with_nothing_to_apply_is_not_owed () =
   let __context = owed_setup () in
-  let pgpu = owed_card ~__context ~intent:`adopted () in
+  let pgpu = owed_card ~__context ~intent:`not_checked () in
   let retries = ref 0 in
   let evaluate () =
     evaluate_owed ~__context ~converge:(not_called "converge")
@@ -1483,7 +1483,7 @@ let a_request_with_nothing_to_apply_is_not_owed () =
    request applied, so the request it just counted stays owed *)
 let a_reapplied_request_with_nothing_to_apply_is_not_owed () =
   let __context = owed_setup () in
-  let pgpu = owed_card ~__context ~intent:`adopted () in
+  let pgpu = owed_card ~__context ~intent:`not_checked () in
   Xapi_host.reapply_partition_mode_intent ~__context
     ~host:(Helpers.get_localhost ~__context)
     ~pgpu ;
@@ -1794,7 +1794,7 @@ let a_switch_off_requests_no_card_and_keeps_the_request_for_a_later_switch_on ()
    marked applied *)
 let a_card_with_nothing_to_apply_is_not_owed_after_a_switch_on () =
   let __context = owed_setup () in
-  let pgpu = owed_card ~__context ~intent:`adopted ~applied:2L () in
+  let pgpu = owed_card ~__context ~intent:`not_checked ~applied:2L () in
   Atomic.set Xapi_host.every_card_requested true ;
   evaluate_owed ~__context ~converge:(not_called "converge")
     ~turn_off:(not_called "turn_off") () ;
