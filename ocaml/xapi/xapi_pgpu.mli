@@ -143,6 +143,16 @@ val gpu_lock : Gpu_lock.t
 val gpu_lock_engaged : unit -> bool
 (** Whether VF enables take the host GPU lock *)
 
+val nvidia_vf_setup_within :
+     timeout:Mtime.Span.t
+  -> __context:Context.t
+  -> pf:API.ref_PCI
+  -> enable:bool
+  -> [`Ran | `Busy]
+(** As {!nvidia_vf_setup}, but the wait for the card's VF set-up mutex is
+    bounded by [timeout], counted from the first wait; [`Busy] when it was not
+    taken, and nothing ran *)
+
 val nvidia_vf_setup_mutex : Mutex.t
 (** The host's VF set-up mutex, taken while the GPU lock is not engaged *)
 
@@ -167,6 +177,12 @@ val with_vf_setup_mutex : Xcp_pci.address -> (unit -> 'a) -> 'a
 (** Runs the function holding the VF set-up mutex of the card: one for each
     card while the GPU lock is engaged, the host's one while it is not. The
     wait is not bounded *)
+
+val with_vf_setup_mutex_within :
+  timeout:Mtime.Span.t -> Xcp_pci.address -> (unit -> 'a) -> 'a option
+(** As {!with_vf_setup_mutex}, but [None] when the mutex was not taken within
+    [timeout], counted from the first wait, which a change of the mutex to take
+    does not restart *)
 
 (** Whether the function ran when the flag read at the start still held once the
     mutex was taken *)

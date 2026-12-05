@@ -3500,6 +3500,40 @@ let finish_converge ~__context ~host ~pgpu ~retry answer =
   | C.Failed failure ->
       C.raise_failure ~card:pgpu ~host failure
 
+(* What a card's VF set-up answers, as the converge says it: a mutex or the
+   host GPU lock not taken in time is busy, and nothing ran *)
+let vf_failure_of_exn = function
+  | Gpu_lock.Refused refusal when Gpu_lock.transient refusal ->
+      Xapi_gpu_converge.Vf_busy
+  | Gpu_lock.Refused refusal ->
+      Xapi_gpu_converge.Vf_failed (Gpu_lock.describe refusal)
+  | Gpu_lock.Killed message ->
+      Xapi_gpu_converge.Vf_failed message
+  | Api_errors.Server_error (code, _)
+    when String.equal code Api_errors.nvidia_sriov_misconfigured ->
+      Xapi_gpu_converge.Vf_misconfigured
+        "the GPU does not report how many VFs it has"
+  | (Out_of_memory | Stack_overflow | Sys.Break) as fatal ->
+      raise fatal
+  | e ->
+      Xapi_gpu_converge.Vf_failed (Printexc.to_string e)
+
+(* The VFs of one GPU, enabled under the mutex of the card, which the setter
+   waits for no longer than the host GPU lock's own wait *)
+let enable_vfs ~__context ~pgpu () =
+  match
+    Xapi_pgpu.nvidia_vf_setup_within ~timeout:Gpu_lock.wait_timeout ~__context
+      ~pf:(Db.PGPU.get_PCI ~__context ~self:pgpu)
+      ~enable:true
+  with
+  | `Ran ->
+      Ok ()
+  | `Busy ->
+      Error Xapi_gpu_converge.Vf_busy
+  | exception e ->
+      (* [vf_failure_of_exn] re-raises the fatal ones *)
+      Error (vf_failure_of_exn e)
+
 (* The converge of one GPU toward turning its MIG mode on, under the hold.
    What it could not do is written for a later converge to finish *)
 let converge_partition_mode ~held ~__context ~host ~pgpu ~retry =
@@ -3521,6 +3555,7 @@ let converge_partition_mode ~held ~__context ~host ~pgpu ~retry =
       ~create_instances:(fun instances ->
         create_instances_on_gpu ~held ~__context ~lock ~card:pgpu ~instances
       )
+      ~vf_enable:(enable_vfs ~__context ~pgpu)
       ~record:(Xapi_gpu_drain.record ~__context ~card:pgpu)
   in
   finish_converge ~__context ~host ~pgpu ~retry answer
