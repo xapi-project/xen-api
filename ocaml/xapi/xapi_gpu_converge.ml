@@ -78,16 +78,18 @@ end = struct
         "the GPU is not bound to the nvidia driver"
 end
 
-(* The steps that the card's division needs, which are only these: the VFs
-   are up, and the kept rows are restored *)
+(* The steps that the card's division needs: enabling the VFs first, which
+   destroys what the card shows as partitions, so only for a card that shows
+   none; then, with the VFs up, the division and the restore of the kept rows.
+   A divided card with its VFs down gets the VFs and the rows in one plan *)
 type decision =
   | Nothing
+  | Enable_vfs of (restore, unit) Order.ordered
   | Turn_on of (restore, unit) Order.ordered
   | Defer
   | Skip of skip
 
 and skip =
-  | Vfs_down
   | Mode_waiting  (** the mode is already set to turn on at the next reset *)
   | Refused_by_order of Order.refusal
 
@@ -108,10 +110,17 @@ let restore_missing ~occupied ~restore plan =
   | _ :: _ ->
       unless_occupied ~occupied Order.restore ~restore plan
 
-(* With its VFs down the card cannot be restored yet: the rows are owed until
-   they are up *)
-let restore_owed ~restore =
-  match restore with [] -> Nothing | _ :: _ -> Skip Vfs_down
+(* A divided card with its VFs down shows no partition, so enabling the VFs
+   destroys nothing; the kept rows are made after them, never before *)
+let enable_vfs_then_restore ~occupied ~restore plan =
+  match restore with
+  | [] ->
+      Nothing
+  | _ :: _ ->
+      if occupied () then
+        Defer
+      else
+        Enable_vfs (Order.steps (Order.restore restore (Order.vf_enable plan)))
 
 (* [mode] is the observed mode: only it tells which way a pending mode goes.
    [restore] is what the read shows as missing, so a divided card needs a
@@ -133,14 +142,23 @@ let decide ~occupied ~restore ~mode = function
       Skip (Refused_by_order refusal)
   | Ok (Order.Holding _) ->
       Skip (Refused_by_order Order.Partitions_without_vfs)
-  | Ok (Order.Vfs_disabled (Order.Divided _)) ->
-      restore_owed ~restore
+  | Ok (Order.Vfs_disabled (Order.Divided plan)) ->
+      enable_vfs_then_restore ~occupied ~restore plan
   | Ok (Order.Vfs_enabled (Order.Divided plan)) ->
       restore_missing ~occupied ~restore plan
-  | Ok (Order.Vfs_disabled (Order.Undivided _)) ->
-      Skip Vfs_down
+  | Ok (Order.Vfs_disabled (Order.Undivided plan)) ->
+      Enable_vfs (Order.steps (Order.vf_enable plan))
   | Ok (Order.Vfs_enabled (Order.Undivided plan)) ->
       unless_occupied ~occupied Order.divide ~restore plan
+
+(* Why the VFs were not enabled *)
+type vf_failure =
+  | Vf_busy
+      (** the card's VF set-up, or the host's GPU lock, was not taken within
+          its bound: nothing ran *)
+  | Vf_misconfigured of string
+      (** the card does not report how many VFs it has: nothing ran *)
+  | Vf_failed of string  (** the enabling failed or ran out of time *)
 
 (* Why the step did not turn the mode on *)
 type stopped =
@@ -149,6 +167,7 @@ type stopped =
       (** the create ran after any mode step, so the card may have changed *)
   | Needs_reset of string  (** the mode changes at the card's next reset *)
   | Outcome_unknown of string  (** the card may have changed *)
+  | Vfs_stopped of vf_failure
 
 (* The pairs of profile id and placement start that the create command takes,
    or the refusal for a row that stores no profile id, the last such row, as
@@ -215,8 +234,10 @@ let exec_restore ~create_offered ~create_instances restore =
     (checked_instances ~create_offered restore)
     (create_kept ~create_instances)
 
-let exec ~gated:(_ : Gate.t) ~create_offered ~mode_on ~create_instances =
-  function
+let exec ~gated:(_ : Gate.t) ~create_offered ~mode_on ~create_instances
+    ~vf_enable = function
+  | Order.Vf_enable ->
+      Result.map_error (fun failure -> Vfs_stopped failure) (vf_enable ())
   | Order.Restore restore ->
       exec_restore ~create_offered ~create_instances restore
   | Order.Divide restore ->
@@ -234,7 +255,7 @@ let exec ~gated:(_ : Gate.t) ~create_offered ~mode_on ~create_instances =
                  decides *)
               Error (Outcome_unknown message)
       )
-  | Order.Vf_enable | Order.Destroy () | Order.Undivide () ->
+  | Order.Destroy () | Order.Undivide () ->
       raise
         (Api_errors.Server_error
            ( Api_errors.internal_error
@@ -244,14 +265,14 @@ let exec ~gated:(_ : Gate.t) ~create_offered ~mode_on ~create_instances =
 
 type owed =
   | Occupied
-  | Vfs_not_up
   | Gate_closed of Gate.closed
   | Reset_needed of string
   | Reset_needed_off of string
       (** the mode is set to turn off at the GPU's next reset; the drain's read
           has recorded it, so the converge writes nothing *)
   | Driver_too_old of string
-      (** the host's driver is below the floor, and the card is as it was *)
+      (** the host's driver is below the floor, and the card is as it was,
+          except for a VF or mode step that ran first *)
 
 type failure =
   | Not_read of string
@@ -271,18 +292,20 @@ type failure =
   | Rows_not_restored of string
       (** the mode is on and kept rows are still not on the card; the string
           names them by uuid *)
+  | Vfs_not_enabled of vf_failure
 
 type answer = Done | Owed of owed | Failed of failure
 
 let already_waiting = "the mode is already set to turn on"
 
-(* Turns the GPU's MIG mode on when it is free and its VFs are up, and makes
-   again the kept partitions that [restore] finds missing in the read, which
-   it computes after [record]. A GPU that is divided and misses none needs
-   nothing. The effects are arguments, so that the caller chooses the locks
-   they run under and tests stand in for the helper *)
+(* Turns the GPU's MIG mode on when it is free: its VFs are enabled first when
+   they are down, then the GPU is read again, divided, and the kept partitions
+   that [restore] finds missing in the read are made again, which it computes
+   after [record]. A GPU that is divided and misses none needs nothing. The
+   effects are arguments, so that the caller chooses the locks they run under
+   and tests stand in for the helper *)
 let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
-    ~create_instances ~record =
+    ~create_instances ~vf_enable ~record =
   let observe = Xapi_gpu_drain.caught "the observation" Result.error observe in
   let mode_on () =
     Xapi_gpu_drain.caught "the mode command"
@@ -293,6 +316,11 @@ let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
     Xapi_gpu_drain.caught "the create command"
       (fun why -> Probe.Create_unknown why)
       create_instances instances
+  in
+  let vf_enable () =
+    Xapi_gpu_drain.caught "the VF enabling"
+      (fun why -> Error (Vf_failed why))
+      vf_enable ()
   in
   match gate () with
   | Error closed ->
@@ -310,122 +338,166 @@ let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
           )
           (observe ())
       in
-      match seen () with
-      | Error message ->
-          Failed (Not_read message)
-      | Ok (state, mode, missing) -> (
+      let unread message why =
+        Failed
+          (Incomplete
+             {
+               message= message ^ "; the GPU could not be read again: " ^ why
+             ; read= false
+             }
+          )
+      in
+      let after_unsure message =
+        match seen () with
+        | Error why ->
+            unread message why
+        | Ok (again, mode, still_missing) -> (
+          match decide ~occupied ~restore:still_missing ~mode again with
+          | Nothing ->
+              Done
+          | Skip Mode_waiting ->
+              Owed (Reset_needed already_waiting)
+          | Defer | Skip (Refused_by_order _) | Enable_vfs _ | Turn_on _ -> (
+              let incomplete = Failed (Incomplete {message; read= true}) in
+              match still_missing with
+              | [] -> (
+                match mode with
+                | Some Gpu.Partition_mode.Enabled ->
+                    Failed (Step_unsure message)
+                | Some
+                    ( Gpu.Partition_mode.Not_supported
+                    | Disabled
+                    | Disable_on_reboot
+                    | Enable_on_reboot )
+                | None ->
+                    incomplete
+              )
+              | _ :: _ -> (
+                match mode with
+                | Some Gpu.Partition_mode.Enabled ->
+                    Failed
+                      (Rows_not_restored
+                         (String.concat ", "
+                            (List.map (fun k -> k.Reconcile.uuid) still_missing)
+                         )
+                      )
+                | Some
+                    ( Gpu.Partition_mode.Not_supported
+                    | Disabled
+                    | Disable_on_reboot
+                    | Enable_on_reboot )
+                | None ->
+                    incomplete
+              )
+            )
+        )
+      in
+      (* A refusal after the mode was turned on is answered after a read, which
+         records the mode the card now has. A create that finds no VFs on the
+         card is the race in which they went down after the decision: the
+         failure that the VF step gives *)
+      let declined refusal =
+        match refusal with
+        | Probe.Driver_too_old version ->
+            Owed (Driver_too_old version)
+        | Probe.No_vfs_on_card message ->
+            Failed (Vfs_not_enabled (Vf_failed message))
+        | Probe.No_write_verb
+        | Probe.In_use _
+        | Probe.Expect_mismatch _
+        | Probe.Lock_refused _
+        | Probe.Helper_refused _
+        | Probe.Row_without_profile_id _ ->
+            Failed (Step_declined refusal)
+      in
+      let declined_after_change refusal =
+        match seen () with
+        | Error why ->
+            unread (Probe.refusal_message refusal) why
+        | Ok _ ->
+            declined refusal
+      in
+      let answer_of_stop = function
+        | Declined refusal ->
+            declined refusal
+        | Declined_after_change refusal ->
+            declined_after_change refusal
+        | Needs_reset message ->
+            Owed (Reset_needed message)
+        | Outcome_unknown message ->
+            after_unsure message
+        | Vfs_stopped failure ->
+            Failed (Vfs_not_enabled failure)
+      in
+      (* The answer to a stop of a plan that enables the VFs first: only the
+         restore step declines, and the VF step before it changed the card *)
+      let answer_after_vfs = function
+        | Declined refusal ->
+            declined_after_change refusal
+        | ( Declined_after_change _
+          | Needs_reset _
+          | Outcome_unknown _
+          | Vfs_stopped _ ) as stop ->
+            answer_of_stop stop
+      in
+      let run ordered =
+        Gpu_partition_helper.run_steps
+          ~exec:
+            (exec ~gated ~create_offered ~mode_on ~create_instances ~vf_enable)
+          ordered
+      in
+      let turn_on ordered =
+        match run ordered with
+        | Ok () ->
+            after_unsure "the step reported success"
+        | Error (_, stop) ->
+            answer_of_stop stop
+      in
+      (* The VFs are enabled once: a card that shows them down again after the
+         step is a failure, not a reason to enable them again *)
+      let rec from ~vfs_tried (state, mode, missing) =
         match decide ~occupied ~restore:missing ~mode state with
         | Nothing ->
             Done
         | Defer ->
             Owed Occupied
-        | Skip Vfs_down ->
-            Owed Vfs_not_up
         | Skip Mode_waiting ->
             Owed (Reset_needed already_waiting)
         | Skip (Refused_by_order refusal) ->
             Failed (Refused refusal)
-        | Turn_on ordered -> (
-            let unread message why =
+        | Enable_vfs ordered -> (
+            if vfs_tried then
               Failed
-                (Incomplete
-                   {
-                     message=
-                       message ^ "; the GPU could not be read again: " ^ why
-                   ; read= false
-                   }
+                (Vfs_not_enabled
+                   (Vf_failed "the VFs are not enabled after the step")
                 )
-            in
-            let after_unsure message =
-              match seen () with
-              | Error why ->
-                  unread message why
-              | Ok (again, mode, still_missing) -> (
-                match decide ~occupied ~restore:still_missing ~mode again with
-                | Nothing ->
-                    Done
-                | Skip Mode_waiting ->
-                    Owed (Reset_needed already_waiting)
-                | Defer | Skip (Vfs_down | Refused_by_order _) | Turn_on _ -> (
-                    let incomplete =
-                      Failed (Incomplete {message; read= true})
-                    in
-                    match still_missing with
-                    | [] -> (
-                      match mode with
-                      | Some Gpu.Partition_mode.Enabled ->
-                          Failed (Step_unsure message)
-                      | Some
-                          ( Gpu.Partition_mode.Not_supported
-                          | Disabled
-                          | Disable_on_reboot
-                          | Enable_on_reboot )
-                      | None ->
-                          incomplete
-                    )
-                    | _ :: _ -> (
-                      match mode with
-                      | Some Gpu.Partition_mode.Enabled ->
-                          Failed
-                            (Rows_not_restored
-                               (String.concat ", "
-                                  (List.map
-                                     (fun k -> k.Reconcile.uuid)
-                                     still_missing
-                                  )
-                               )
-                            )
-                      | Some
-                          ( Gpu.Partition_mode.Not_supported
-                          | Disabled
-                          | Disable_on_reboot
-                          | Enable_on_reboot )
-                      | None ->
-                          incomplete
-                    )
-                  )
+            else
+              match run ordered with
+              | Error (_, stop) ->
+                  answer_after_vfs stop
+              | Ok () -> (
+                match (ordered :> (restore, unit) Order.step list) with
+                | [Order.Vf_enable] -> (
+                  (* only what the card shows now is divided *)
+                  match seen () with
+                  | Error message ->
+                      Failed (Not_read message)
+                  | Ok next ->
+                      from ~vfs_tried:true next
+                )
+                | [] | _ :: _ ->
+                    (* the rows were made after the VFs, in the same plan *)
+                    after_unsure "the step reported success"
               )
-            in
-            (* A refusal after the mode was turned on is answered after a
-               read, which records the mode the card now has *)
-            let declined refusal =
-              match refusal with
-              | Probe.Driver_too_old version ->
-                  Owed (Driver_too_old version)
-              | Probe.No_vfs_on_card _ ->
-                  Owed Vfs_not_up
-              | Probe.No_write_verb
-              | Probe.In_use _
-              | Probe.Expect_mismatch _
-              | Probe.Lock_refused _
-              | Probe.Helper_refused _
-              | Probe.Row_without_profile_id _ ->
-                  Failed (Step_declined refusal)
-            in
-            let declined_after_change refusal =
-              match seen () with
-              | Error why ->
-                  unread (Probe.refusal_message refusal) why
-              | Ok _ ->
-                  declined refusal
-            in
-            match
-              Gpu_partition_helper.run_steps
-                ~exec:(exec ~gated ~create_offered ~mode_on ~create_instances)
-                ordered
-            with
-            | Ok () ->
-                after_unsure "the step reported success"
-            | Error (_, Declined refusal) ->
-                declined refusal
-            | Error (_, Declined_after_change refusal) ->
-                declined_after_change refusal
-            | Error (_, Needs_reset message) ->
-                Owed (Reset_needed message)
-            | Error (_, Outcome_unknown message) ->
-                after_unsure message
           )
-      )
+        | Turn_on ordered ->
+            turn_on ordered
+      in
+      match seen () with
+      | Error message ->
+          Failed (Not_read message)
+      | Ok first ->
+          from ~vfs_tried:false first
     )
 
 (* What a drain's verdict is, as an answer of the converge *)
@@ -459,8 +531,6 @@ let turn_off_card ~gate ~drain =
 let describe_owed = function
   | Occupied ->
       "a VM uses the GPU"
-  | Vfs_not_up ->
-      "the GPU's VFs are not enabled"
   | Gate_closed closed ->
       Gate.describe closed
   | Reset_needed message ->
@@ -482,8 +552,8 @@ let describe_owed = function
 let refuse code args = raise (Api_errors.Server_error (code, args))
 
 (* What the setter's call answers, once the pair and the mode are written *)
-let raise_failure ~card ~host failure =
-  let card = Ref.string_of card in
+let raise_failure ~card:pgpu ~host failure =
+  let card = Ref.string_of pgpu in
   match failure with
   | Not_read message ->
       refuse Api_errors.gpu_partition_helper_unavailable
@@ -544,6 +614,14 @@ let raise_failure ~card ~host failure =
         ; "partitions_not_restored"
         ; "the kept partitions are still not on the card: " ^ message
         ]
+  | Vfs_not_enabled Vf_busy ->
+      raise (Xapi_gpu_partition.pgpu_busy pgpu)
+  | Vfs_not_enabled (Vf_misconfigured message) ->
+      refuse Api_errors.gpu_partition_request_refused
+        [card; "nvidia_sriov_misconfigured"; message]
+  | Vfs_not_enabled (Vf_failed message) ->
+      refuse Api_errors.gpu_partition_operation_incomplete
+        [card; "vf_enable_failed"; "the GPU's VFs are not enabled: " ^ message]
 
 (* Writes what the converge learnt about the card, for a later converge to
    finish: the request's count on success, a mode that waits for a reset, or
@@ -558,12 +636,7 @@ let record_answer ~__context ~pgpu ~retry = function
         ~value:(Db.PGPU.get_partition_requested ~__context ~self:pgpu)
   | Owed (Reset_needed _) ->
       Db.PGPU.set_partition_mode ~__context ~self:pgpu ~value:`enable_on_reboot
-  | Owed
-      ( Occupied
-      | Vfs_not_up
-      | Gate_closed _
-      | Driver_too_old _
-      | Reset_needed_off _ ) ->
+  | Owed (Occupied | Gate_closed _ | Driver_too_old _ | Reset_needed_off _) ->
       ()
   | Failed (Incomplete {read= false; _}) ->
       Xapi_pgpu.set_possibly_enabled_or ~__context ~otherwise:`possibly_enabled
@@ -574,7 +647,13 @@ let record_answer ~__context ~pgpu ~retry = function
       | Step_unsure _
       | Not_read _
       | Drain_unsettled _
-      | Rows_not_restored _ ) ->
+      | Rows_not_restored _
+      | Vfs_not_enabled (Vf_failed _) ) ->
       retry ()
-  | Failed (Refused _ | Step_declined _ | Drain_stuck _ | Drain_partly _) ->
+  | Failed
+      ( Refused _
+      | Step_declined _
+      | Drain_stuck _
+      | Drain_partly _
+      | Vfs_not_enabled (Vf_busy | Vf_misconfigured _) ) ->
       ()

@@ -40,6 +40,12 @@ let describe = function
       "failed: drain partly: " ^ message
   | C.Failed (C.Rows_not_restored message) ->
       "failed: rows not restored: " ^ message
+  | C.Failed (C.Vfs_not_enabled C.Vf_busy) ->
+      "failed: VFs not enabled: busy"
+  | C.Failed (C.Vfs_not_enabled (C.Vf_misconfigured _)) ->
+      "failed: VFs not enabled: misconfigured"
+  | C.Failed (C.Vfs_not_enabled (C.Vf_failed message)) ->
+      "failed: VFs not enabled: " ^ message
 
 let open_gate () =
   C.Gate.make ~wanted:(Ok ()) ~status:`active ~bound_to_nvidia:true
@@ -49,6 +55,8 @@ let sees ?(vfs = Some 16) replies () = Ok (H.observed ~vfs replies)
 
 let undivided = sees [H.none_carved]
 
+let vfs_down = sees ~vfs:(Some 0) [H.none_carved]
+
 let divided = sees [H.partitions]
 
 let mode_on_ok () = Probe.Mode_set None
@@ -56,6 +64,8 @@ let mode_on_ok () = Probe.Mode_set None
 let create_ok (_ : (int * int) list) = Probe.Create_done
 
 let offered () = Ok ()
+
+let vf_enable_ok () = Ok ()
 
 (* A kept row with its stored profile id and placement start *)
 let kept ?(profile_id = Some 47) start : R.kept =
@@ -67,7 +77,7 @@ let kept ?(profile_id = Some 47) start : R.kept =
    given nothing is missing and no restore is noted *)
 let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
     ?(mode_on = mode_on_ok) ?restores ?(create_instances = create_ok)
-    observations =
+    ?(vf_enable = vf_enable_ok) observations =
   let calls = ref [] in
   let note call = calls := call :: !calls in
   let remaining = ref observations in
@@ -104,16 +114,17 @@ let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
       ~restore ~observe ~create_offered
       ~mode_on:(fun () -> note "mode on" ; mode_on ())
       ~create_instances:create
+      ~vf_enable:(fun () -> note "vf enable" ; vf_enable ())
       ~record:(fun _ -> note "record")
   in
   (answer, List.rev !calls)
 
 let case name ?gate ?occupied ?create_offered ?mode_on ?restores
-    ?create_instances observations ~answer ~calls =
+    ?create_instances ?vf_enable observations ~answer ~calls =
   Alcotest.test_case name `Quick @@ fun () ->
   let got, ran =
     converge ?gate ?occupied ?create_offered ?mode_on ?restores
-      ?create_instances observations
+      ?create_instances ?vf_enable observations
   in
   Alcotest.(check string) "answer" answer (describe got) ;
   Alcotest.(check (list string)) "what ran" calls ran
@@ -131,9 +142,46 @@ let converges =
       ~calls:observe_record
   ; case "a busy GPU with MIG on needs nothing" ~occupied:true [divided]
       ~answer:"done" ~calls:observe_record
-  ; case "a GPU with VFs down is owed until the VFs are up"
-      [sees ~vfs:(Some 0) [H.none_carved]]
-      ~answer:"owed: the GPU's VFs are not enabled" ~calls:observe_record
+  ; case "VFs down and MIG off: VFs enabled, then the mode turned on"
+      [vfs_down; undivided; divided]
+      ~answer:"done"
+      ~calls:
+        (observe_record
+        @ ["vf enable"]
+        @ observe_record
+        @ ["mode on"]
+        @ observe_record
+        )
+  ; case "a busy GPU with VFs down is owed after its VFs are enabled"
+      ~occupied:true [vfs_down; undivided] ~answer:"owed: a VM uses the GPU"
+      ~calls:(observe_record @ ["vf enable"] @ observe_record)
+  ; case "a card that shows VFs up is not given them again" [undivided; divided]
+      ~answer:"done" ~calls:turned_on
+  ; case "VFs not taken in time stop the converge before the mode, busy"
+      ~vf_enable:(fun () -> Error C.Vf_busy)
+      [vfs_down] ~answer:"failed: VFs not enabled: busy"
+      ~calls:(observe_record @ ["vf enable"])
+  ; case "a card that does not report its VF count is not given the mode"
+      ~vf_enable:(fun () -> Error (C.Vf_misconfigured "m"))
+      [vfs_down] ~answer:"failed: VFs not enabled: misconfigured"
+      ~calls:(observe_record @ ["vf enable"])
+  ; case "an enabling that fails leaves the mode untouched"
+      ~vf_enable:(fun () -> Error (C.Vf_failed "timed out"))
+      [vfs_down] ~answer:"failed: VFs not enabled: timed out"
+      ~calls:(observe_record @ ["vf enable"])
+    (* Planted fault: calling [vf_enable] unwrapped lets the exception out *)
+  ; case "an enabling that raised is a failed enabling, not let through"
+      ~vf_enable:(fun () -> failwith "raised")
+      [vfs_down] ~answer:"failed: VFs not enabled: Failure(\"raised\")"
+      ~calls:(observe_record @ ["vf enable"])
+  ; case "VFs that show down again after the enabling are not enabled twice"
+      [vfs_down; vfs_down]
+      ~answer:"failed: VFs not enabled: the VFs are not enabled after the step"
+      ~calls:(observe_record @ ["vf enable"] @ observe_record)
+  ; case "a card that cannot be read after its VFs were enabled is not divided"
+      [vfs_down; (fun () -> Error "no lock")]
+      ~answer:"failed: not read"
+      ~calls:(observe_record @ ["vf enable"] @ ["observe"])
   ; case "the plan never enables VFs on a card that shows instances"
       [sees ~vfs:(Some 0) [H.partitions]]
       ~answer:"failed: refused Partitions_without_vfs" ~calls:observe_record
@@ -272,28 +320,70 @@ let restoring =
       [divided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
   ; case "a busy divided GPU that misses no kept row runs no step"
       ~occupied:true ~restores:[[]] [divided] ~answer:"done" ~calls:read_restore
-    (* Planted fault: making the [Vfs_disabled] [Divided] arm answer [Nothing]
-       whatever the rows gives "done" for a card that misses a row, and the
-       answer fails *)
+    (* Planted fault: making the [Vfs_disabled] [Divided] arm build its plan
+       from the VF step alone leaves the row for another pass, and the calls
+       lack the create *)
   ; case
-      "a divided GPU with its VFs down and a missing row is owed until the VFs \
-       are up"
-      ~restores:[[kept 2]]
-      [sees ~vfs:(Some 0) [H.mig_on_none_carved]]
-      ~answer:"owed: the GPU's VFs are not enabled" ~calls:read_restore
-    (* Planted fault: making the [Vfs_disabled] [Divided] arm always owed
-       answers "owed" for a card that misses nothing, and the answer fails *)
+      "a divided GPU with its VFs down and a kept row gets its VFs, then the \
+       row"
+      ~restores:[[kept 2]; []]
+      [sees ~vfs:(Some 0) [H.mig_on_none_carved]; divided]
+      ~answer:"done"
+      ~calls:(read_restore @ ["vf enable"; "create 47:2"] @ read_restore)
+    (* Planted fault: answering every stop of a plan that starts with the VF
+       step as a VF failure gives "failed: VFs not enabled: ..." *)
+  ; case
+      "a divided GPU with its VFs down and a kept row that the create declines \
+       after the VF step is a declined step, not a VF failure"
+      ~create_instances:(fun _ -> Probe.(Create_refused (Helper_refused "no")))
+      ~restores:[[kept 2]; [kept 2]]
+      [sees ~vfs:(Some 0) [H.mig_on_none_carved]; divided]
+      ~answer:"failed: step declined"
+      ~calls:(read_restore @ ["vf enable"; "create 47:2"] @ read_restore)
+    (* Planted fault: the restore step of the Enable_vfs arm answers its
+       refusal with [declined], without the read: the calls lack the second
+       read *)
+  ; case
+      "a divided GPU with its VFs down whose create command is refused after \
+       the VF step is read again before the answer"
+      ~create_offered:(fun () -> Error (Probe.Driver_too_old "595.50"))
+      ~restores:[[kept 2]; [kept 2]]
+      [sees ~vfs:(Some 0) [H.mig_on_none_carved]; divided]
+      ~answer:
+        "owed: the host driver (595.50) is too old to change the GPU's mode: \
+         upgrade the host driver to 595.80 or later; a later xe pgpu-scan or \
+         the host's next start applies it"
+      ~calls:(read_restore @ ["vf enable"] @ read_restore)
+    (* Planted fault: making the [Vfs_disabled] [Divided] arm always enable the
+       VFs runs a step for a card that misses nothing, and the calls fail *)
   ; case "a divided GPU with its VFs down and no missing row needs nothing"
       ~restores:[[]]
       [sees ~vfs:(Some 0) [H.mig_on_none_carved]]
       ~answer:"done" ~calls:read_restore
+    (* Planted fault: making the [Vfs_disabled] [Undivided] arm answer [Nothing]
+       leaves the card as it is, and the calls lack "vf enable" *)
+  ; case
+      "a card with its VFs down and MIG off and a kept row gets its VFs, then \
+       the mode and the row"
+      ~restores:[[kept 0]; [kept 0]; []]
+      [vfs_down; undivided; divided]
+      ~answer:"done"
+      ~calls:
+        (read_restore
+        @ ["vf enable"]
+        @ read_restore
+        @ ["mode on"; "create 47:0"]
+        @ read_restore
+        )
   ; unseen_row_without_profile_id
     (* Planted fault: mapping [No_vfs_on_card] to a declined step makes the
-     answer "failed: step declined" *)
-  ; case "a create whose VFs went down is owed"
+     answer "failed: step declined". A create that finds no VFs ran after
+     the decision read them as up, so they went down: it fails as a VF step
+     does, and the next pass reads the card again *)
+  ; case "a create whose VFs went down fails as a VF step does"
       ~create_instances:(fun _ -> Probe.(Create_refused (No_vfs_on_card "x")))
       ~restores:[[kept 0]; [kept 0]]
-      [undivided; divided] ~answer:"owed: the GPU's VFs are not enabled"
+      [undivided; divided] ~answer:"failed: VFs not enabled: x"
       ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
     (* Planted fault: dropping the create check before the mode step lets
        "mode on" run, and the card changes *)
@@ -346,6 +436,13 @@ let restoring =
       ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
   ; case "a create of unknown outcome is decided by the re-read: still missing"
       ~create_instances:(fun _ -> Probe.Create_unknown "timed out")
+      ~restores:[[kept 0]; [kept 0]]
+      [undivided; divided] ~answer:"failed: rows not restored: row-0"
+      ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
+    (* Planted fault: calling [create_instances] unwrapped lets the exception
+       out *)
+  ; case "a create that raised is decided by the re-read, not let through"
+      ~create_instances:(fun _ -> failwith "raised")
       ~restores:[[kept 0]; [kept 0]]
       [undivided; divided] ~answer:"failed: rows not restored: row-0"
       ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
@@ -544,7 +641,12 @@ let answers =
       (C.Owed (C.Reset_needed "m")) ("enable_on_reboot", 2L)
   ; writes_nothing "a busy GPU writes nothing, and the pair stays owed"
       (C.Owed C.Occupied)
-  ; writes_nothing "a GPU with VFs down writes nothing" (C.Owed C.Vfs_not_up)
+  ; writes_nothing "a busy VF set-up writes nothing, and the pair stays owed"
+      (C.Failed (C.Vfs_not_enabled C.Vf_busy))
+  ; writes_nothing "a misconfigured card writes nothing"
+      (C.Failed (C.Vfs_not_enabled (C.Vf_misconfigured "m")))
+  ; writes_nothing "a failed enabling does not touch the mode"
+      (C.Failed (C.Vfs_not_enabled (C.Vf_failed "m")))
   ; writes_nothing "a closed gate writes nothing"
       (C.Owed (C.Gate_closed C.Gate.Not_bound_to_nvidia))
   ; writes_nothing "a driver below the floor writes nothing"
@@ -603,6 +705,12 @@ let retries =
       "a partly done drain queues no re-read"
   ; retries_after (C.Owed (C.Reset_needed_off "m")) 0
       "a mode that turns off at a reset queues no re-read"
+  ; retries_after (C.Failed (C.Vfs_not_enabled (C.Vf_failed "m"))) 1
+      "a failed VF enabling queues the host's re-read"
+  ; retries_after (C.Failed (C.Vfs_not_enabled C.Vf_busy)) 0
+      "a busy VF set-up queues no re-read"
+  ; retries_after (C.Failed (C.Vfs_not_enabled (C.Vf_misconfigured "m"))) 0
+      "a misconfigured card queues no re-read"
   ; retries_after (C.Owed C.Occupied) 0 "an owed run queues no re-read"
   ; retries_after C.Done 0 "a good run queues no re-read"
   ]
@@ -622,9 +730,42 @@ let raise_case name failure ~code ~reason =
   | exception e ->
       Alcotest.failf "another exception: %s" (Printexc.to_string e)
 
+(* What the setter's call answers for a VF set-up that was not taken in time:
+   all four parameters *)
+let busy_vf_setup_is_other_operation_in_progress () =
+  let __context, host, pgpu = host_setup () in
+  match C.raise_failure ~card:pgpu ~host (C.Vfs_not_enabled C.Vf_busy) with
+  | (_ : unit) ->
+      Alcotest.fail "no error"
+  | exception Api_errors.Server_error (code, args) ->
+      Alcotest.(check (pair string (list string)))
+        "code, arguments"
+        ( Api_errors.other_operation_in_progress
+        , [
+            "PGPU"
+          ; Ref.string_of pgpu
+          ; "apply_gpu_partitioning"
+          ; Ref.string_of Ref.null
+          ]
+        )
+        (code, args)
+  | exception e ->
+      Alcotest.failf "another exception: %s" (Printexc.to_string e)
+
 let raises =
   [
-    raise_case "an unsettled drain is answered as incomplete"
+    Alcotest.test_case
+      "a VF set-up not taken in time is answered as another operation in \
+       progress"
+      `Quick busy_vf_setup_is_other_operation_in_progress
+  ; raise_case "a card that does not report its VFs is refused"
+      (C.Vfs_not_enabled (C.Vf_misconfigured "m"))
+      ~reason:"nvidia_sriov_misconfigured"
+      ~code:Api_errors.gpu_partition_request_refused
+  ; raise_case "a VF enabling that fails is answered as incomplete"
+      (C.Vfs_not_enabled (C.Vf_failed "m")) ~reason:"vf_enable_failed"
+      ~code:Api_errors.gpu_partition_operation_incomplete
+  ; raise_case "an unsettled drain is answered as incomplete"
       (C.Drain_unsettled "m") ~reason:"drain_unsettled"
       ~code:Api_errors.gpu_partition_operation_incomplete
   ; raise_case "a partly done drain is answered as incomplete"

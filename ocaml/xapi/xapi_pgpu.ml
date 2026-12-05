@@ -455,7 +455,8 @@ let set_partition_mode_intent ~__context ~self ~value =
 
 (* One sync of this host's GPU records at a time. Taken before pgpu_m (the
    sync sets GPU groups) and, if both are ever held, before the host's GPU
-   partitioning evaluation lock *)
+   partitioning evaluation lock. Xapi_pci.update_pcis_m is a leaf: it comes
+   after every mutex named here *)
 let update_gpus_m = Mutex.create ()
 
 type sync_result = [`Synced | `Held_back]
@@ -841,6 +842,13 @@ let take_within timer mutex run =
   Xapi_stdext_threads.Threadext.mutex_execute_within ~timeout:left mutex run
   |> Option.to_result ~none:()
 
+let with_vf_setup_mutex_within ~timeout card f =
+  let timer = Clock.Timer.start ~duration:timeout in
+  with_vf_setup_mutex_using
+    ~take:(fun mutex run -> take_within timer mutex run)
+    card f
+  |> Result.to_option
+
 type 'a held_cards = Held of 'a | Missing of (Xcp_pci.address * Mutex.t) list
 
 (* Runs [f] with the mutex of every card held, [take]n one by one in the order
@@ -918,9 +926,8 @@ let set_gpu_lock_engaged ~timeout engaged =
 
 let gpu_lock_vf_enable_timeout = Gpu_lock.wait_timeout
 
-(* This must be run LOCALLY on the host that is about to start a VM that is
- * going to use a vgpu backed by an nvidia pgpu. *)
-let nvidia_vf_setup ~__context ~pf ~enable =
+(* [with_mutex] runs the set-up holding the mutex of the card, or not at all *)
+let nvidia_vf_setup_using ~with_mutex ~__context ~pf ~enable =
   let sprintf = Printf.sprintf in
   let script = !Xapi_globs.nvidia_sriov_manage_script in
   let enable' =
@@ -1001,7 +1008,7 @@ let nvidia_vf_setup ~__context ~pf ~enable =
   in
   (* Update the gpus even if the VFs were present already, in case they were
    * already created before xapi was (re)started. *)
-  with_vf_setup_mutex (addr_of pci) @@ fun () ->
+  with_mutex (addr_of pci) @@ fun () ->
   debug "nvidia_vf_setup_mutex - enter" ;
   dequarantine pci ;
   (* this is always safe to do *)
@@ -1009,6 +1016,21 @@ let nvidia_vf_setup ~__context ~pf ~enable =
   activate_vfs pci ;
   debug "nvidia_vf_setup_mutex - exit" ;
   Xapi_pci.update_pcis ~__context
+
+(* This must be run LOCALLY on the host that is about to start a VM that is
+ * going to use a vgpu backed by an nvidia pgpu. *)
+let nvidia_vf_setup ~__context ~pf ~enable =
+  nvidia_vf_setup_using ~with_mutex:with_vf_setup_mutex ~__context ~pf ~enable
+
+let nvidia_vf_setup_within ~timeout ~__context ~pf ~enable =
+  let with_mutex card f =
+    match with_vf_setup_mutex_within ~timeout card f with
+    | Some () ->
+        `Ran
+    | None ->
+        `Busy
+  in
+  nvidia_vf_setup_using ~with_mutex ~__context ~pf ~enable
 
 let set_possibly_enabled_or ~__context ~otherwise self =
   Db.PGPU.get_partition_mode ~__context ~self

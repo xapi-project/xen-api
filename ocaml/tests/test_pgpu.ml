@@ -1396,6 +1396,68 @@ let test_disengage_takes_a_card_that_asked_late () =
     "the late card's mutex was taken before the function ran" true
     (List.exists (same_mutex_as (card_mutex card_late)) !taken)
 
+let test_setter_refused_after_the_bound_on_the_host_mutex () =
+  holding host_mutex (fun () ->
+      let ran = ref false in
+      Alcotest.(check (option unit))
+        "not taken" None
+        (Xapi_pgpu.with_vf_setup_mutex_within ~timeout:zero card_a (fun () ->
+             ran := true
+         )
+        ) ;
+      Alcotest.(check bool) "the step did not run" false !ran
+  )
+
+let test_setter_refused_after_the_bound_on_a_card_mutex () =
+  with_flag true (fun () ->
+      holding (card_mutex card_a) (fun () ->
+          let ran = ref false in
+          Alcotest.(check (option unit))
+            "not taken" None
+            (Xapi_pgpu.with_vf_setup_mutex_within ~timeout:zero card_a
+               (fun () -> ran := true
+             )
+            ) ;
+          Alcotest.(check bool) "the step did not run" false !ran
+      )
+  )
+
+let test_setter_runs_when_the_mutex_is_free () =
+  Alcotest.(check (option int))
+    "taken" (Some 1)
+    (Xapi_pgpu.with_vf_setup_mutex_within ~timeout:zero card_a (fun () -> 1))
+
+(* One timer serves every mutex: a bound that ran out on the first mutex is not
+   given again to the next, so a timer with no time left gets one try only *)
+let test_setter_bound_is_not_restarted_for_the_next_mutex () =
+  let timer = Clock.Timer.start ~duration:Mtime.Span.zero in
+  let other = Mutex.create () in
+  holding other (fun () ->
+      Alcotest.(check (result unit unit))
+        "not taken" (Error ())
+        (Xapi_pgpu.take_within timer other ignore)
+  )
+
+let test_busy_setup_answers_busy_and_runs_nothing () =
+  let __context = T.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pf =
+    T.make_pci ~__context ~host ~vendor_id:"10de" ~pci_id:"0000:3b:00.0" ()
+  in
+  holding host_mutex (fun () ->
+      Alcotest.(check bool)
+        "busy" true
+        ( match
+            Xapi_pgpu.nvidia_vf_setup_within ~timeout:zero ~__context ~pf
+              ~enable:true
+          with
+        | `Busy ->
+            true
+        | `Ran ->
+            false
+        )
+  )
+
 (* The lock of a private directory, held by another holder as a running
    sriov-manage is, so that a take of it is refused as busy. The returned
    function releases the lock and removes the directories *)
@@ -1584,6 +1646,26 @@ let test_vf_setup_mutex =
   ; ( "disengage takes a card that asked for its mutex meanwhile"
     , `Quick
     , test_disengage_takes_a_card_that_asked_late
+    )
+  ; ( "the setter's VF take is refused after the bound on the host's mutex"
+    , `Quick
+    , test_setter_refused_after_the_bound_on_the_host_mutex
+    )
+  ; ( "the setter's VF take is refused after the bound on a card's mutex"
+    , `Quick
+    , test_setter_refused_after_the_bound_on_a_card_mutex
+    )
+  ; ( "the setter's VF take runs when the mutex is free"
+    , `Quick
+    , test_setter_runs_when_the_mutex_is_free
+    )
+  ; ( "the setter's bound is not restarted for the next mutex"
+    , `Quick
+    , test_setter_bound_is_not_restarted_for_the_next_mutex
+    )
+  ; ( "a VF set-up that does not get the mutex answers busy and runs nothing"
+    , `Quick
+    , test_busy_setup_answers_busy_and_runs_nothing
     )
   ; ( "a start refused late by the GPU lock answers \
        OTHER_OPERATION_IN_PROGRESS, not INTERNAL_ERROR"
