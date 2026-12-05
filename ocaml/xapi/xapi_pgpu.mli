@@ -31,10 +31,12 @@ val start_sync : sync_result option Atomic.t
     either runs, as while xapi's start-up GPU sync is switched off *)
 
 val scan :
-     apply:(__context:Context.t -> timeout:Mtime.Span.t -> unit)
+     apply:
+       (__context:Context.t -> timeout:Mtime.Span.t -> pgpu:API.ref_PGPU -> unit)
   -> __context:Context.t
   -> host:API.ref_host
   -> with_gpu_partitioning:API.pgpu_scan_partitioning
+  -> pgpu:API.ref_PGPU
   -> unit
 (** Syncs this host's GPUs as {!sync_gpus} does, reading known GPUs' dom0
     access from the database. Calls that wait for the sync's lock share the
@@ -45,7 +47,9 @@ val scan :
     {!Xapi_globs.gpu_partitioning_apply_timeout}.
 
     Unless [with_gpu_partitioning] is [`no], it then calls [apply] with the
-    time left of that limit. [apply] asks for an evaluation of the host's GPU
+    time left of that limit and [pgpu]: the null reference for every GPU of
+    the host, otherwise the one GPU that the setting is applied to; the sync
+    stays host-wide. [apply] asks for an evaluation of the host's GPU
     partitioning and waits at most that long for one that covers the call; its
     error reaches the caller. A GPU partitioning run must not call [scan], as
     it takes the locks that [apply] takes. {!Xapi_pgpu} cannot name
@@ -67,6 +71,11 @@ val assert_card_can_be_divided :
   __context:Context.t -> self:API.ref_PGPU -> unit
 (** Raises GPU_PARTITION_REQUEST_REFUSED with the reason not_divisible, when
     {!card_can_be_divided} is false *)
+
+val assert_pgpu_is_of_host :
+  __context:Context.t -> host:API.ref_host -> pgpu:API.ref_PGPU -> unit
+(** Raises INVALID_VALUE with the parameter "pgpu" and the GPU's uuid, when
+    [pgpu] is not null and is not a GPU of [host] *)
 
 val passthrough_users :
   __context:Context.t -> self:API.ref_PGPU -> API.ref_VM list

@@ -3966,7 +3966,8 @@ let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
    nvidia driver runs nothing, as the scan skips it. A newer request that
    arrives meanwhile is neither overwritten nor refused, as no fence is read:
    it runs before this call, which then runs it, or after, and runs itself *)
-let reapply_partition_mode_intent_within ~hold ~__context ~host ~pgpu =
+let reapply_partition_mode_intent_within ~hold ~__context ~host ~pgpu ~converge
+    ~turn_off =
   let under_hold held =
     if
       not
@@ -3981,8 +3982,8 @@ let reapply_partition_mode_intent_within ~hold ~__context ~host ~pgpu =
       converge_by_intent ~__context ~host ~pgpu
         ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
         ~owed:(owed_card_run ~__context ~host ~pgpu)
-        ~converge:(fun () -> converge_card_run ~held ~__context ~host ~pgpu)
-        ~turn_off:(fun () -> turn_off_card_run ~held ~__context ~host ~pgpu)
+        ~converge:(fun () -> converge ~held ~pgpu)
+        ~turn_off:(fun () -> turn_off ~held ~pgpu)
         ~nothing:()
     )
   in
@@ -3991,6 +3992,16 @@ let reapply_partition_mode_intent_within ~hold ~__context ~host ~pgpu =
 let reapply_partition_mode_intent ~__context ~host ~pgpu =
   reapply_partition_mode_intent_within ~hold:with_gpu_partitioning_hold
     ~__context ~host ~pgpu
+    ~converge:(converge_card_run ~__context ~host)
+    ~turn_off:(turn_off_card_run ~__context ~host)
+
+(* How long a pass of the scan waits for the hold: [timeout], when that is
+   shorter than the usual bound *)
+let hold_bound ~timeout =
+  if Mtime.Span.is_shorter timeout ~than:gpu_partitioning_hold_bound then
+    timeout
+  else
+    gpu_partitioning_hold_bound
 
 (* One converge for each GPU of the host bound to the nvidia driver, toward
    the request stored on it, under one hold taken for the whole pass. Every
@@ -4010,14 +4021,8 @@ let scan_cards ~__context ~host ~timeout ~converge ~turn_off =
       ~nothing:()
   in
   let failures = ref [] in
-  let bound =
-    if Mtime.Span.is_shorter timeout ~than:gpu_partitioning_hold_bound then
-      timeout
-    else
-      gpu_partitioning_hold_bound
-  in
   match
-    with_gpu_partitioning_hold_within ~bound (fun held ->
+    with_gpu_partitioning_hold_within ~bound:(hold_bound ~timeout) (fun held ->
         failures :=
           converge_cards ~__context
             ~cards:(Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
@@ -4049,7 +4054,20 @@ let scan_cards ~__context ~host ~timeout ~converge ~turn_off =
           backtrace
   )
 
-let apply_gpu_partitioning_by ~__context ~timeout =
+(* The scan's partitioning step for the cards: every card of the host when
+   [pgpu] is null, otherwise the run that
+   [reapply_partition_mode_intent_within] makes for that card, under a hold that
+   waits as long as the scan's pass does *)
+let apply_gpu_partitioning_to_cards ~__context ~host ~timeout ~pgpu ~converge
+    ~turn_off =
+  if Ref.compare pgpu Ref.null = 0 then
+    scan_cards ~__context ~host ~timeout ~converge ~turn_off
+  else
+    reapply_partition_mode_intent_within
+      ~hold:(with_gpu_partitioning_hold_within ~bound:(hold_bound ~timeout))
+      ~__context ~host ~pgpu ~converge ~turn_off
+
+let apply_gpu_partitioning_by ~__context ~timeout ~pgpu =
   let limit = Clock.Timer.start ~duration:timeout in
   apply_gpu_partitioning_within ~__context ~timeout:(Some timeout)
   |> scan_answer ~__context ;
@@ -4061,7 +4079,7 @@ let apply_gpu_partitioning_by ~__context ~timeout =
         Mtime.Span.zero
   in
   let host = Helpers.get_localhost ~__context in
-  scan_cards ~__context ~host ~timeout:time_left
+  apply_gpu_partitioning_to_cards ~__context ~host ~timeout:time_left ~pgpu
     ~converge:(converge_card_run ~__context ~host)
     ~turn_off:(turn_off_card_run ~__context ~host)
 

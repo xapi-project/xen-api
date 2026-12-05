@@ -1313,6 +1313,8 @@ let scan =
 let reapplied ?(hold = Xapi_host.with_gpu_partitioning_hold) ~__context ~host
     pgpu =
   Xapi_host.reapply_partition_mode_intent_within ~hold ~__context ~host ~pgpu
+    ~converge:(fun ~held:_ ~pgpu:_ -> ())
+    ~turn_off:(fun ~held:_ ~pgpu:_ -> ())
 
 (* Planted fault: drop the cards_bound_to_nvidia test of
    reapply_partition_mode_intent_within, so that the card is run, and its count
@@ -1369,6 +1371,122 @@ let host_reapply =
       a_busy_host_answers_other_operation_in_progress_for_the_card
   ]
 
+(* The scan's step for the cards, naming [pgpu] or, if it is null, every card.
+   [converge] stands in for the converge of one card, whether the scan or the
+   host's own run for a named card makes it. Returns the cards [converge] ran for, and
+   what the step raised *)
+let cards_step ~pgpu ~__context ~host converge =
+  let converged = ref [] in
+  let converge ~held:_ ~pgpu =
+    converged := pgpu :: !converged ;
+    converge pgpu
+  in
+  let turn_off ~held:_ ~pgpu:_ = Alcotest.fail "a card was turned off" in
+  let answer =
+    match
+      Xapi_host.apply_gpu_partitioning_to_cards ~__context ~host
+        ~timeout:Mtime.Span.(5 * s)
+        ~pgpu ~converge ~turn_off
+    with
+    | () ->
+        None
+    | exception e ->
+        Some e
+  in
+  (List.rev !converged, answer)
+
+let requested ~__context pgpu =
+  Db.PGPU.get_partition_requested ~__context ~self:pgpu
+
+(* Planted fault: apply_gpu_partitioning_to_cards runs the named card's run
+   whatever [pgpu] is, so that no card is converged *)
+let a_scan_without_a_gpu_converges_every_gpu_of_the_host () =
+  let __context, host = scan_setup () in
+  let cards =
+    List.map
+      (fun pci_id -> card ~__context ~host ~rows:true ~pci_id ())
+      ["0000:01:00.0"; "0000:02:00.0"]
+  in
+  let converged, answer = cards_step ~pgpu:Ref.null ~__context ~host ignore in
+  Alcotest.check refs "converged"
+    (List.sort Ref.compare cards)
+    (List.sort Ref.compare converged) ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+(* Planted fault: apply_gpu_partitioning_to_cards calls scan_cards also when a
+   card is named, so that the other card with rows is converged and the named
+   card is not run *)
+let a_scan_naming_a_gpu_converges_only_that_gpu () =
+  let __context, host = scan_setup () in
+  let named = card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" () in
+  let other = card ~__context ~host ~rows:true ~pci_id:"0000:02:00.0" () in
+  let converged, answer = cards_step ~pgpu:named ~__context ~host ignore in
+  Alcotest.check refs "converged only the named card" [named] converged ;
+  Alcotest.(check (pair int64 int64))
+    "requested: named, other" (1L, 0L)
+    (requested ~__context named, requested ~__context other) ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+(* Planted fault: drop the cards_bound_to_nvidia test of
+   reapply_partition_mode_intent_within, so that the card is run and its count
+   of requests goes up *)
+let a_scan_naming_a_gpu_not_bound_to_the_nvidia_driver_runs_nothing () =
+  let __context, host = scan_setup () in
+  let named =
+    card ~__context ~host ~driver_name:"vfio-pci" ~rows:true
+      ~pci_id:"0000:01:00.0" ()
+  in
+  let converged, answer = cards_step ~pgpu:named ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.(check int64) "requested" 0L (requested ~__context named) ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+(* Planted fault: apply_gpu_partitioning_to_cards wraps the exception of the
+   named card's run in INTERNAL_ERROR, or drops it *)
+let a_scan_naming_a_gpu_whose_run_fails_answers_that_runs_error () =
+  let __context, host = scan_setup () in
+  let named = card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" () in
+  let failure =
+    Api_errors.Server_error
+      ( Api_errors.gpu_partition_helper_unavailable
+      , [Ref.string_of host; Gpu_partition_helper.card_not_read]
+      )
+  in
+  let converged, answer =
+    cards_step ~pgpu:named ~__context ~host (fun _ -> raise failure)
+  in
+  Alcotest.check refs "ran the named card" [named] converged ;
+  Alcotest.(check int64) "requested" 1L (requested ~__context named) ;
+  match answer with
+  | Some (Api_errors.Server_error (code, host_arg :: reason :: _)) ->
+      Alcotest.(check (list string))
+        "the run's own error"
+        [
+          Api_errors.gpu_partition_helper_unavailable
+        ; Ref.string_of host
+        ; Gpu_partition_helper.card_not_read
+        ]
+        [code; host_arg; reason]
+  | Some e ->
+      Alcotest.failf "another exception: %s" (Printexc.to_string e)
+  | None ->
+      Alcotest.fail "no exception"
+
+let scan_named_card =
+  [
+    Alcotest.test_case "a scan without a GPU converges every GPU of the host"
+      `Quick a_scan_without_a_gpu_converges_every_gpu_of_the_host
+  ; Alcotest.test_case "a scan naming a GPU converges only that GPU" `Quick
+      a_scan_naming_a_gpu_converges_only_that_gpu
+  ; Alcotest.test_case
+      "a scan naming a GPU not bound to the nvidia driver runs nothing and \
+       succeeds"
+      `Quick a_scan_naming_a_gpu_not_bound_to_the_nvidia_driver_runs_nothing
+  ; Alcotest.test_case
+      "a scan naming a GPU whose run fails answers that run's error" `Quick
+      a_scan_naming_a_gpu_whose_run_fails_answers_that_runs_error
+  ]
+
 let test =
   converges
   @ restoring
@@ -1383,3 +1501,4 @@ let test =
   @ host_wakes
   @ scan
   @ host_reapply
+  @ scan_named_card

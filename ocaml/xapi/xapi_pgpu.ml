@@ -361,6 +361,20 @@ let assert_card_can_be_divided ~__context ~self =
           )
       )
 
+(* A scan of one host that names a GPU of another host would run on the wrong
+   host's records, or on two hosts in one call. The null reference names no
+   GPU: the scan then covers every GPU of the host *)
+let assert_pgpu_is_of_host ~__context ~host ~pgpu =
+  if
+    Ref.compare pgpu Ref.null <> 0
+    && Ref.compare (Db.PGPU.get_host ~__context ~self:pgpu) host <> 0
+  then
+    raise
+      Api_errors.(
+        Server_error
+          (invalid_value, ["pgpu"; Db.PGPU.get_uuid ~__context ~self:pgpu])
+      )
+
 (* The VMs that have the whole GPU: those the GPU's PCI device is attached to,
    and those with a vGPU that is resident on the GPU or scheduled to it and
    whose type needs the whole function passed through. A vGPU of another kind
@@ -557,7 +571,7 @@ let scan_within ~__context ~timeout =
             (other_operation_in_progress, ["host"; Ref.string_of host])
         )
 
-let scan ~apply ~__context ~host:_ ~with_gpu_partitioning =
+let scan ~apply ~__context ~host:_ ~with_gpu_partitioning ~pgpu =
   let limit =
     Clock.Timer.start ~duration:!Xapi_globs.gpu_partitioning_apply_timeout
   in
@@ -573,7 +587,7 @@ let scan ~apply ~__context ~host:_ ~with_gpu_partitioning =
   | `no ->
       ()
   | `yes ->
-      apply ~__context ~timeout:(time_left ())
+      apply ~__context ~timeout:(time_left ()) ~pgpu
 
 let update_group_enabled_VGPU_types ~__context ~self =
   let group = Db.PGPU.get_GPU_group ~__context ~self in

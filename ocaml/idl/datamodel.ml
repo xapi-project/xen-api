@@ -7675,10 +7675,25 @@ module PGPU = struct
           ; param_release= numbered_release "26.24.0-next"
           ; param_default= Some (VEnum "yes")
           }
+        ; {
+            param_type= Ref _pgpu
+          ; param_name= "pgpu"
+          ; param_doc=
+              "If given, apply the GPU partitioning setting to this GPU of the \
+               host only; the synchronisation stays host-wide. Defaults to \
+               every GPU of the host. The run for this GPU counts as a \
+               request, so if it fails, the evaluation retries it, as after \
+               the setter of the GPU's own request. A GPU that is busy is \
+               named in the error, not the host. Refused with INVALID_VALUE if \
+               the GPU is not a GPU of the host"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= Some (VRef null_ref)
+          }
         ]
       ~errs:
         [
-          Api_errors.not_supported_during_upgrade
+          Api_errors.invalid_value
+        ; Api_errors.not_supported_during_upgrade
         ; Api_errors.other_operation_in_progress
         ; Api_errors.operation_not_allowed
         ]
