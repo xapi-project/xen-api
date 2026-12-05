@@ -1681,6 +1681,352 @@ let test_vf_setup_mutex =
     )
   ]
 
+(*--- Xapi_pgpu.set_GPU_group: the move requests the card's run ---*)
+
+let string_of_move_run =
+  let open Xapi_pgpu in
+  function
+  | Run ->
+      "run"
+  | Skip Partitioning_off ->
+      "partitioning off"
+  | Skip New_card ->
+      "new card"
+  | Skip Pool_updating ->
+      "pool updating"
+  | Skip Restricted ->
+      "restricted"
+  | Skip Not_divisible ->
+      "not divisible"
+  | Skip Host_not_live ->
+      "host not live"
+
+(* The reads of the decision, each answering as given and noting that it was
+   taken *)
+let move_reads ?(partitioning_enabled = true) ?(had_a_group = true)
+    ?(pool_updating = false) ?(gpu_feature = true) ?(divisible = true)
+    ?(host_live = true) taken =
+  let read name answer () =
+    taken := name :: !taken ;
+    answer
+  in
+  Xapi_pgpu.
+    {
+      partitioning_enabled= read "partitioning enabled" partitioning_enabled
+    ; had_a_group= read "had a group" had_a_group
+    ; pool_updating= read "pool updating" pool_updating
+    ; gpu_feature= read "GPU feature" gpu_feature
+    ; divisible= read "divisible" divisible
+    ; host_live= read "host live" host_live
+    }
+
+let check_decision ~expected ~reads_taken reads taken =
+  (* decided first: a tuple's fields are evaluated right to left, which would
+     list the reads before any was taken *)
+  let decided = Xapi_pgpu.decide_move_run reads in
+  Alcotest.(check (pair string (list string)))
+    "decision, and the reads taken to reach it"
+    (string_of_move_run expected, reads_taken)
+    (string_of_move_run decided, List.rev !taken)
+
+(* Planted fault: drop the partitioning_enabled line of decide_move_run, so
+   that a move runs the card whatever the pool switch says *)
+let test_move_with_partitioning_off_runs_nothing () =
+  let taken = ref [] in
+  check_decision
+    ~expected:Xapi_pgpu.(Skip Partitioning_off)
+    ~reads_taken:["partitioning enabled"]
+    (move_reads ~partitioning_enabled:false taken)
+    taken
+
+(* Planted fault: drop the had_a_group line, so that a card that has just been
+   found by the GPU sync is run when it is put in its first group *)
+let test_move_of_a_new_card_runs_nothing () =
+  let taken = ref [] in
+  check_decision
+    ~expected:Xapi_pgpu.(Skip New_card)
+    ~reads_taken:["partitioning enabled"; "had a group"]
+    (move_reads ~had_a_group:false taken)
+    taken
+
+(* Planted fault: in decide_move_run, swap the pool_updating line with the
+   partitioning_enabled line, so that the update is read before the switch *)
+let test_the_pool_switch_is_read_before_the_update () =
+  let taken = ref [] in
+  check_decision
+    ~expected:Xapi_pgpu.(Skip Partitioning_off)
+    ~reads_taken:["partitioning enabled"]
+    (move_reads ~partitioning_enabled:false ~pool_updating:true taken)
+    taken
+
+(* Planted fault: drop the divisible line, so that a card that cannot be
+   divided is run *)
+let test_move_of_a_card_that_cannot_be_divided_runs_nothing () =
+  let taken = ref [] in
+  check_decision
+    ~expected:Xapi_pgpu.(Skip Not_divisible)
+    ~reads_taken:
+      [
+        "partitioning enabled"
+      ; "had a group"
+      ; "pool updating"
+      ; "GPU feature"
+      ; "divisible"
+      ]
+    (move_reads ~divisible:false taken)
+    taken
+
+(* Planted fault: drop the host_live line, so that a card on a host that is
+   down is run, and the move waits for a call that cannot be answered *)
+let test_move_of_a_card_whose_host_is_not_live_runs_nothing () =
+  let taken = ref [] in
+  check_decision
+    ~expected:Xapi_pgpu.(Skip Host_not_live)
+    ~reads_taken:
+      [
+        "partitioning enabled"
+      ; "had a group"
+      ; "pool updating"
+      ; "GPU feature"
+      ; "divisible"
+      ; "host live"
+      ]
+    (move_reads ~host_live:false taken)
+    taken
+
+let check_no_calls calls =
+  match calls with
+  | [] ->
+      ()
+  | _ :: _ ->
+      Alcotest.fail "the move called the host"
+
+(* A GPU in a group, on the local host, which is live; the pool switch is on.
+   The second group is the one the GPU moves to *)
+let move_setup ?features ?(enabled = true) () =
+  let __context = T.make_test_database ?features () in
+  let host = Helpers.get_localhost ~__context in
+  Db.Pool.set_gpu_partitioning ~__context
+    ~self:(Helpers.get_pool ~__context)
+    ~value:
+      ( if enabled then
+          `enabled
+        else
+          `disabled
+      ) ;
+  Db.Host_metrics.set_live ~__context
+    ~self:(Db.Host.get_metrics ~__context ~self:host)
+    ~value:true ;
+  let old_group = T.make_gpu_group ~__context () in
+  let new_group = T.make_gpu_group ~__context () in
+  let pgpu =
+    let pCI = T.make_pci ~__context ~host ~functions:1L () in
+    T.make_pgpu ~__context ~pCI ~host ~gPU_group:old_group
+      ~partition_mode:`disabled ()
+  in
+  (__context, host, pgpu, old_group, new_group)
+
+(* Runs the move with the call to the host answered by recording its
+   arguments, then by [answer]: Ok, or the error code of a failed call *)
+let move ?(answer = Ok ()) ~__context ~pgpu value =
+  let calls = ref [] in
+  let rpc call =
+    match (call.Rpc.name, call.Rpc.params) with
+    | "host.reapply_partition_mode_intent", [_session_id; host; card] -> (
+        calls := (API.ref_host_of_rpc host, API.ref_PGPU_of_rpc card) :: !calls ;
+        match answer with
+        | Ok () ->
+            Rpc.{success= true; contents= Rpc.String ""; is_notification= false}
+        | Error code ->
+            Rpc.
+              {
+                success= false
+              ; contents= Rpc.Enum [Rpc.String code; Rpc.String "the card"]
+              ; is_notification= false
+              }
+      )
+    | _ ->
+        Mock_rpc.rpc __context call
+  in
+  Context.set_test_rpc __context rpc ;
+  let outcome =
+    match Xapi_pgpu.set_GPU_group ~__context ~self:pgpu ~value with
+    | () ->
+        Ok ()
+    | exception Api_errors.Server_error (code, _) ->
+        Error code
+  in
+  (outcome, List.rev !calls)
+
+let check_calls name ~host ~pgpu calls =
+  Alcotest.(check (list (pair string string)))
+    name
+    [(Ref.string_of host, Ref.string_of pgpu)]
+    (List.map (fun (h, p) -> (Ref.string_of h, Ref.string_of p)) calls)
+
+let check_group name ~__context ~pgpu group =
+  Alcotest.(check string)
+    name (Ref.string_of group)
+    (Ref.string_of (Db.PGPU.get_GPU_group ~__context ~self:pgpu))
+
+(* Planted fault: drop the pool_updating line of decide_move_run *)
+let test_move_during_a_pool_update_moves_the_card_and_runs_nothing () =
+  let __context, _, pgpu, _, new_group = move_setup () in
+  Db.Pool.add_to_other_config ~__context
+    ~self:(Helpers.get_pool ~__context)
+    ~key:Xapi_globs.rolling_upgrade_in_progress ~value:"true" ;
+  let outcome, calls = move ~__context ~pgpu new_group in
+  Alcotest.(check (result unit string)) "no error" (Ok ()) outcome ;
+  check_no_calls calls ;
+  check_group "moved" ~__context ~pgpu new_group
+
+(* Planted fault: drop the gpu_feature line of decide_move_run *)
+let test_move_without_the_gpu_feature_moves_the_card_and_runs_nothing () =
+  let __context, _, pgpu, _, new_group = move_setup ~features:[] () in
+  let outcome, calls = move ~__context ~pgpu new_group in
+  Alcotest.(check (result unit string)) "no error" (Ok ()) outcome ;
+  check_no_calls calls ;
+  check_group "moved" ~__context ~pgpu new_group
+
+(* Planted fault: in run_after_move, do not call the host *)
+let test_move_to_another_group_requests_the_cards_run () =
+  let __context, host, pgpu, _, new_group = move_setup () in
+  let outcome, calls = move ~__context ~pgpu new_group in
+  Alcotest.(check (result unit string)) "no error" (Ok ()) outcome ;
+  check_calls "one call to the card's host" ~host ~pgpu calls ;
+  check_group "moved" ~__context ~pgpu new_group
+
+(* Planted fault: in set_GPU_group, run nothing when the new group is the one
+   the card is in *)
+let test_move_to_the_cards_own_group_requests_the_cards_run () =
+  let __context, host, pgpu, old_group, _ = move_setup () in
+  let outcome, calls = move ~__context ~pgpu old_group in
+  Alcotest.(check (result unit string)) "no error" (Ok ()) outcome ;
+  check_calls "one call to the card's host" ~host ~pgpu calls ;
+  check_group "kept" ~__context ~pgpu old_group
+
+(* Planted fault: in set_GPU_group, call run_after_move from inside
+   move_to_group, so that the host's run starts under pgpu_m. The run's call
+   starts another move of another card on another thread: it can finish only
+   when pgpu_m is free *)
+let test_a_moves_run_starts_after_pgpu_m_is_released () =
+  let __context, host, pgpu, old_group, new_group = move_setup () in
+  let other =
+    let pCI = T.make_pci ~__context ~host ~functions:1L () in
+    T.make_pgpu ~__context ~pCI ~host ~gPU_group:old_group
+      ~partition_mode:`disabled ()
+  in
+  let nested = ref false and finished = ref false in
+  let finished_during_the_run = ref false in
+  let worker = ref None in
+  let rpc call =
+    match call.Rpc.name with
+    | "host.reapply_partition_mode_intent" ->
+        if not !nested then (
+          nested := true ;
+          worker :=
+            Some
+              (Thread.create
+                 (fun () ->
+                   Xapi_pgpu.set_GPU_group ~__context ~self:other
+                     ~value:new_group ;
+                   finished := true
+                 )
+                 ()
+              ) ;
+          let rec wait tries =
+            if (not !finished) && tries > 0 then (
+              Thread.delay 0.05 ;
+              wait (tries - 1)
+            )
+          in
+          wait 100 ;
+          finished_during_the_run := !finished
+        ) ;
+        Rpc.{success= true; contents= Rpc.String ""; is_notification= false}
+    | _ ->
+        Mock_rpc.rpc __context call
+  in
+  Context.set_test_rpc __context rpc ;
+  Xapi_pgpu.set_GPU_group ~__context ~self:pgpu ~value:new_group ;
+  Option.iter Thread.join !worker ;
+  Alcotest.(check bool)
+    "another move finished while the run was going" true
+    !finished_during_the_run
+
+(* Planted fault: in move_to_group, drop the raise of pgpu_in_use_by_vm, so
+   that the move goes on and the host is called *)
+let test_a_move_refused_by_todays_checks_runs_nothing () =
+  let __context, _, pgpu, old_group, new_group = move_setup () in
+  ignore VGPU_T.(make_vgpu ~__context ~resident_on:pgpu k200) ;
+  let outcome, calls = move ~__context ~pgpu new_group in
+  Alcotest.(check (result unit string))
+    "refused" (Error Api_errors.pgpu_in_use_by_vm) outcome ;
+  check_no_calls calls ;
+  check_group "not moved" ~__context ~pgpu old_group
+
+(* Planted fault: in run_after_move, catch the error of the host's call and
+   log it, so that the move answers success *)
+let test_a_run_that_fails_keeps_the_new_group () =
+  let __context, host, pgpu, _, new_group = move_setup () in
+  let error = Api_errors.gpu_partition_operation_incomplete in
+  let outcome, calls = move ~answer:(Error error) ~__context ~pgpu new_group in
+  Alcotest.(check (result unit string)) "its own error" (Error error) outcome ;
+  check_calls "one call to the card's host" ~host ~pgpu calls ;
+  check_group "moved" ~__context ~pgpu new_group
+
+let test_set_GPU_group_requests_the_run =
+  [
+    ( "a move with GPU partitioning off runs nothing"
+    , `Quick
+    , test_move_with_partitioning_off_runs_nothing
+    )
+  ; ( "a move of a new card by the GPU sync runs nothing"
+    , `Quick
+    , test_move_of_a_new_card_runs_nothing
+    )
+  ; ( "a move during a pool update moves the card and runs nothing"
+    , `Quick
+    , test_move_during_a_pool_update_moves_the_card_and_runs_nothing
+    )
+  ; ( "a move without the GPU feature moves the card and runs nothing"
+    , `Quick
+    , test_move_without_the_gpu_feature_moves_the_card_and_runs_nothing
+    )
+  ; ( "a move of a card that cannot be divided runs nothing"
+    , `Quick
+    , test_move_of_a_card_that_cannot_be_divided_runs_nothing
+    )
+  ; ( "a move of a card whose host is not live runs nothing"
+    , `Quick
+    , test_move_of_a_card_whose_host_is_not_live_runs_nothing
+    )
+  ; ( "a move to another group requests the card's run"
+    , `Quick
+    , test_move_to_another_group_requests_the_cards_run
+    )
+  ; ( "a move to the card's own group requests the card's run"
+    , `Quick
+    , test_move_to_the_cards_own_group_requests_the_cards_run
+    )
+  ; ( "the pool switch is read before the update"
+    , `Quick
+    , test_the_pool_switch_is_read_before_the_update
+    )
+  ; ( "a move's run starts after pgpu_m is released"
+    , `Quick
+    , test_a_moves_run_starts_after_pgpu_m_is_released
+    )
+  ; ( "a move refused by today's checks runs nothing"
+    , `Quick
+    , test_a_move_refused_by_todays_checks_runs_nothing
+    )
+  ; ( "a run that fails answers its own error and the card keeps its new group"
+    , `Quick
+    , test_a_run_that_fails_keeps_the_new_group
+    )
+  ]
+
 let test =
   test_can_run_vgpu
   @ test_remaining_capacity
@@ -1689,3 +2035,4 @@ let test =
   @ test_sync_held_back
   @ test_set_partition_mode_intent
   @ test_vf_setup_mutex
+  @ test_set_GPU_group_requests_the_run

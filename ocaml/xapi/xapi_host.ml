@@ -3757,10 +3757,13 @@ let apply_gpu_partitioning ~__context ~host =
 
 (* The stored requests and what they are applied: the pair says a change is
    owed while its two numbers differ *)
-let store_partition_mode_intent ~__context ~pgpu value =
-  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value ;
+let request_partition_run ~__context ~pgpu =
   Db.PGPU.set_partition_requested ~__context ~self:pgpu
     ~value:(Int64.succ (Db.PGPU.get_partition_requested ~__context ~self:pgpu))
+
+let store_partition_mode_intent ~__context ~pgpu value =
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value ;
+  request_partition_run ~__context ~pgpu
 
 (* The call that sent the request is not the newest to name the GPU *)
 let refuse_superseded ~pgpu =
@@ -3784,6 +3787,13 @@ let turn_off_card_run ~held ~__context ~host ~pgpu =
   converge_partition_mode_off ~held ~__context ~host ~pgpu
     ~retry:retry_gpu_lock_switch
 
+(* A hold that was not taken in time answers like the other busy GPU calls *)
+let answer_hold ~pgpu = function
+  | `Ran ->
+      ()
+  | `Busy ->
+      raise (Xapi_gpu_partition.pgpu_busy pgpu)
+
 (* Stores the request if [fence] still names the newest call, then carries it
    out, all under the hold *)
 let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
@@ -3802,11 +3812,37 @@ let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
       ~turn_off:(fun () -> turn_off_card_run ~held ~__context ~host ~pgpu)
       ~nothing:()
   in
-  match with_gpu_partitioning_hold under_hold with
-  | `Ran ->
-      ()
-  | `Busy ->
-      raise (Xapi_gpu_partition.pgpu_busy pgpu)
+  with_gpu_partitioning_hold under_hold |> answer_hold ~pgpu
+
+(* Asks for a run of the request that is stored on the GPU, as a new request
+   does, but writes no request: a card that this host does not bind to the
+   nvidia driver runs nothing, as the scan skips it. A newer request that
+   arrives meanwhile is neither overwritten nor refused, as no fence is read:
+   it runs before this call, which then runs it, or after, and runs itself *)
+let reapply_partition_mode_intent_within ~hold ~__context ~host ~pgpu =
+  let under_hold held =
+    if
+      not
+        (List.mem_assoc pgpu
+           (Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
+        )
+    then
+      debug "%s: GPU %s is not bound to the nvidia driver: nothing is run"
+        __FUNCTION__ (Ref.string_of pgpu)
+    else (
+      request_partition_run ~__context ~pgpu ;
+      converge_by_intent ~__context ~pgpu
+        ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+        ~converge:(fun () -> converge_card_run ~held ~__context ~host ~pgpu)
+        ~turn_off:(fun () -> turn_off_card_run ~held ~__context ~host ~pgpu)
+        ~nothing:()
+    )
+  in
+  hold under_hold |> answer_hold ~pgpu
+
+let reapply_partition_mode_intent ~__context ~host ~pgpu =
+  reapply_partition_mode_intent_within ~hold:with_gpu_partitioning_hold
+    ~__context ~host ~pgpu
 
 (* One converge for each GPU of the host bound to the nvidia driver, toward
    the request stored on it, under one hold taken for the whole pass. Every
