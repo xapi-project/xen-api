@@ -790,6 +790,73 @@ let test_remaining_is_empty_when_mig_is_off () =
     (["1g"; "2g"], [])
     (sets ~__context pgpu)
 
+(* The run of a create when the card's steps raise: the converge that the
+   host's run uses, with the mode command raising, and the re-read, which shows
+   the partition made, recorded as the card shows it (the row turns present) *)
+let run_with_a_raising_mode_command ~held:_ ~__context ~host:_ ~pgpu =
+  let record _ =
+    List.iter
+      (fun self -> Db.GPU_partition.set_state ~__context ~self ~value:`present)
+      (Db.PGPU.get_partitions ~__context ~self:pgpu)
+  in
+  let observations =
+    ref
+      [
+        off_card ()
+      ; on_card ~shows:[instance ~profile_name:"1g" ~start:0 ~size:1] ()
+      ]
+  in
+  let observe () =
+    match !observations with
+    | next :: rest ->
+        observations := rest ;
+        Ok (H.observed ~vfs:(Some 16) [next])
+    | [] ->
+        Alcotest.fail "the card was read more often than expected"
+  in
+  let answer =
+    C.converge_card
+      ~gate:(fun () ->
+        C.Gate.make ~wanted:(Ok ()) ~status:`active ~bound_to_nvidia:true
+      )
+      ~write_scope:Xapi_globs.Targeted
+      ~occupied:(fun () -> false)
+      ~restore:(fun _ -> [])
+      ~observe
+      ~create_offered:(fun () -> Ok ())
+      ~mode_on:(fun () -> failwith "raised")
+      ~create_instances:(fun _ -> Gpu_partition_probe.Create_done)
+      ~vf_enable:(fun () -> Ok ())
+      ~record
+  in
+  match answer with
+  | C.Done ->
+      P.Made
+  | C.Owed _ | C.Failed _ ->
+      Alcotest.fail "the re-read does not show the partition made"
+
+(* Fault: the converge calls the mode command unwrapped, so that its exception
+   leaves the create's run, and the row stays pending with no re-read *)
+let test_a_create_whose_run_raises_has_its_row_settled_by_the_re_read () =
+  let __context = Test_common.make_test_database () in
+  let pgpu = scene ~__context () in
+  ( match
+      create ~__context
+        ~read:(reads [on_card ()])
+        ~hold:holds ~run:run_with_a_raising_mode_command pgpu
+    with
+  | _ ->
+      ()
+  | exception e ->
+      Alcotest.fail ("the run's exception got out: " ^ Printexc.to_string e)
+  ) ;
+  match rows ~__context pgpu with
+  | [row] ->
+      Alcotest.(check string)
+        "the row was settled by the re-read" "present" (state_of ~__context row)
+  | [] | _ :: _ :: _ ->
+      Alcotest.fail "the card does not hold exactly the one row"
+
 let test =
   [
     ( "create inserts a pending manual row"
@@ -944,5 +1011,9 @@ let test =
        once"
     , `Quick
     , test_targeted_makes_a_create_on_a_used_gpu_at_once
+    )
+  ; ( "a create whose run raises has its row settled by the re-read"
+    , `Quick
+    , test_a_create_whose_run_raises_has_its_row_settled_by_the_re_read
     )
   ]

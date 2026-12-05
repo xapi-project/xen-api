@@ -21,31 +21,12 @@ module Reconcile = Xapi_gpu_partition_reconcile
 (* The kept rows whose partitions the division makes again *)
 type restore = Reconcile.kept list
 
-(* The request that a GPU follows: its own, or, when it has none, [enabled]
-   while it holds partition rows, else [disabled] *)
-let resolve ~has_rows = function
-  | `inherited ->
-      if has_rows () then
-        `enabled
-      else
-        `disabled
-  | (`enabled | `disabled | `adopted | `not_checked | `delegated) as own ->
-      own
-
-(* Whether the database holds a partition row of the GPU *)
-let holds_rows ~__context ~pgpu =
-  match Db.PGPU.get_partitions ~__context ~self:pgpu with
-  | [] ->
-      false
-  | _ :: _ ->
-      true
-
 (* Whether the GPU's stored request makes it divided, which is what a call that
    needs a divided GPU asks before it writes anything *)
 let resolves_enabled ~__context ~pgpu =
   match
-    resolve
-      ~has_rows:(fun () -> holds_rows ~__context ~pgpu)
+    Xapi_pgpu.resolve
+      ~has_rows:(fun () -> Xapi_pgpu.holds_rows ~__context ~pgpu)
       (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
   with
   | `enabled ->

@@ -190,10 +190,110 @@ let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host
   |> List.filter (fun (_, pci) -> pci.API.pCI_driver_name = "nvidia")
 
+(* Whether a read's new partitions become rows: only on a GPU that follows
+   [enabled] or [adopted], so that a GPU divided by hand gets no row until its
+   administrator asks for one. Every write that records a card's partitions
+   asks this. A destroy that withholds a partition does not alert: the next
+   read of the card does, once *)
+let new_rows_for ~__context ~self : Xapi_gpu_partition_reconcile.new_rows =
+  let request = Db.PGPU.get_partition_mode_intent ~__context ~self in
+  let has_rows () = Xapi_pgpu.holds_rows ~__context ~pgpu:self in
+  if Xapi_pgpu.turns_on ~value:request ~has_rows then
+    `Record
+  else
+    `Withhold
+
+(* What the alert says to do, by the GPU's own request *)
+let next_step_of ~uuid : API.partition_mode_intent -> string = function
+  | `disabled ->
+      Printf.sprintf
+        "The GPU's request is disabled: its hand-made partitions are not \
+         recorded, and it is taken back to undivided when it is free. To keep \
+         them, set its request to enabled: xe pgpu-param-set uuid=%s \
+         partition-mode-intent=enabled"
+        uuid
+  | `inherited | `enabled | `adopted | `not_checked | `delegated ->
+      Printf.sprintf
+        "To record the hand-made partitions, set the GPU's request to enabled: \
+         xe pgpu-param-set uuid=%s partition-mode-intent=enabled"
+        uuid
+
+(* Sends an alert; tests replace it *)
+let send_alert = ref Xapi_alert.add
+
+(* The request and the partitions that each GPU's last alert told of. A read
+   that withholds the same partitions under the same request sends nothing; a
+   read that withholds none, or another request, forgets what was told. Taken
+   by callers that hold the host's partitioning lock, and by its own mutex *)
+let told : (API.ref_PGPU, API.partition_mode_intent * string list) Hashtbl.t =
+  Hashtbl.create 16
+
+let told_m = Mutex.create ()
+
+let same_as_told ~request ~names = function
+  | Some (told_request, told_names) ->
+      String.equal
+        (API.partition_mode_intent_to_string told_request)
+        (API.partition_mode_intent_to_string request)
+      && List.equal String.equal told_names names
+  | None ->
+      false
+
+let tell_not_recorded ~__context ~self ~request withheld =
+  let names =
+    List.sort String.compare
+      (List.map Xapi_gpu_partition_reconcile.string_of_instance withheld)
+  in
+  let to_tell =
+    Xapi_stdext_threads.Threadext.Mutex.execute told_m (fun () ->
+        match names with
+        | [] ->
+            Hashtbl.remove told self ; false
+        | _ :: _ ->
+            not (same_as_told ~request ~names (Hashtbl.find_opt told self))
+    )
+  in
+  if to_tell then (
+    let uuid = Db.PGPU.get_uuid ~__context ~self in
+    (* There is no alert class for a GPU: the alert is on its host, and the
+       body names the GPU *)
+    let host = Db.PGPU.get_host ~__context ~self in
+    !send_alert ~msg:Api_messages.gpu_partitions_not_recorded ~cls:`Host
+      ~obj_uuid:(Db.Host.get_uuid ~__context ~self:host)
+      ~body:
+        (Printf.sprintf
+           "GPU %s holds partitions that no GPU partition records: %s. %s" uuid
+           (String.concat "; " names)
+           (next_step_of ~uuid request)
+        ) ;
+    (* Remembered only once the alert is sent: a send that failed is tried
+       again at the next read *)
+    Xapi_stdext_threads.Threadext.Mutex.execute told_m (fun () ->
+        Hashtbl.replace told self (request, names)
+    )
+  )
+
 let record_probe ~__context ~self probe =
   Xapi_pgpu.update_partition_mode ~__context ~self
     (Gpu_partition_probe.axes probe) ;
-  try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self probe
+  try
+    let request = Db.PGPU.get_partition_mode_intent ~__context ~self in
+    let new_rows = new_rows_for ~__context ~self in
+    let withheld =
+      match new_rows with
+      | `Record ->
+          []
+      | `Withhold ->
+          Xapi_gpu_partition_reconcile.unrecorded ~__context ~self probe
+    in
+    Xapi_gpu_partition_reconcile.apply_manual ~new_rows ~__context ~self probe ;
+    (* A failed read shows nothing, so it must not clear what was told: the
+       next good read would tell the same partitions again *)
+    match probe with
+    | Gpu_partition_probe.Unreadable _ ->
+        ()
+    | Partitions _ | None_carved _ | Not_applicable ->
+        tell_not_recorded ~__context ~self ~request withheld
   with e ->
     D.log_backtrace e ;
     D.warn "%s: GPU %s: recording its partitions failed: %s" __FUNCTION__

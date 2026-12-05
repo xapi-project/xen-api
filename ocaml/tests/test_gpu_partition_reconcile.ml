@@ -179,7 +179,7 @@ let uuids ~__context ~self =
 let the_rows_name_each_gpu_instance () =
   let __context = Test_common.make_test_database () in
   let self = Test_common.make_pgpu ~__context () in
-  R.apply_manual ~__context ~self
+  R.apply_manual ~new_rows:`Record ~__context ~self
     (divided
        [
          instance ~gi_id:3 0
@@ -195,18 +195,20 @@ let reading_the_same_division_again_keeps_the_rows () =
   let __context = Test_common.make_test_database () in
   let self = Test_common.make_pgpu ~__context () in
   let read = divided [instance 0; instance ~gi_id:2 1] in
-  R.apply_manual ~__context ~self read ;
+  R.apply_manual ~new_rows:`Record ~__context ~self read ;
   let before = uuids ~__context ~self in
-  R.apply_manual ~__context ~self read ;
+  R.apply_manual ~new_rows:`Record ~__context ~self read ;
   Alcotest.(check (list string))
     "the rows' uuids" before (uuids ~__context ~self)
 
 let a_partition_made_again_gives_its_row_the_new_vendor_id () =
   let __context = Test_common.make_test_database () in
   let self = Test_common.make_pgpu ~__context () in
-  R.apply_manual ~__context ~self (divided [instance ~gi_id:3 0]) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self
+    (divided [instance ~gi_id:3 0]) ;
   let before = uuids ~__context ~self in
-  R.apply_manual ~__context ~self (divided [instance ~gi_id:8 0]) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self
+    (divided [instance ~gi_id:8 0]) ;
   Alcotest.(check (pair (list string) rows_testable))
     "the row's uuid; its profile, vendor slot id and placement"
     (before, [(("MIG 1g.24gb", 8L), (0L, 1L))])
@@ -221,7 +223,7 @@ let rows_kept_after read =
       ~placement_start:0L ~placement_size:2L ()
   in
   let before = uuids ~__context ~self in
-  R.apply_manual ~__context ~self read ;
+  R.apply_manual ~new_rows:`Record ~__context ~self read ;
   Alcotest.(check (list string))
     "the rows' uuids" before (uuids ~__context ~self)
 
@@ -236,8 +238,8 @@ let another_gpus_identical_division_gets_its_own_rows () =
   let first = Test_common.make_pgpu ~__context () in
   let self = Test_common.make_pgpu ~__context () in
   let read = divided [instance 0] in
-  R.apply_manual ~__context ~self:first read ;
-  R.apply_manual ~__context ~self read ;
+  R.apply_manual ~new_rows:`Record ~__context ~self:first read ;
+  R.apply_manual ~new_rows:`Record ~__context ~self read ;
   Alcotest.check rows_testable "the second GPU's rows"
     [(("MIG 1g.24gb", 1L), (0L, 1L))]
     (rows ~__context ~self)
@@ -284,35 +286,36 @@ let two_g = instance ~gi_id:7 ~profile_name:"MIG 2g.48gb" ~size:2 0
 let new_row_is_present () =
   let __context = Test_common.make_test_database () in
   let self = Test_common.make_pgpu ~__context () in
-  R.apply_manual ~__context ~self (divided [instance ~gi_id:3 0]) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self
+    (divided [instance ~gi_id:3 0]) ;
   Alcotest.check states_testable "the new row is present and manual"
     [(3L, (`present, `manual))]
     (states ~__context ~self)
 
 let shown_row_stays_present () =
   let __context, self = gpu_with_row `present in
-  R.apply_manual ~__context ~self (divided [two_g]) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self (divided [two_g]) ;
   Alcotest.check states_testable "the shown row"
     [(7L, (`present, `manual))]
     (states ~__context ~self)
 
 let unseen_row_becomes_pending () =
   let __context, self = gpu_with_row `present in
-  R.apply_manual ~__context ~self (None_carved {mode= Enabled}) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self (None_carved {mode= Enabled}) ;
   Alcotest.check states_testable "the row the read did not show"
     [(7L, (`pending, `manual))]
     (states ~__context ~self)
 
 let pending_row_shown_again_becomes_present () =
   let __context, self = gpu_with_row `pending in
-  R.apply_manual ~__context ~self (divided [two_g]) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self (divided [two_g]) ;
   Alcotest.check states_testable "the row shown again"
     [(7L, (`present, `manual))]
     (states ~__context ~self)
 
 let renumbered_row_is_present () =
   let __context, self = gpu_with_row `pending in
-  R.apply_manual ~__context ~self
+  R.apply_manual ~new_rows:`Record ~__context ~self
     (divided [instance ~gi_id:9 ~profile_name:"MIG 2g.48gb" ~size:2 0]) ;
   Alcotest.check states_testable "the renumbered row"
     [(9L, (`present, `manual))]
@@ -320,7 +323,7 @@ let renumbered_row_is_present () =
 
 let unreadable_card_keeps_states () =
   let __context, self = gpu_with_row `pending in
-  R.apply_manual ~__context ~self
+  R.apply_manual ~new_rows:`Record ~__context ~self
     (Unreadable {mode= Some Enabled; reason= Xapi Card_busy}) ;
   Alcotest.check states_testable "the row of the card that could not be read"
     [(7L, (`pending, `manual))]
@@ -328,21 +331,21 @@ let unreadable_card_keeps_states () =
 
 let a_destroying_row_keeps_its_state () =
   let __context, self = gpu_with_row `destroying in
-  R.apply_manual ~__context ~self (divided [two_g]) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self (divided [two_g]) ;
   Alcotest.check states_testable "the row that is being destroyed"
     [(7L, (`destroying, `manual))]
     (states ~__context ~self)
 
 let a_destroying_row_that_is_not_shown_keeps_its_state () =
   let __context, self = gpu_with_row `destroying in
-  R.apply_manual ~__context ~self (None_carved {mode= Enabled}) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self (None_carved {mode= Enabled}) ;
   Alcotest.check states_testable "the row that is being destroyed"
     [(7L, (`destroying, `manual))]
     (states ~__context ~self)
 
 let a_gpu_that_cannot_be_divided_makes_its_rows_pending () =
   let __context, self = gpu_with_row `present in
-  R.apply_manual ~__context ~self Not_applicable ;
+  R.apply_manual ~new_rows:`Record ~__context ~self Not_applicable ;
   Alcotest.check states_testable "the row of the GPU that cannot be divided"
     [(7L, (`pending, `manual))]
     (states ~__context ~self)
@@ -355,9 +358,9 @@ let generation ~__context =
 let quiet_pass_writes_nothing () =
   let __context, self = gpu_with_row `present in
   let read = divided [two_g] in
-  R.apply_manual ~__context ~self read ;
+  R.apply_manual ~new_rows:`Record ~__context ~self read ;
   let before = generation ~__context in
-  R.apply_manual ~__context ~self read ;
+  R.apply_manual ~new_rows:`Record ~__context ~self read ;
   Alcotest.(check int64)
     "the database generation after a second read of the same division" before
     (generation ~__context)
@@ -376,7 +379,8 @@ let profile_ids_testable = Alcotest.(list (pair int64 int64))
 let a_new_row_gets_the_reads_profile_id () =
   let __context = Test_common.make_test_database () in
   let self = Test_common.make_pgpu ~__context () in
-  R.apply_manual ~__context ~self (divided [instance ~gi_id:3 0]) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self
+    (divided [instance ~gi_id:3 0]) ;
   Alcotest.check profile_ids_testable "the new row's profile id"
     [(3L, 47L)]
     (profile_ids ~__context ~self)
@@ -386,7 +390,7 @@ let a_row_without_a_profile_id_gets_it_from_a_good_read () =
   Alcotest.check profile_ids_testable "the row before the read"
     [(7L, -1L)]
     (profile_ids ~__context ~self) ;
-  R.apply_manual ~__context ~self (divided [two_g]) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self (divided [two_g]) ;
   Alcotest.check profile_ids_testable "the row after the read"
     [(7L, 47L)]
     (profile_ids ~__context ~self)
@@ -402,21 +406,21 @@ let gpu_with_profile_id profile_id =
 
 let a_row_whose_profile_id_differs_from_the_read_takes_the_reads () =
   let __context, self = gpu_with_profile_id 12L in
-  R.apply_manual ~__context ~self (divided [two_g]) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self (divided [two_g]) ;
   Alcotest.check profile_ids_testable "the row after a read with another id"
     [(7L, 47L)]
     (profile_ids ~__context ~self)
 
 let a_row_whose_profile_id_equals_the_reads_keeps_it () =
   let __context, self = gpu_with_profile_id 47L in
-  R.apply_manual ~__context ~self (divided [two_g]) ;
+  R.apply_manual ~new_rows:`Record ~__context ~self (divided [two_g]) ;
   Alcotest.check profile_ids_testable "the row after a read of the same id"
     [(7L, 47L)]
     (profile_ids ~__context ~self)
 
 let a_negative_profile_id_in_a_read_is_never_written () =
   let __context, self = gpu_with_profile_id 12L in
-  R.apply_manual ~__context ~self
+  R.apply_manual ~new_rows:`Record ~__context ~self
     (divided
        [
          instance ~gi_id:7 ~profile_id:(-5) ~profile_name:"MIG 2g.48gb" ~size:2 0
@@ -429,7 +433,7 @@ let a_negative_profile_id_in_a_read_is_never_written () =
 let a_new_row_from_a_negative_profile_id_has_none () =
   let __context = Test_common.make_test_database () in
   let self = Test_common.make_pgpu ~__context () in
-  R.apply_manual ~__context ~self
+  R.apply_manual ~new_rows:`Record ~__context ~self
     (divided [instance ~gi_id:3 ~profile_id:(-5) 0]) ;
   Alcotest.check profile_ids_testable "the new row's profile id"
     [(3L, -1L)]

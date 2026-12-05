@@ -16,19 +16,9 @@
     effects are arguments, so that the caller chooses the locks they run under
     and tests stand in for the helper. *)
 
-val resolve :
-     has_rows:(unit -> bool)
-  -> API.partition_mode_intent
-  -> [> `enabled | `disabled | `adopted | `not_checked | `delegated]
-(** The request that a GPU follows: its own, or, when it has none ([`inherited]),
-    [`enabled] while it holds partition rows, else [`disabled] *)
-
-val holds_rows : __context:Context.t -> pgpu:API.ref_PGPU -> bool
-(** Whether the database holds a partition row of the GPU, in any state *)
-
 val resolves_enabled : __context:Context.t -> pgpu:API.ref_PGPU -> bool
 (** Whether the GPU's stored request, once [`inherited] is resolved by
-    {!holds_rows}, is [`enabled]: the GPU is to be divided *)
+    {!Xapi_pgpu.holds_rows}, is [`enabled]: the GPU is to be divided *)
 
 (** Why a step must not run now *)
 module Gate : sig
