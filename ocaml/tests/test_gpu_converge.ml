@@ -1068,6 +1068,67 @@ let scan =
       the_scan_waits_for_a_busy_hold_no_longer_than_its_time_left
   ]
 
+(* The host's run of the request already stored on a card, which a move of the
+   card to a group asks for *)
+let reapplied ?(hold = Xapi_host.with_gpu_partitioning_hold) ~__context ~host
+    pgpu =
+  Xapi_host.reapply_partition_mode_intent_within ~hold ~__context ~host ~pgpu
+
+(* Planted fault: drop the cards_bound_to_nvidia test of
+   reapply_partition_mode_intent_within, so that the card is run, and its count
+   of requests goes up *)
+let the_hosts_run_skips_a_card_not_bound_to_the_nvidia_driver () =
+  let __context, host = scan_setup () in
+  let pgpu =
+    card ~__context ~host ~driver_name:"vfio-pci" ~pci_id:"0000:01:00.0" ()
+  in
+  reapplied ~__context ~host pgpu ;
+  Alcotest.(check int64)
+    "requested" 0L
+    (Db.PGPU.get_partition_requested ~__context ~self:pgpu)
+
+(* Planted fault: in reapply_partition_mode_intent_within, call
+   store_partition_mode_intent with the value enabled instead of
+   request_partition_run, so that the stored request changes *)
+let the_hosts_run_requests_the_stored_request_again_and_writes_no_request () =
+  let __context, host = scan_setup () in
+  let pgpu = card ~__context ~host ~pci_id:"0000:01:00.0" () in
+  reapplied ~__context ~host pgpu ;
+  Alcotest.(check (pair string int64))
+    "request kept, requested one more" ("inherited", 1L)
+    ( API.partition_mode_intent_to_string
+        (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+    , Db.PGPU.get_partition_requested ~__context ~self:pgpu
+    )
+
+(* Planted fault: in answer_hold, answer unit for a hold that was not taken *)
+let a_busy_host_answers_other_operation_in_progress_for_the_card () =
+  let __context, host = scan_setup () in
+  let pgpu = card ~__context ~host ~pci_id:"0000:01:00.0" () in
+  match reapplied ~hold:(fun _ -> `Busy) ~__context ~host pgpu with
+  | () ->
+      Alcotest.fail "the busy hold answered success"
+  | exception Api_errors.Server_error (code, args) ->
+      Alcotest.(check (pair string (list string)))
+        "busy for the card"
+        (Api_errors.other_operation_in_progress, ["PGPU"; Ref.string_of pgpu])
+        (code, List.filteri (fun i _ -> i < 2) args)
+
+let host_reapply =
+  [
+    Alcotest.test_case
+      "the host's run skips a card not bound to the nvidia driver" `Quick
+      the_hosts_run_skips_a_card_not_bound_to_the_nvidia_driver
+  ; Alcotest.test_case
+      "the host's run requests the card's stored request again and writes no \
+       request"
+      `Quick
+      the_hosts_run_requests_the_stored_request_again_and_writes_no_request
+  ; Alcotest.test_case
+      "a busy host answers OTHER_OPERATION_IN_PROGRESS for the card" `Quick
+      a_busy_host_answers_other_operation_in_progress_for_the_card
+  ]
+
 let test =
   converges
   @ restoring
@@ -1081,3 +1142,4 @@ let test =
   @ host_disabled
   @ host_wakes
   @ scan
+  @ host_reapply

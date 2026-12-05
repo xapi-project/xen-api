@@ -99,7 +99,39 @@ val set_enabled_VGPU_types :
 
 val set_GPU_group :
   __context:Context.t -> self:API.ref_PGPU -> value:API.ref_GPU_group -> unit
-(** Move the PGPU to a new GPU group. *)
+(** Move the PGPU to a new GPU group. Where GPU partitioning is wanted, it then
+    asks the PGPU's host to run the request stored on the PGPU, outside the
+    mutex of the move, and what that run raises is the call's answer: the PGPU
+    is in its new group in every case. Nothing is run for a PGPU that had no
+    group, while the pool is being updated, without the GPU feature, for a PGPU
+    that cannot be divided, or when its host is not live. A move to the PGPU's
+    own group runs it too. *)
+
+(** Why a move of a GPU to a group runs nothing on the GPU's host *)
+type move_skip =
+  | Partitioning_off
+  | New_card
+  | Pool_updating
+  | Restricted
+  | Not_divisible
+  | Host_not_live
+
+type move_run = Run | Skip of move_skip
+
+(** What {!decide_move_run} reads, each read taken only when the ones before it
+    did not decide *)
+type move_reads = {
+    partitioning_enabled: unit -> bool
+  ; had_a_group: unit -> bool
+  ; pool_updating: unit -> bool
+  ; gpu_feature: unit -> bool
+  ; divisible: unit -> bool
+  ; host_live: unit -> bool
+}
+
+val decide_move_run : move_reads -> move_run
+(** Whether a move runs the GPU's stored request on its host: the first read,
+    in the order of the fields, that says it must not decides which {!Skip} *)
 
 (* Return the number of VGPUs of the specified type for which capacity
  * remains on the PGPU. *)

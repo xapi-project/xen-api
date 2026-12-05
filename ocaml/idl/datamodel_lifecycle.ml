@@ -445,6 +445,8 @@ let prototyped_of_message = function
       Some "24.0.0"
   | "host", "apply_partition_mode_intent" ->
       Some "26.24.0-next"
+  | "host", "reapply_partition_mode_intent" ->
+      Some "26.24.0-next"
   | "host", "apply_gpu_partitioning" ->
       Some "26.24.0-next"
   | "VM", "sysprep" ->

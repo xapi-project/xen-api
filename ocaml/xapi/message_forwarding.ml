@@ -4180,6 +4180,14 @@ functor
         in
         do_op_on ~local_fn ~__context ~host ~remote_fn
 
+      let reapply_partition_mode_intent ~__context ~host ~pgpu =
+        info "Host.reapply_partition_mode_intent: host = '%s' pgpu = '%s'"
+          (host_uuid ~__context host)
+          (pgpu_uuid ~__context pgpu) ;
+        let local_fn = Local.Host.reapply_partition_mode_intent ~host ~pgpu in
+        let remote_fn = Client.Host.reapply_partition_mode_intent ~host ~pgpu in
+        do_op_on ~local_fn ~__context ~host ~remote_fn
+
       let mxgpu_vf_setup ~__context ~host =
         info "Host.mxgpu_vf_setup: host = '%s'" (host_uuid ~__context host) ;
         let local_fn = Local.Host.mxgpu_vf_setup ~host in

@@ -764,6 +764,25 @@ val with_gpu_partitioning_hold : (held -> unit) -> [`Ran | `Busy]
     evaluation keeps the lock for longer than 30 s (a provisional value), [f]
     does not run and the answer is [`Busy]. *)
 
+val reapply_partition_mode_intent :
+  __context:Context.t -> host:API.ref_host -> pgpu:API.ref_PGPU -> unit
+(** Runs again the request that is stored on one of the host's GPUs, as a new
+    request would, but stores nothing and reads no fence: it adds one to the
+    GPU's count of requests, and carries the stored request out. Raises
+    OTHER_OPERATION_IN_PROGRESS for the GPU if an evaluation keeps the lock for
+    more than the bound of {!with_gpu_partitioning_hold}, and the error of the
+    run when it fails. A GPU that the host does not bind to the nvidia driver
+    runs nothing. *)
+
+val reapply_partition_mode_intent_within :
+     hold:((held -> unit) -> [`Ran | `Busy])
+  -> __context:Context.t
+  -> host:API.ref_host
+  -> pgpu:API.ref_PGPU
+  -> unit
+(** {!reapply_partition_mode_intent} with the hold given: [hold] stands in for
+    {!with_gpu_partitioning_hold} *)
+
 val scan_cards :
      __context:Context.t
   -> host:API.ref_host

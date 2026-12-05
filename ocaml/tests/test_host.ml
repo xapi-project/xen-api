@@ -1450,6 +1450,20 @@ let a_request_with_nothing_to_apply_is_not_owed () =
   Alcotest.(check int64) "and stays" 2L (applied ~__context pgpu) ;
   Alcotest.(check int) "no evaluation asked a retry" 0 !retries
 
+(* Planted fault: the reapply passes [~nothing:ignore] in place of marking the
+   request applied, so the request it just counted stays owed *)
+let a_reapplied_request_with_nothing_to_apply_is_not_owed () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~intent:`adopted () in
+  Xapi_host.reapply_partition_mode_intent ~__context
+    ~host:(Helpers.get_localhost ~__context)
+    ~pgpu ;
+  Alcotest.(check (pair int64 int64))
+    "requested, applied" (3L, 3L)
+    ( Db.PGPU.get_partition_requested ~__context ~self:pgpu
+    , applied ~__context pgpu
+    )
+
 (* Planted fault: the loop stops at the first card that raises; the card met
    second is then not applied. Whichever card is met first raises *)
 let one_cards_exception_does_not_stop_the_next_card () =
@@ -1583,6 +1597,9 @@ let owed_request_tests =
       )
     ; ( "a request with nothing to apply is not owed"
       , a_request_with_nothing_to_apply_is_not_owed
+      )
+    ; ( "a reapplied request with nothing to apply is not owed"
+      , a_reapplied_request_with_nothing_to_apply_is_not_owed
       )
     ; ( "one card's exception does not stop the next card"
       , one_cards_exception_does_not_stop_the_next_card
