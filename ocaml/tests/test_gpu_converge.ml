@@ -1030,6 +1030,98 @@ let every_card_runs_before_the_scan_raises_the_first_failure () =
     ~params:[Ref.string_of first]
     answer
 
+(* Planted fault: the host's version check in [converge_by_intent] is deleted *)
+let a_scan_on_a_host_behind_the_newest_version_runs_no_step () =
+  let __context, host = scan_setup () in
+  Db.Pool.set_gpu_partitioning ~__context
+    ~self:(Helpers.get_pool ~__context)
+    ~value:`enabled ;
+  let other = Test_common.make_host ~__context () in
+  List.iter
+    (fun self ->
+      Test_common.set_host_version ~__context ~host:self
+        ~key:Xapi_globs._platform_version "1.0.0" ;
+      Test_common.set_host_version ~__context ~host:self
+        ~key:Xapi_globs._xapi_version "1.0"
+    )
+    [host; other] ;
+  Test_common.set_host_version ~__context ~host:other
+    ~key:Xapi_globs._xapi_version "99.0" ;
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  let turned_off = ref [] in
+  let converged, answer = scan_cards ~turned_off ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.check refs "turned off" [] !turned_off ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+let partition_refusal pgpu =
+  Api_errors.(
+    Server_error
+      (gpu_partition_request_refused, [Ref.string_of pgpu; "reason"; "message"])
+  )
+
+let two_failing_cards ~__context ~host failure =
+  List.iter
+    (fun pci_id ->
+      let (_ : API.ref_PGPU) = card ~__context ~host ~rows:true ~pci_id () in
+      ()
+    )
+    ["0000:01:00.0"; "0000:02:00.0"] ;
+  scan_cards ~__context ~host (fun pgpu -> raise (failure pgpu))
+
+(* Planted fault: the first failure is always given the other cards' names *)
+let a_scan_with_one_failed_card_answers_its_own_error_unchanged () =
+  let __context, host = scan_setup () in
+  let pgpu = card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" () in
+  let _, answer =
+    scan_cards ~__context ~host (fun pgpu -> raise (partition_refusal pgpu))
+  in
+  check_server_error "the card run's error"
+    ~code:Api_errors.gpu_partition_request_refused
+    ~params:[Ref.string_of pgpu; "reason"; "message"]
+    answer
+
+(* Planted fault: the others are not named *)
+let a_scan_with_several_failed_cards_names_the_others_in_its_message () =
+  let __context, host = scan_setup () in
+  let converged, answer =
+    two_failing_cards ~__context ~host partition_refusal
+  in
+  match converged with
+  | [first; second] ->
+      check_server_error "the first failure, naming the other"
+        ~code:Api_errors.gpu_partition_request_refused
+        ~params:
+          [
+            Ref.string_of first
+          ; "reason"
+          ; Printf.sprintf
+              "message; 1 other GPU also failed: %s (see the host log)"
+              (Db.PGPU.get_uuid ~__context ~self:second)
+          ]
+        answer
+  | _ ->
+      Alcotest.fail "both cards must run"
+
+(* Planted fault: the names are added to every error *)
+let a_scans_failure_that_is_not_a_gpu_partition_error_is_raised_unchanged () =
+  let __context, host = scan_setup () in
+  let converged, answer =
+    two_failing_cards ~__context ~host (fun pgpu ->
+        Api_errors.(Server_error (internal_error, [Ref.string_of pgpu]))
+    )
+  in
+  match converged with
+  | first :: _ ->
+      check_server_error "the first failure, unchanged"
+        ~code:Api_errors.internal_error
+        ~params:[Ref.string_of first]
+        answer
+  | [] ->
+      Alcotest.fail "no card ran"
+
 let the_scan_answers_other_operation_in_progress_naming_the_host_when_the_hold_stays_busy
     () =
   let __context, host = scan_setup () in
@@ -1106,6 +1198,18 @@ let scan =
   ; Alcotest.test_case
       "every card runs before the scan raises the first failure" `Quick
       every_card_runs_before_the_scan_raises_the_first_failure
+  ; Alcotest.test_case "a scan on a host behind the newest version runs no step"
+      `Quick a_scan_on_a_host_behind_the_newest_version_runs_no_step
+  ; Alcotest.test_case
+      "a scan with one failed card answers its own error unchanged" `Quick
+      a_scan_with_one_failed_card_answers_its_own_error_unchanged
+  ; Alcotest.test_case
+      "a scan with several failed cards names the others in its message" `Quick
+      a_scan_with_several_failed_cards_names_the_others_in_its_message
+  ; Alcotest.test_case
+      "a scan's failure that is not a GPU-partition error is raised unchanged"
+      `Quick
+      a_scans_failure_that_is_not_a_gpu_partition_error_is_raised_unchanged
   ; Alcotest.test_case
       "the scan answers OTHER_OPERATION_IN_PROGRESS naming the host when the \
        hold stays busy"

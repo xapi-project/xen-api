@@ -322,3 +322,7 @@ val sync_held_back : __context:Context.t -> host:API.ref_host -> bool
 (** Whether the pool's GPU partitioning setting is enabled and [host] is behind
     the pool's newest version, so that its GPU sync must not run. Production
     code calls {!sync_gpus} and {!scan} *)
+
+val pool_is_updating : __context:Context.t -> bool
+(** Whether the pool is being updated or upgraded, or its hosts' versions
+    differ *)

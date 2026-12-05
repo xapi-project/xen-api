@@ -284,6 +284,17 @@ type owed =
   | Driver_too_old of string
       (** the host's driver is below the floor, and the card is as it was,
           except for a VF or mode step that ran first *)
+  | Host_behind
+      (** the host's versions are behind the pool's newest: nothing was read and
+          no step ran, and the host's start at the newest version requests every
+          card again. It answers first, so that a host held back at its start
+          and one that fell behind later are owed alike, and never reach the
+          refusal of a helper call *)
+  | Update_running
+      (** a pool update is running and the request takes the card back to
+          undivided: nothing was read and no step ran, and the card is tried
+          again every minute until the update ends. It asks no retry of the
+          count, so the attempt cap never holds it *)
 
 type failure =
   | Not_read of string
@@ -561,6 +572,12 @@ let describe_owed = function
             " (" ^ version ^ ")"
         )
         Probe.driver_floor_text
+  | Host_behind ->
+      "this host is behind the pool's newest version; its GPUs converge at its \
+       start at the newest version"
+  | Update_running ->
+      "a pool update is running; the GPU is taken back to undivided once it \
+       ends"
 
 (* The error that the setter's call answers, once the pair and the mode are
    written. [Xapi_gpu_partition.create] answers it as well, after a run for
@@ -704,8 +721,15 @@ let record_answer ~__context ~pgpu ~retry = function
         ~value:(Db.PGPU.get_partition_requested ~__context ~self:pgpu)
   | Owed (Reset_needed _) ->
       Db.PGPU.set_partition_mode ~__context ~self:pgpu ~value:`enable_on_reboot
-  | Owed (Occupied | Gate_closed _ | Driver_too_old _ | Reset_needed_off _) ->
+  | Owed
+      ( Occupied
+      | Gate_closed _
+      | Driver_too_old _
+      | Reset_needed_off _
+      | Host_behind ) ->
       ()
+  | Owed Update_running ->
+      retry ()
   | Failed (Incomplete {read= false; _}) ->
       Xapi_pgpu.set_possibly_enabled_or ~__context ~otherwise:`possibly_enabled
         pgpu ;
