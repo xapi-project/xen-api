@@ -132,10 +132,8 @@ let refuse_value ~value reason =
    is built for are accepted *)
 let assert_partition_mode_intent_accepted ~value =
   match value with
-  | `enabled | `disabled | `inherited ->
+  | `enabled | `disabled | `inherited | `adopted ->
       ()
-  | `adopted ->
-      refuse_value ~value "this release does not adopt a GPU yet"
   | `not_checked | `delegated ->
       refuse_value ~value "no call sets it"
 
