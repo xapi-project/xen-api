@@ -16,7 +16,8 @@ let create ~__context ~name_label ~name_description ~other_config =
   let group = Ref.make () in
   let uuid = Uuidx.to_string (Uuidx.make ()) in
   Db.GPU_group.create ~__context ~ref:group ~uuid ~name_label ~name_description
-    ~gPU_types:[] ~other_config ~allocation_algorithm:`depth_first ;
+    ~gPU_types:[] ~other_config ~allocation_algorithm:`depth_first
+    ~partition_mode_intent:`inherited ;
   group
 
 let destroy ~__context ~self =
@@ -184,3 +185,15 @@ let get_remaining_capacity ~__context ~self ~vgpu_type =
       0L
   | Ok capacity ->
       capacity
+
+let set_partition_mode_intent ~__context ~self ~value =
+  Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled ~__context ;
+  ( match value with
+  | `enabled | `disabled ->
+      Xapi_partition_mode_intent.refuse_value ~value "not yet on a GPU group"
+  | `inherited | `adopted | `not_checked | `delegated ->
+      (* refused with the reasons that a GPU's own request is refused with;
+         [`inherited] is accepted *)
+      Xapi_partition_mode_intent.assert_partition_mode_intent_accepted ~value
+  ) ;
+  Db.GPU_group.set_partition_mode_intent ~__context ~self ~value

@@ -97,6 +97,75 @@ let recompute_after_a_writer ~update ~set ~get () =
   Alcotest.(check (slist (Alcotest_comparators.ref ()) Ref.compare))
     "the group's list" [a; b] (get ~__context ~self)
 
+(* The group setter *)
+
+let intent_name group = API.partition_mode_intent_to_string group
+
+let stored_intent ~__context ~self =
+  intent_name (Db.GPU_group.get_partition_mode_intent ~__context ~self)
+
+let value_not_supported value reason =
+  Api_errors.(
+    Server_error
+      (value_not_supported, ["partition_mode_intent"; intent_name value; reason])
+  )
+
+(* Planted fault: the setter does not store *)
+let the_group_setter_stores_inherited () =
+  let __context = Test_common.make_test_database () in
+  let self =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`disabled ()
+  in
+  Xapi_gpu_group.set_partition_mode_intent ~__context ~self ~value:`inherited ;
+  Alcotest.(check string)
+    "the stored request" "inherited"
+    (stored_intent ~__context ~self)
+
+(* Planted fault: the arm for [`adopted] stores it, or keeps another reason *)
+let the_group_setter_refuses_adopted () =
+  let __context = Test_common.make_test_database () in
+  let self = Test_common.make_gpu_group ~__context () in
+  Alcotest.check_raises "adopted is refused"
+    (value_not_supported `adopted "this release does not adopt a GPU yet")
+    (fun () ->
+      Xapi_gpu_group.set_partition_mode_intent ~__context ~self ~value:`adopted
+  ) ;
+  Alcotest.(check string)
+    "nothing stored" "inherited"
+    (stored_intent ~__context ~self)
+
+(* Planted fault: the arm for [`enabled], [`disabled], [`not_checked] or
+   [`delegated] stores it, or keeps another reason *)
+let the_group_setter_refuses reason value () =
+  let __context = Test_common.make_test_database () in
+  let self = Test_common.make_gpu_group ~__context () in
+  Alcotest.check_raises "refused" (value_not_supported value reason) (fun () ->
+      Xapi_gpu_group.set_partition_mode_intent ~__context ~self ~value
+  ) ;
+  Alcotest.(check string)
+    "nothing stored" "inherited"
+    (stored_intent ~__context ~self)
+
+(* Planted fault: the setter stores before it asks whether a pool update is in
+   progress *)
+let the_group_setter_is_refused_during_an_update_before_storing () =
+  let __context = Test_common.make_test_database () in
+  let self =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`disabled ()
+  in
+  Db.Pool.add_to_other_config ~__context
+    ~self:(Helpers.get_pool ~__context)
+    ~key:Xapi_globs.rolling_upgrade_in_progress ~value:"true" ;
+  Alcotest.check_raises "refused during an update"
+    Api_errors.(Server_error (not_supported_during_upgrade, []))
+    (fun () ->
+      Xapi_gpu_group.set_partition_mode_intent ~__context ~self
+        ~value:`inherited
+    ) ;
+  Alcotest.(check string)
+    "the stored request is the one before" "disabled"
+    (stored_intent ~__context ~self)
+
 let test =
   [
     ("test_supported_enabled_types", `Quick, test_supported_enabled_types)
@@ -112,5 +181,33 @@ let test =
         ~update:Xapi_gpu_group.update_supported_VGPU_types
         ~set:Db.PGPU.set_supported_VGPU_types
         ~get:Db.GPU_group.get_supported_VGPU_types
+    )
+  ; ( "the group setter stores inherited on a GPU group"
+    , `Quick
+    , the_group_setter_stores_inherited
+    )
+  ; ( "the group setter refuses adopted, saying adoption is not in this release"
+    , `Quick
+    , the_group_setter_refuses_adopted
+    )
+  ; ( "the group setter refuses not_checked"
+    , `Quick
+    , the_group_setter_refuses "no call sets it" `not_checked
+    )
+  ; ( "the group setter refuses delegated"
+    , `Quick
+    , the_group_setter_refuses "no call sets it" `delegated
+    )
+  ; ( "the group setter refuses enabled, saying it is not yet on a GPU group"
+    , `Quick
+    , the_group_setter_refuses "not yet on a GPU group" `enabled
+    )
+  ; ( "the group setter refuses disabled, saying it is not yet on a GPU group"
+    , `Quick
+    , the_group_setter_refuses "not yet on a GPU group" `disabled
+    )
+  ; ( "the group setter is refused during an update before storing"
+    , `Quick
+    , the_group_setter_is_refused_during_an_update_before_storing
     )
   ]

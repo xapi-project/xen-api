@@ -4673,6 +4673,17 @@ let gpu_group_record rpc session_id gpu_group =
               ~value:(Record_util.allocation_algorithm_of_string ty)
           )
           ()
+      ; make_field ~name:"partition-mode-intent"
+          ~get:(fun () ->
+            Record_util.partition_mode_intent_to_string
+              (x ()).API.gPU_group_partition_mode_intent
+          )
+          ~set:(fun v ->
+            Client.GPU_group.set_partition_mode_intent ~rpc ~session_id
+              ~self:gpu_group
+              ~value:(Record_util.partition_mode_intent_of_string v)
+          )
+          ()
       ]
   }
 

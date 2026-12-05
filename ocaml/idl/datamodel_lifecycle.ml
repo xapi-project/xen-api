@@ -173,6 +173,8 @@ let prototyped_of_field = function
       Some "26.24.0-next"
   | "PGPU", "partition_requested" ->
       Some "26.24.0-next"
+  | "GPU_group", "partition_mode_intent" ->
+      Some "26.24.0-next"
   | "PGPU", "partition_mode_intent" ->
       Some "26.24.0-next"
   | "PGPU", "partition_mode" ->
@@ -369,6 +371,8 @@ let prototyped_of_message = function
       Some "25.7.0"
   | "Repository", "introduce_bundle" ->
       Some "24.23.0"
+  | "GPU_group", "set_partition_mode_intent" ->
+      Some "26.24.0-next"
   | "PGPU", "set_partition_mode_intent" ->
       Some "26.24.0-next"
   | "PGPU", "scan" ->

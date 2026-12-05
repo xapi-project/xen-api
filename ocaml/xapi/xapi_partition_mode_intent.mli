@@ -37,20 +37,34 @@ val assert_gpu_partitioning_can_be_turned_on : __context:Context.t -> unit
 
 val resolve :
      has_rows:(unit -> bool)
+  -> group:(unit -> API.partition_mode_intent)
   -> API.partition_mode_intent
   -> [> `enabled | `disabled | `adopted | `not_checked | `delegated]
 (** The request that a GPU follows: its own, or, when it has none
-    ([`inherited]), [`enabled] while it holds partition rows, else
-    [`disabled] *)
+    ([`inherited]), its group's, which [group] reads and which is read only
+    then. A GPU that holds partition rows follows [`enabled] when its group
+    asks nothing or adopts; a group's own request reaches the GPUs that follow
+    it even when they hold rows *)
+
+val group_request :
+  __context:Context.t -> self:API.ref_PGPU -> API.partition_mode_intent
+(** What the GPU's group asks of the GPUs that follow it; a GPU with no group
+    follows no request ([`inherited]) *)
 
 val holds_rows : __context:Context.t -> pgpu:API.ref_PGPU -> bool
 (** Whether the database holds a partition row of the GPU, in any state *)
 
 val turns_on :
-  value:API.partition_mode_intent -> has_rows:(unit -> bool) -> bool
+     value:API.partition_mode_intent
+  -> has_rows:(unit -> bool)
+  -> group:(unit -> API.partition_mode_intent)
+  -> bool
 (** Whether storing [value] on a GPU would make it follow [`enabled] or
     [`adopted], once {!resolve} has given [`inherited] its meaning: the checks
     for turning GPU partitioning on apply to such a request and to no other *)
+
+val refuse_value : value:API.partition_mode_intent -> string -> 'a
+(** Raises VALUE_NOT_SUPPORTED for [value], with the reason *)
 
 val assert_partition_mode_intent_accepted :
   value:API.partition_mode_intent -> unit

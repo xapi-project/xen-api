@@ -484,9 +484,10 @@ let make_pgpu ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
 
 let make_gpu_group ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
     ?(name_label = "") ?(name_description = "") ?(gPU_types = [])
-    ?(other_config = []) ?(allocation_algorithm = `depth_first) () =
+    ?(other_config = []) ?(allocation_algorithm = `depth_first)
+    ?(partition_mode_intent = `inherited) () =
   Db.GPU_group.create ~__context ~ref ~uuid ~name_label ~name_description
-    ~gPU_types ~other_config ~allocation_algorithm ;
+    ~gPU_types ~other_config ~allocation_algorithm ~partition_mode_intent ;
   ref
 
 let make_vgpu ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())

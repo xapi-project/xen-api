@@ -403,7 +403,8 @@ let assert_request_may_be_stored ~__context ~self ~value =
   let has_rows () =
     Xapi_partition_mode_intent.holds_rows ~__context ~pgpu:self
   in
-  if Xapi_partition_mode_intent.turns_on ~value ~has_rows then (
+  let group () = Xapi_partition_mode_intent.group_request ~__context ~self in
+  if Xapi_partition_mode_intent.turns_on ~value ~has_rows ~group then (
     Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_turned_on
       ~__context ;
     assert_card_can_be_divided ~__context ~self

@@ -200,7 +200,8 @@ let new_rows_for ~__context ~self : Xapi_gpu_partition_reconcile.new_rows =
   let has_rows () =
     Xapi_partition_mode_intent.holds_rows ~__context ~pgpu:self
   in
-  if Xapi_partition_mode_intent.turns_on ~value:request ~has_rows then
+  let group () = Xapi_partition_mode_intent.group_request ~__context ~self in
+  if Xapi_partition_mode_intent.turns_on ~value:request ~has_rows ~group then
     `Record
   else
     `Withhold

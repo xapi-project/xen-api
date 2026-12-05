@@ -513,12 +513,77 @@ let gates =
       "the GPU is not bound to the nvidia driver"
   ]
 
-let resolve_case name ~has_rows value expected =
+let resolve_case name ?(group = `inherited) ~has_rows value expected =
   Alcotest.test_case name `Quick @@ fun () ->
   Alcotest.(check string)
     "resolved" expected
     (API.partition_mode_intent_to_string
-       (Xapi_partition_mode_intent.resolve ~has_rows:(fun () -> has_rows) value)
+       (Xapi_partition_mode_intent.resolve
+          ~has_rows:(fun () -> has_rows)
+          ~group:(fun () -> group)
+          value
+       )
+    )
+
+(* Planted fault: [resolve] ignores the group, so that [`inherited] gives
+   [`enabled] with rows and [`disabled] without *)
+let following_the_group group ~has_rows expected =
+  let name =
+    Printf.sprintf "an inherited GPU %s follows its group's request: %s"
+      ( if has_rows then
+          "with rows"
+        else
+          "with no rows"
+      )
+      (API.partition_mode_intent_to_string group)
+  in
+  resolve_case name ~group ~has_rows `inherited expected
+
+(* Planted fault: [resolve] reads the group before the GPU's own request *)
+let own_wins_case own group ~has_rows expected =
+  let name =
+    Printf.sprintf "a GPU's own request %s wins over its group's %s"
+      (API.partition_mode_intent_to_string own)
+      (API.partition_mode_intent_to_string group)
+  in
+  resolve_case name ~group ~has_rows own expected
+
+(* Planted fault: [resolve] reads the group for every request *)
+let the_group_is_read_only_for_an_inherited_request () =
+  let read = ref 0 in
+  let group () = incr read ; `enabled in
+  [`enabled; `disabled; `adopted; `not_checked; `delegated]
+  |> List.iter (fun value ->
+      ignore
+        (Xapi_partition_mode_intent.resolve
+           ~has_rows:(fun () -> false)
+           ~group value
+        )
+  ) ;
+  Alcotest.(check int) "times the group was read" 0 !read
+
+(* Planted fault: the caller leaves out the group, reading it as
+   [`inherited] *)
+let resolves_enabled_follows_the_gpus_group () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`enabled ()
+  in
+  let pgpu = Test_common.make_pgpu ~__context ~host ~gPU_group:group () in
+  Alcotest.(check bool)
+    "an inherited GPU in an enabled group is divided" true
+    (C.resolves_enabled ~__context ~pgpu)
+
+(* Planted fault: [group_request] reads the group of a GPU that has none *)
+let a_gpu_with_no_group_reads_inherited () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pgpu = Test_common.make_pgpu ~__context ~host () in
+  Alcotest.(check string)
+    "the request of the group of a GPU that has none" "inherited"
+    (API.partition_mode_intent_to_string
+       (Xapi_partition_mode_intent.group_request ~__context ~self:pgpu)
     )
 
 let resolves =
@@ -529,6 +594,29 @@ let resolves =
       ~has_rows:true `inherited "enabled"
   ; resolve_case "an inherited value with no rows resolves to disabled"
       ~has_rows:false `inherited "disabled"
+  ; following_the_group `enabled ~has_rows:false "enabled"
+  ; following_the_group `disabled ~has_rows:false "disabled"
+  ; following_the_group `not_checked ~has_rows:false "not_checked"
+  ; following_the_group `delegated ~has_rows:false "delegated"
+  ; following_the_group `adopted ~has_rows:false "adopted"
+  ; following_the_group `inherited ~has_rows:false "disabled"
+  ; following_the_group `enabled ~has_rows:true "enabled"
+  ; following_the_group `disabled ~has_rows:true "disabled"
+  ; following_the_group `not_checked ~has_rows:true "not_checked"
+  ; following_the_group `delegated ~has_rows:true "delegated"
+  ; following_the_group `adopted ~has_rows:true "enabled"
+  ; resolve_case
+      "an inherited GPU with rows in an inherited group stays enabled"
+      ~group:`inherited ~has_rows:true `inherited "enabled"
+  ; own_wins_case `disabled `enabled ~has_rows:true "disabled"
+  ; own_wins_case `enabled `disabled ~has_rows:false "enabled"
+  ; own_wins_case `adopted `enabled ~has_rows:false "adopted"
+  ; Alcotest.test_case "the group is read only for an inherited request" `Quick
+      the_group_is_read_only_for_an_inherited_request
+  ; Alcotest.test_case "resolves_enabled follows the GPU's group" `Quick
+      resolves_enabled_follows_the_gpus_group
+  ; Alcotest.test_case "a GPU with no group reads an inherited group request"
+      `Quick a_gpu_with_no_group_reads_inherited
   ]
 
 (* The host's call: the fence, then the store, under the hold *)
