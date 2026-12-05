@@ -1293,6 +1293,25 @@ let report result : Write_wire.Write.report =
     result= Known result
   ; partition= Value {profile_id= 47; placement= {start= 0; size= 1}}
   ; mig_mode= None
+  ; created= None
+  }
+
+(* The report of the create command: the instances it made *)
+let created_report : Write_wire.Write.report =
+  {
+    result= Known Created
+  ; partition= Null
+  ; mig_mode= None
+  ; created=
+      Some
+        [
+          {
+            profile_id= 47
+          ; placement= {start= 0; size= 1}
+          ; gi_id= 3
+          ; ci_id= Value 0
+          }
+        ]
   }
 
 (* The report of the mode command: the mode after it *)
@@ -1301,6 +1320,7 @@ let mode_report result current pending : Write_wire.Write.report =
     result= Known result
   ; partition= Null
   ; mig_mode= Some (mig_mode current pending)
+  ; created= None
   }
 
 let mode_run ?exit ?error ?report () =
@@ -1312,6 +1332,15 @@ let mode_run ?exit ?error ?report () =
 let destroy_run ?exit ?error ?report () =
   ran ?exit
     (written_by Write_wire.Write.typ_of_reply (write_reply ?error ?report ()))
+
+let create_run ?exit ?error ?report () =
+  ran ?exit
+    (written_by Write_wire.Write.typ_of_reply
+       {
+         (write_reply ?error ?report ()) with
+         command= ["mig"; "--create-instances"]
+       }
+    )
 
 let refusal_name = function Ok () -> "ok" | Error r -> refusal_reason r
 
@@ -1346,6 +1375,38 @@ let decodes_destroy name run expected =
   Alcotest.(check string)
     "outcome" expected
     (destroy_outcome_name (decode_destroy run))
+
+let create_outcome_name = function
+  | Ok Create_done ->
+      "created"
+  | Ok (Create_refused r) ->
+      "refused " ^ refusal_reason r
+  | Ok (Create_partly _) ->
+      "partly"
+  | Ok (Create_unknown _) ->
+      "unknown"
+  | Error `Lock_timeout ->
+      "lock_timeout"
+  | Error `Lock_unsafe ->
+      "lock_unsafe"
+
+let decodes_create name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "outcome" expected
+    (create_outcome_name (decode_create run))
+
+let create_arguments_name_the_card_and_the_pairs () =
+  Alcotest.(check (list string))
+    "arguments"
+    [
+      "mig"
+    ; "--id=" ^ card
+    ; "--create-instances"
+    ; "--instances=47:4,14:0"
+    ; "--schema=0"
+    ]
+    (create_args ~bdf:card ~instances:[(47, 4); (14, 0)])
 
 let mode_text = function
   | None ->
@@ -1445,6 +1506,49 @@ let missing_command_refusal_names_no_command () =
   Alcotest.(check string)
     "message" "the GPU partition helper does not offer the command this needs"
     (refusal_message No_write_verb)
+
+(* create_instances_locked as locked_mode_with_waits runs set_mig_mode_locked *)
+let locked_create_with_waits ?(engaged = true) replies =
+  let dir = Test_common.unused_path () in
+  let lock = Gpu_lock.create ~dir ~engaged:(Fun.const engaged) () in
+  let left = ref replies and runs = ref 0 and waits = ref [] in
+  let run ~timeout (_ : string list) =
+    incr runs ;
+    waits :=
+      Int64.to_int (Int64.div (Mtime.Span.to_uint64_ns timeout) 1_000_000L)
+      :: !waits ;
+    match !left with
+    | reply :: rest ->
+        left := rest ;
+        reply
+    | [] ->
+        Alcotest.fail "the helper ran more often than expected"
+  in
+  let outcome =
+    Gpu_partition_helper.create_instances_locked ~lock ~run card
+      ~instances:[(47, 0)]
+  in
+  (create_outcome_name (Ok outcome), !runs, List.rev !waits)
+
+let locked_create_is name ?engaged replies expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check (triple string int (list int)))
+    "outcome, runs, and the ms each run was allowed" expected
+    (locked_create_with_waits ?engaged replies)
+
+let create_listed ?max_duration_ms library =
+  version_run ~verbs:[create_command] ?max_duration_ms library
+
+let checks_create_offered name reply expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "verdict" expected
+    (refusal_name
+       (Gpu_partition_helper.check_create_offered ~run:(fun ~timeout:_ _ ->
+            reply
+        )
+       )
+    )
 
 let destroy_arguments_name_the_card_and_the_partition () =
   Alcotest.(check (list string))
@@ -1547,6 +1651,12 @@ let writing =
       "an error of the helper's own, not of the card, is not in use"
       (destroy_run ~exit:2 ~error:(write_error (Common Usage)) ())
       "refused helper_refused"
+  ; decodes_destroy "a card without the resources at exit 2 is not in use"
+      (destroy_run ~exit:2
+         ~error:(write_error (Write Insufficient_resources))
+         ()
+      )
+      "refused helper_refused"
   ; decodes_destroy "a lock timeout is the lock's refusal"
       (destroy_run ~exit:75 ~error:(write_error (Common Lock_timeout)) ())
       "lock_timeout"
@@ -1619,6 +1729,87 @@ let writing =
       ~engaged:true
       [version_run ~verbs:["mig --geometry"] (library "595.80")]
       ("refused no_write_verb", 1)
+  ; Alcotest.test_case "the create arguments name the card and the pairs" `Quick
+      create_arguments_name_the_card_and_the_pairs
+  ; decodes_create "created instances are reported"
+      (create_run ~report:created_report ())
+      "created"
+  ; decodes_create "an exit of 0 with no report is unknown" (create_run ())
+      "unknown"
+  ; decodes_create "an exit of 0 with the destroy outcome is unknown"
+      (create_run ~report:(report Destroyed) ())
+      "unknown"
+  ; decodes_destroy "an exit of 0 with the create outcome is unknown"
+      (destroy_run ~report:created_report ())
+      "unknown"
+    (* Planted fault: mapping No_vfs to In_use turns this case red *)
+  ; decodes_create "a card whose VFs went down is refused as VFs not enabled"
+      (create_run ~exit:2 ~error:(write_error (Write No_vfs)) ())
+      "refused vfs_not_enabled"
+  ; decodes_create "a place that is taken is refused"
+      (create_run ~exit:2 ~error:(write_error (Write Placement_occupied)) ())
+      "refused in_use_on_card"
+  ; decodes_create "a card without the resources is the helper's refusal"
+      (create_run ~exit:1 ~error:(write_error (Write Insufficient_resources)) ())
+      "refused helper_refused"
+  ; decodes_create "an argument the driver rejects is the helper's refusal"
+      (create_run ~exit:1 ~error:(write_error (Write Invalid_argument)) ())
+      "refused helper_refused"
+  ; decodes_create "a compute instance that failed is partly done"
+      (create_run ~exit:3 ~error:(write_error (Write Ci_create_failed)) ())
+      "partly"
+  ; decodes_create "a rollback that failed is partly done"
+      (create_run ~exit:3 ~error:(write_error (Write Rollback_failed)) ())
+      "partly"
+    (* Planted fault: mapping the kind to In_use at exit 2 turns this red *)
+  ; decodes_create "a rollback that failed at exit 2 is partly done"
+      (create_run ~exit:2 ~error:(write_error (Write Rollback_failed)) ())
+      "partly"
+    (* Planted fault: mapping exit 1 to the helper's refusal turns this red *)
+  ; decodes_create "a compute instance that failed at exit 1 is partly done"
+      (create_run ~exit:1 ~error:(write_error (Write Ci_create_failed)) ())
+      "partly"
+  ; decodes_create "a lock timeout is the lock's refusal"
+      (create_run ~exit:75 ~error:(write_error (Common Lock_timeout)) ())
+      "lock_timeout"
+  ; decodes_create "an unsafe lock is the lock's refusal"
+      (create_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ())
+      "lock_unsafe"
+  ; decodes_create "an internal error, exit 70, is unknown"
+      (create_run ~exit:70 ~error:(write_error (Common Internal)) ())
+      "unknown"
+  ; decodes_create "a helper that is absent refuses the write"
+      (Error Helper_absent) "refused no_write_verb"
+  ; decodes_create "a helper that timed out is unknown" (Error Caller_timeout)
+      "unknown"
+  ; Alcotest.test_case "a kept row without a profile id is refused by name"
+      `Quick (fun () ->
+        let refusal = Row_without_profile_id "the row" in
+        Alcotest.(check (pair string string))
+          "reason and message"
+          ("profile_id_unknown", "the row")
+          (refusal_reason refusal, refusal_message refusal)
+    )
+  ; locked_create_is "a locked create runs the command under the lock"
+      [create_listed (library "595.80"); create_run ~report:created_report ()]
+      ("created", 2, [16_000; 27_000])
+  ; locked_create_is "a locked create without the lock engaged runs nothing"
+      ~engaged:false
+      [create_listed (library "595.80")]
+      ("refused gpu_lock_refused", 1, [16_000])
+  ; locked_create_is "a locked create is not run when the verb is missing"
+      [version_run ~verbs:["mig --geometry"] (library "595.80")]
+      ("refused no_write_verb", 1, [16_000])
+  ; checks_create_offered
+      "a helper that lists the create command on driver 595.80 offers it"
+      (create_listed (library "595.80"))
+      "ok"
+  ; checks_create_offered "a helper that lists no create command does not"
+      (version_run (library "595.80"))
+      "no_write_verb"
+  ; checks_create_offered "a create command below the driver floor is refused"
+      (create_listed (library "595.79"))
+      "driver_too_old"
   ; checks_mode_verb
       "a helper that lists the mode command on driver 595.80 may set"
       (mode_listed (library "595.80"))
@@ -1744,6 +1935,9 @@ let writing =
   ; decodes_mode "a kind about the card's state at exit 2 is still in use"
       (mode_run ~exit:2 ~error:(write_error (Write Expect_mismatch)) ())
       "refused in_use_on_card"
+  ; decodes_mode "a card whose VFs are down at exit 2 is the helper's refusal"
+      (mode_run ~exit:2 ~error:(write_error (Write No_vfs)) ())
+      "refused helper_refused"
   ; decodes_mode "an internal error, exit 70, is unknown"
       (mode_run ~exit:70 ~error:(write_error (Common Internal)) ())
       "unknown"
@@ -1826,6 +2020,8 @@ let name_of_step : (unit, int) Order.step -> string = function
       "vf_enable"
   | Order.Divide () ->
       "divide"
+  | Order.Restore () ->
+      "restore"
   | Order.Destroy place ->
       "destroy " ^ string_of_int place
   | Order.Undivide place ->

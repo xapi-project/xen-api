@@ -15,6 +15,7 @@
 module C = Xapi_gpu_converge
 module H = Test_gpu_partition_helper
 module Probe = Gpu_partition_probe
+module R = Xapi_gpu_partition_reconcile
 
 let describe = function
   | C.Done ->
@@ -29,12 +30,16 @@ let describe = function
       "failed: step declined"
   | C.Failed (C.Incomplete {read; _}) ->
       Printf.sprintf "failed: incomplete, read %b" read
+  | C.Failed (C.Step_unsure _) ->
+      "failed: step unsure"
   | C.Failed (C.Drain_unsettled message) ->
       "failed: drain unsettled: " ^ message
   | C.Failed (C.Drain_stuck message) ->
       "failed: drain stuck: " ^ message
   | C.Failed (C.Drain_partly message) ->
       "failed: drain partly: " ^ message
+  | C.Failed (C.Rows_not_restored message) ->
+      "failed: rows not restored: " ^ message
 
 let open_gate () =
   C.Gate.make ~wanted:(Ok ()) ~status:`active ~bound_to_nvidia:true
@@ -48,9 +53,20 @@ let divided = sees [H.partitions]
 
 let mode_on_ok () = Probe.Mode_set None
 
+let create_ok (_ : (int * int) list) = Probe.Create_done
+
+let offered () = Ok ()
+
+(* A kept row with its stored profile id and placement start *)
+let kept ?(profile_id = Some 47) start : R.kept =
+  {uuid= Printf.sprintf "row-%d" start; profile_id; start}
+
 (* The converge with each effect standing in: the answer and what ran, in
-   order. [observations] are what the successive observes give *)
-let converge ?(gate = open_gate) ?(occupied = false) ?(mode_on = mode_on_ok)
+   order. [observations] are what the successive observes give; [restores] are
+   what the successive restores give, each noted as it runs, and with none
+   given nothing is missing and no restore is noted *)
+let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
+    ?(mode_on = mode_on_ok) ?restores ?(create_instances = create_ok)
     observations =
   let calls = ref [] in
   let note call = calls := call :: !calls in
@@ -64,18 +80,41 @@ let converge ?(gate = open_gate) ?(occupied = false) ?(mode_on = mode_on_ok)
     | [] ->
         Alcotest.fail "the GPU was observed more often than expected"
   in
+  let missing = ref (Option.value ~default:[] restores) in
+  let restore (_ : Probe.t) =
+    match (restores, !missing) with
+    | None, _ | Some _, [] ->
+        []
+    | Some _, next :: rest ->
+        note "restore" ;
+        missing := rest ;
+        next
+  in
+  let create pairs =
+    note
+      ("create "
+      ^ String.concat ","
+          (List.map (fun (id, start) -> Printf.sprintf "%d:%d" id start) pairs)
+      ) ;
+    create_instances pairs
+  in
   let answer =
     C.converge_card ~gate
       ~occupied:(fun () -> occupied)
-      ~observe
+      ~restore ~observe ~create_offered
       ~mode_on:(fun () -> note "mode on" ; mode_on ())
+      ~create_instances:create
       ~record:(fun _ -> note "record")
   in
   (answer, List.rev !calls)
 
-let case name ?gate ?occupied ?mode_on observations ~answer ~calls =
+let case name ?gate ?occupied ?create_offered ?mode_on ?restores
+    ?create_instances observations ~answer ~calls =
   Alcotest.test_case name `Quick @@ fun () ->
-  let got, ran = converge ?gate ?occupied ?mode_on observations in
+  let got, ran =
+    converge ?gate ?occupied ?create_offered ?mode_on ?restores
+      ?create_instances observations
+  in
   Alcotest.(check string) "answer" answer (describe got) ;
   Alcotest.(check (list string)) "what ran" calls ran
 
@@ -90,7 +129,7 @@ let converges =
   ; case "a busy GPU that needs the step is owed, and nothing runs"
       ~occupied:true [undivided] ~answer:"owed: a VM uses the GPU"
       ~calls:observe_record
-  ; case "a GPU with MIG on needs nothing, busy or not" ~occupied:true [divided]
+  ; case "a busy GPU with MIG on needs nothing" ~occupied:true [divided]
       ~answer:"done" ~calls:observe_record
   ; case "a GPU with VFs down is owed until the VFs are up"
       [sees ~vfs:(Some 0) [H.none_carved]]
@@ -165,11 +204,167 @@ let converges =
       "a mode command that reports success but leaves the GPU undivided fails"
       [undivided; undivided] ~answer:"failed: incomplete, read true"
       ~calls:turned_on
+    (* Planted fault: answering [Incomplete] whatever the mode read says
+       reports the mode as still off *)
+  ; case
+      "a step of unknown outcome whose re-read shows the mode on is not a mode \
+       still off"
+      ~mode_on:(fun () -> Probe.Mode_unknown "timed out")
+      [undivided; sees ~vfs:(Some 0) [H.partitions]]
+      ~answer:"failed: step unsure" ~calls:turned_on
   ; case "a closed gate runs and reads nothing"
       ~gate:(fun () ->
         C.Gate.make ~wanted:(Ok ()) ~status:`inactive ~bound_to_nvidia:true
       )
       [] ~answer:"owed: the host's GPU partitioning is inactive" ~calls:[]
+  ]
+
+let read_restore = ["observe"; "record"; "restore"]
+
+(* Planted fault: making the [None] arm of [instances_of] skip the row lets the
+   mode step and a create run, so "the card is untouched" fails *)
+let unseen_row_without_profile_id =
+  Alcotest.test_case
+    "an unseen row without a profile id refuses before the card changes" `Quick
+  @@ fun () ->
+  let got, ran =
+    converge ~restores:[[kept 0; kept ~profile_id:None 2]] [undivided]
+  in
+  ( match got with
+  | C.Failed (C.Step_declined (Probe.Row_without_profile_id message)) ->
+      Alcotest.(check string)
+        "message"
+        "the kept partition row-2 at start 2 stores no profile id: clear it \
+         with: xe gpu-partition-destroy uuid=row-2"
+        message
+  | C.Done | C.Owed _ | C.Failed _ ->
+      Alcotest.failf "unexpected answer: %s" (describe got)
+  ) ;
+  Alcotest.(check (list string)) "the card is untouched" read_restore ran
+
+let restoring =
+  [
+    case "a kept row missing from a free GPU is made again at its stored place"
+      ~restores:
+        [[kept ~profile_id:(Some 19) 4; kept ~profile_id:(Some 14) 0]; []]
+      [undivided; divided] ~answer:"done"
+      ~calls:(read_restore @ ["mode on"; "create 19:4,14:0"] @ read_restore)
+  ; case "a kept row missing from a busy GPU is owed, and nothing runs"
+      ~occupied:true
+      ~restores:[[kept 0]]
+      [undivided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
+    (* Planted fault: the [Restore] arm of [exec] calls [mode_on] first: the
+       calls gain a "mode on" and the test fails *)
+  ; case "a divided GPU with a missing row makes it without the mode step"
+      ~restores:[[kept 2]; []]
+      [divided; divided] ~answer:"done"
+      ~calls:(read_restore @ ["create 47:2"] @ read_restore)
+  ; case "a divided GPU whose create command is not offered makes nothing"
+      ~create_offered:(fun () -> Error Probe.No_write_verb)
+      ~restores:[[kept 2]]
+      [divided] ~answer:"failed: step declined" ~calls:read_restore
+    (* Planted fault: the [Restore] arm of [exec] skips the check that the
+       create command is offered: the create runs, the calls gain a
+       "create 47:2", and the test fails *)
+  ; case "a divided busy GPU that misses a kept row is owed, and nothing runs"
+      ~occupied:true
+      ~restores:[[kept 2]]
+      [divided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
+  ; case "a busy divided GPU that misses no kept row runs no step"
+      ~occupied:true ~restores:[[]] [divided] ~answer:"done" ~calls:read_restore
+    (* Planted fault: making the [Vfs_disabled] [Divided] arm answer [Nothing]
+       whatever the rows gives "done" for a card that misses a row, and the
+       answer fails *)
+  ; case
+      "a divided GPU with its VFs down and a missing row is owed until the VFs \
+       are up"
+      ~restores:[[kept 2]]
+      [sees ~vfs:(Some 0) [H.mig_on_none_carved]]
+      ~answer:"owed: the GPU's VFs are not enabled" ~calls:read_restore
+    (* Planted fault: making the [Vfs_disabled] [Divided] arm always owed
+       answers "owed" for a card that misses nothing, and the answer fails *)
+  ; case "a divided GPU with its VFs down and no missing row needs nothing"
+      ~restores:[[]]
+      [sees ~vfs:(Some 0) [H.mig_on_none_carved]]
+      ~answer:"done" ~calls:read_restore
+  ; unseen_row_without_profile_id
+    (* Planted fault: mapping [No_vfs_on_card] to a declined step makes the
+     answer "failed: step declined" *)
+  ; case "a create whose VFs went down is owed"
+      ~create_instances:(fun _ -> Probe.(Create_refused (No_vfs_on_card "x")))
+      ~restores:[[kept 0]; [kept 0]]
+      [undivided; divided] ~answer:"owed: the GPU's VFs are not enabled"
+      ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
+    (* Planted fault: dropping the create check before the mode step lets
+       "mode on" run, and the card changes *)
+  ; case "a create command that the helper does not offer is refused first"
+      ~create_offered:(fun () -> Error Probe.No_write_verb)
+      ~restores:[[kept 0]]
+      [undivided] ~answer:"failed: step declined" ~calls:read_restore
+    (* Planted fault: checking the create command for every mode step makes
+       this refuse, though no row is to be made *)
+  ; case "a mode step with no row to make does not ask for the create command"
+      ~create_offered:(fun () -> Error Probe.No_write_verb)
+      [undivided; divided] ~answer:"done" ~calls:turned_on
+    (* Planted fault: mapping the re-read to [Incomplete] again loses the
+       uuids *)
+  ; case "a re-read with MIG on and a row still unseen names the row"
+      ~create_instances:(fun _ -> Probe.Create_unknown "timed out")
+      ~restores:[[kept 0]; [kept 0; kept 2]]
+      [undivided; divided] ~answer:"failed: rows not restored: row-0, row-2"
+      ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
+    (* Planted fault: answering the refusal without the re-read leaves the
+       mode unrecorded, and the calls lack the second read *)
+  ; case "a create that the helper refuses after the mode is on is read again"
+      ~create_instances:(fun _ -> Probe.(Create_refused (Helper_refused "no")))
+      ~restores:[[kept 0]; [kept 0]]
+      [undivided; divided] ~answer:"failed: step declined"
+      ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
+    (* Planted fault: taking the re-read's failure as no news answers "failed:
+       step declined" *)
+  ; case "a refused create whose re-read cannot be made is not read"
+      ~create_instances:(fun _ -> Probe.(Create_refused (Helper_refused "no")))
+      ~restores:[[kept 0]]
+      [undivided; (fun () -> Error "no lock")]
+      ~answer:"failed: incomplete, read false"
+      ~calls:(read_restore @ ["mode on"; "create 47:0"; "observe"])
+  ; case "a create on a driver below the floor leaves the change owed"
+      ~create_instances:(fun _ ->
+        Probe.(Create_refused (Driver_too_old "595.50"))
+      )
+      ~restores:[[kept 0]; [kept 0]]
+      [undivided; divided]
+      ~answer:
+        "owed: the host driver (595.50) is too old to change the GPU's mode: \
+         upgrade the host driver to 595.80 or later; a later xe pgpu-scan or \
+         the host's next start applies it"
+      ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
+  ; case "a create that is partly done is decided by the re-read: restored"
+      ~create_instances:(fun _ -> Probe.Create_partly "one remains")
+      ~restores:[[kept 0]; []]
+      [undivided; divided] ~answer:"done"
+      ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
+  ; case "a create of unknown outcome is decided by the re-read: still missing"
+      ~create_instances:(fun _ -> Probe.Create_unknown "timed out")
+      ~restores:[[kept 0]; [kept 0]]
+      [undivided; divided] ~answer:"failed: rows not restored: row-0"
+      ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
+  ; case "a create that reports success but leaves the row missing fails"
+      ~restores:[[kept 0]; [kept 0]]
+      [undivided; divided] ~answer:"failed: rows not restored: row-0"
+      ~calls:(read_restore @ ["mode on"; "create 47:0"] @ read_restore)
+  ; case "a create whose re-read cannot be made is not read"
+      ~create_instances:(fun _ -> Probe.Create_unknown "timed out")
+      ~restores:[[kept 0]]
+      [undivided; (fun () -> Error "no lock")]
+      ~answer:"failed: incomplete, read false"
+      ~calls:(read_restore @ ["mode on"; "create 47:0"; "observe"])
+  ; case "a mode step that needs a reset makes nothing"
+      ~mode_on:(fun () -> Probe.Mode_pending "later")
+      ~restores:[[kept 0]]
+      [undivided]
+      ~answer:"owed: the mode changes at the GPU's next reset: later"
+      ~calls:(read_restore @ ["mode on"])
   ]
 
 (* The turn-off with the drain standing in: the answer and whether the drain
@@ -367,6 +562,8 @@ let answers =
   ; writes_nothing "a stuck drain writes nothing" (C.Failed (C.Drain_stuck "m"))
   ; writes_nothing "a partly done drain writes nothing"
       (C.Failed (C.Drain_partly "m"))
+  ; writes_nothing "kept rows still missing with the mode on write nothing"
+      (C.Failed (C.Rows_not_restored "m"))
   ; writes_nothing "a mode that turns off at a reset writes nothing"
       (C.Owed (C.Reset_needed_off "m"))
   ]
@@ -387,6 +584,11 @@ let retries =
   ; retries_after
       (C.Failed (C.Incomplete {message= "m"; read= true}))
       1 "a run that left the mode off queues the host's re-read"
+  ; retries_after (C.Failed (C.Step_unsure "m")) 1
+      "a step whose outcome is unsure with the mode on queues the host's \
+       re-read"
+  ; retries_after (C.Failed (C.Rows_not_restored "m")) 1
+      "kept rows still missing with the mode on queue the host's re-read"
   ; retries_after (C.Failed (C.Not_read "m")) 1
       "a run whose GPU cannot be read queues the host's re-read"
   ; retries_after (C.Failed (C.Refused Gpu.Gpu_partition_order.Not_divisible)) 0
@@ -427,6 +629,9 @@ let raises =
       ~code:Api_errors.gpu_partition_operation_incomplete
   ; raise_case "a partly done drain is answered as incomplete"
       (C.Drain_partly "m") ~reason:"drain_partly_done"
+      ~code:Api_errors.gpu_partition_operation_incomplete
+  ; raise_case "kept rows still missing are answered as incomplete"
+      (C.Rows_not_restored "m") ~reason:"partitions_not_restored"
       ~code:Api_errors.gpu_partition_operation_incomplete
   ; raise_case "a stuck drain is refused" (C.Drain_stuck "m")
       ~reason:"drain_stuck" ~code:Api_errors.gpu_partition_request_refused
@@ -722,6 +927,7 @@ let scan =
 
 let test =
   converges
+  @ restoring
   @ turn_offs
   @ raises
   @ gates

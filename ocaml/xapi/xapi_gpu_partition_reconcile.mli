@@ -70,3 +70,20 @@ val apply_manual :
     them and [pending] if it does not, and a write happens only when the state
     changes; a row that is [destroying] keeps that state, and a GPU that could
     not be read keeps its rows' states *)
+
+(** A kept row whose partition is to be made again: its uuid, the profile id
+    that the row stores, [None] when it is unknown (-1), and the stored
+    placement start *)
+type kept = {uuid: string; profile_id: int option; start: int}
+
+val restorable : rows:row list -> Gpu_partition_probe.t -> kept list * row list
+(** The rows that [plan_manual] does not see in the read, that are not being
+    destroyed, and whose stored placement overlaps no partition of the read,
+    in [plan_manual]'s order; and the rows left out because a partition of the
+    read holds their place *)
+
+val restore :
+  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> kept list
+(** [restorable] for the rows that the database holds for the GPU [self], now:
+    call it after [apply_manual] of the same read. It logs one line naming the
+    rows left out *)

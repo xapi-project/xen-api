@@ -140,6 +140,47 @@ let plan_manual ~rows : Gpu_partition_probe.t -> manual_plan = function
       ; identified= []
       }
 
+type kept = {uuid: string; profile_id: int option; start: int}
+
+let kept_of ((_, r) as row : row) =
+  {
+    uuid= r.Db_actions.gPU_partition_uuid
+  ; profile_id=
+      ( if Int64.compare r.Db_actions.gPU_partition_profile_id 0L >= 0 then
+          Some (Int64.to_int r.gPU_partition_profile_id)
+        else
+          None
+      )
+  ; start= (placement_of row).start
+  }
+
+let being_destroyed ((_, r) : row) =
+  match r.Db_actions.gPU_partition_state with
+  | `destroying ->
+      true
+  | `pending | `present ->
+      false
+
+let restorable ~rows read =
+  let held_by_a_live_partition row =
+    match read with
+    | Gpu_partition_probe.Partitions {gpu_instances; _} ->
+        List.exists
+          (fun (gi : Geometry.gpu_instance) ->
+            overlap (placement_of row) gi.placement
+          )
+          gpu_instances
+    | None_carved _ | Not_applicable | Unreadable _ ->
+        false
+  in
+  let kept_rows =
+    List.filter
+      (fun row -> not (being_destroyed row))
+      (plan_manual ~rows read).unseen
+  in
+  let blocked, free = List.partition held_by_a_live_partition kept_rows in
+  (List.map kept_of free, blocked)
+
 let string_of_instance (gi : Geometry.gpu_instance) =
   Printf.sprintf "%S at %d:%d" gi.profile_name gi.placement.start
     gi.placement.size
@@ -224,3 +265,22 @@ let apply_manual ~__context ~self read =
       (names string_of_row shown_again)
       (names string_of_renumbered renumbered)
       (names string_of_identified identified)
+
+let restore ~__context ~self read =
+  let rows =
+    Db.GPU_partition.get_internal_records_where ~__context
+      ~expr:(Eq (Field "PGPU", Literal (Ref.string_of self)))
+  in
+  let kept, blocked = restorable ~rows read in
+  ( match blocked with
+  | [] ->
+      ()
+  | _ :: _ ->
+      D.info
+        "%s: GPU %s: rows left out of the restore, as a partition now holds \
+         their place: [%s]"
+        __FUNCTION__
+        (Db.PGPU.get_uuid ~__context ~self)
+        (String.concat "; " (List.map string_of_row blocked))
+  ) ;
+  kept

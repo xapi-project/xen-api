@@ -822,6 +822,19 @@ val set_mig_mode_on_gpu :
     [Mode_refused (Lock_refused _)], and nothing ran. Needs [held], so it runs
     inside {!with_gpu_partitioning_hold}. *)
 
+val create_instances_on_gpu :
+     held:held
+  -> __context:Context.t
+  -> lock:Gpu_lock.t
+  -> card:API.ref_PGPU
+  -> instances:(int * int) list
+  -> Gpu_partition_probe.create_outcome
+(** Makes the GPU instances of [instances], each a pair of profile id and
+    placement start, on the one GPU [card], behind the same gate as
+    {!destroy_instance_on_gpu}; otherwise [Create_refused (Lock_refused _)],
+    and nothing ran. Needs [held], so it runs inside
+    {!with_gpu_partitioning_hold}. *)
+
 (* Below exposed only for ease of testing *)
 
 val scan_answer : __context:Context.t -> gpu_partitioning_outcome -> unit

@@ -435,6 +435,63 @@ let a_new_row_from_a_negative_profile_id_has_none () =
     [(3L, -1L)]
     (profile_ids ~__context ~self)
 
+(* The rows to make again, as (start, profile id) pairs, and the rows left
+   out, as profile and start *)
+let restores name ~rows ?(kept = []) ?(blocked = []) read =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let to_make, left_out = R.restorable ~rows read in
+  Alcotest.(check (list (pair int (option int))))
+    "the rows to make again, by start and profile id" kept
+    (List.map (fun {R.start; profile_id; _} -> (start, profile_id)) to_make) ;
+  Alcotest.(check (list (pair string int)))
+    "the rows left out, as a partition holds their place" blocked
+    (List.map row_key left_out)
+
+let destroying ((self, r) : R.row) : R.row =
+  (self, {r with Db_actions.gPU_partition_state= `destroying})
+
+let restoring =
+  [
+    restores "a row that a GPU without partitions does not show is restored"
+      ~rows:[row 0]
+      (None_carved {mode= Disabled})
+      ~kept:[(0, Some 47)]
+  ; restores "a row that the read shows is not restored"
+      ~rows:[row 0]
+      (divided [instance 0])
+  ; restores "a row that is missing is restored beside a row that is shown"
+      ~rows:[row 0; row 2]
+      (divided [instance 0])
+      ~kept:[(2, Some 47)]
+  ; restores "a partition that overlaps no row is recorded and the row restored"
+      ~rows:[row 0]
+      (divided [instance ~gi_id:2 4])
+      ~kept:[(0, Some 47)]
+  ; restores "a row whose place a hand-made partition holds is left out"
+      ~rows:[row ~size:2 0]
+      (divided [instance ~gi_id:2 ~profile_name:"other" 1])
+      ~blocked:[("MIG 1g.24gb", 0)]
+  ; restores "a row that is being destroyed is not restored"
+      ~rows:[destroying (row 0)]
+      (None_carved {mode= Disabled})
+  ; restores "a row that stores no profile id is restored without one"
+      ~rows:[row ~profile_id:(-1L) 0]
+      (None_carved {mode= Disabled})
+      ~kept:[(0, None)]
+  ; restores "a row keeps its stored profile id and placement start"
+      ~rows:[row ~profile_id:19L 4]
+      (None_carved {mode= Disabled})
+      ~kept:[(4, Some 19)]
+  ; restores "the rows of a GPU that cannot be read are not restored"
+      ~rows:[row 0]
+      (Unreadable {mode= Some Enabled; reason= Xapi Card_busy})
+  ; plans "a partition made again at a row's place is matched to the row"
+      ~rows:[row 0]
+      (divided [instance ~gi_id:7 0])
+      ~shown:[("MIG 1g.24gb", 0)]
+      ~renumbered:[(("MIG 1g.24gb", 0), 7L)]
+  ]
+
 let applying =
   Alcotest.
     [
@@ -480,4 +537,4 @@ let applying =
     ; test_case "a quiet pass writes nothing" `Quick quiet_pass_writes_nothing
     ]
 
-let test = planning @ applying
+let test = planning @ restoring @ applying

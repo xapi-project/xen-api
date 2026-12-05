@@ -2977,6 +2977,38 @@ let set_mig_mode_on_gpu ~held:(_ : held) ~__context ~lock ~card ~enable =
   | Error message ->
       Gpu_partition_probe.(Mode_refused (Lock_refused message))
 
+(* The helper's command that makes the GPU instances of [instances], pairs of
+   profile id and placement start, on [card], behind the same gate as
+   [destroy_instance_on_gpu]. A gate that stays shut is a refusal: nothing ran.
+   Callers hold gpu_partitioning_m *)
+let create_instances_on_gpu ~held:(_ : held) ~__context ~lock ~card ~instances =
+  let bdf = card_bdf ~__context card in
+  match
+    when_start_synced (fun () ->
+        Gpu_partition_helper.(
+          create_instances_locked ~lock ~run:run_helper_within bdf ~instances
+        )
+    )
+  with
+  | Ok outcome ->
+      outcome
+  | Error message ->
+      Gpu_partition_probe.(Create_refused (Lock_refused message))
+
+(* Whether the helper offers the create command, behind the same gate as
+   [destroy_instance_on_gpu]. A gate that stays shut is a refusal: nothing
+   ran. Callers hold gpu_partitioning_m *)
+let check_create_offered_on_gpu ~held:(_ : held) =
+  match
+    when_start_synced (fun () ->
+        Gpu_partition_helper.(check_create_offered ~run:run_helper_within)
+    )
+  with
+  | Ok offered ->
+      offered
+  | Error message ->
+      Error Gpu_partition_probe.(Lock_refused message)
+
 (* [set_mig_mode_on_gpu] with gpumon kept off the GPU: the hold, then gpumon,
    then the helper's GPU lock, which is the order of a VM start that does not
    take the hold *)
@@ -3475,9 +3507,16 @@ let converge_partition_mode ~held ~__context ~host ~pgpu ~retry =
   in
   let answer =
     C.converge_card ~gate
-      ~occupied:(fun () -> Xapi_gpu_drain.card_occupied ~__context ~card:pgpu)
+      ~occupied:(fun () ->
+        Xapi_gpu_drain.card_occupied_by_shown_rows ~__context ~card:pgpu
+      )
+      ~restore:(Xapi_gpu_partition_reconcile.restore ~__context ~self:pgpu)
       ~observe:(fun () -> read_gpu ~held ~__context ~lock ~card:pgpu)
+      ~create_offered:(fun () -> check_create_offered_on_gpu ~held)
       ~mode_on
+      ~create_instances:(fun instances ->
+        create_instances_on_gpu ~held ~__context ~lock ~card:pgpu ~instances
+      )
       ~record:(Xapi_gpu_drain.record ~__context ~card:pgpu)
   in
   finish_converge ~__context ~host ~pgpu ~retry answer

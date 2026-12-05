@@ -28,23 +28,24 @@ let timeout = Mtime.Span.(add lock_timeout (6 * s))
 (* A mode change may reset the card: the helper allows it 15 s after the lock
    is held (the lab measured 1.64 s for the library call on an Ampere card, and
    2.86 s with the reads around it), so xapi waits the lock, that, and the same
-   second each way. Used when the helper's version reply lists no maximum
-   duration for the command *)
+   second each way. The create command has the same budget. Used when the
+   helper's version reply lists no maximum duration for the command *)
 let mode_timeout = Mtime.Span.(add lock_timeout (17 * s))
 
 (* A listed maximum duration longer than this is not believed *)
 let longest_listed_ms = 60_000
 
-(* xapi's wait for the mode command: the lock wait, the helper's listed
-   maximum, and 2 s, so that the helper answers first; the fixed wait when the
-   maximum is not listed or is not believable *)
-let mode_call_timeout = function
+(* xapi's wait for a command that changes the card for long: the lock wait, the
+   helper's listed maximum, and 2 s, so that the helper answers first; the
+   fixed wait when the maximum is not listed or is not believable *)
+let call_timeout ~command = function
   | Some listed when listed > 0 && listed <= longest_listed_ms ->
       Mtime.Span.(add lock_timeout (add (listed * ms) (2 * s)))
   | (Some _ | None) as listed ->
       D.warn
-        "the helper lists max_duration_ms %s for the mode command; using %.0f s"
+        "the helper lists max_duration_ms %s for the %s command; using %.0f s"
         (Option.fold ~none:"none" ~some:string_of_int listed)
+        command
         (Mtime.Span.to_float_ns mode_timeout /. 1e9) ;
       mode_timeout
 
@@ -138,7 +139,7 @@ let set_mig_mode_locked ~lock ~run bdf ~enable =
   | Error refusal ->
       Mode_refused refusal
   | Ok listed -> (
-      let timeout = mode_call_timeout listed in
+      let timeout = call_timeout ~command:mode_command listed in
       let set ~lock_args =
         decode_mode (run ~timeout (mode_args ~bdf ~enable @ lock_args))
       in
@@ -149,6 +150,39 @@ let set_mig_mode_locked ~lock ~run bdf ~enable =
       | Error refusal ->
           Mode_refused (Lock_refused (Gpu_lock.describe refusal))
     )
+
+(* As [set_mig_mode_locked], for the command that creates the GPU instance of
+   each (profile id, placement start) pair. A lock that cannot be got, or is
+   not engaged, is a refusal: nothing ran *)
+let create_instances_locked ~lock ~run bdf ~instances =
+  let open Gpu_partition_probe in
+  match
+    check_verb_budget ~command:create_command
+      (run ~timeout (version_args @ no_lock_args))
+  with
+  | Error refusal ->
+      Create_refused refusal
+  | Ok listed -> (
+      let timeout = call_timeout ~command:create_command listed in
+      let create ~lock_args =
+        decode_create (run ~timeout (create_args ~bdf ~instances @ lock_args))
+      in
+      let card = Gpu_lock.Create_instances (Xcp_pci.address_of_string bdf) in
+      match Gpu_lock.delegate lock card ~timeout:lock_timeout create with
+      | Ok outcome ->
+          outcome
+      | Error refusal ->
+          Create_refused (Lock_refused (Gpu_lock.describe refusal))
+    )
+
+(* Whether the helper lists the create command and the driver allows it, which
+   its version reply says with the GPU's MIG mode off, reading no card and
+   taking no lock *)
+let check_create_offered ~run =
+  Gpu_partition_probe.(
+    check_verb ~command:create_command
+      (run ~timeout (version_args @ no_lock_args))
+  )
 
 let card_not_read = "card_not_read"
 

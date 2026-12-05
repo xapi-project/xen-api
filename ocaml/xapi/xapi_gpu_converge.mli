@@ -59,25 +59,50 @@ type failure =
   | Step_declined of Gpu_partition_probe.refusal
   | Incomplete of {message: string; read: bool}
       (** the GPU could not be read after the step when [read] is false *)
+  | Step_unsure of string
+      (** the step's outcome is not known and the GPU, read again, has its MIG
+          mode on and misses no kept partition *)
   | Drain_unsettled of string
       (** the drain did not finish; the next scan or call that names the GPU runs
           it again *)
   | Drain_stuck of string  (** the drain stopped, and a person must act *)
   | Drain_partly of string
       (** a destroy did only part of its work; asking again retries it *)
+  | Rows_not_restored of string
+      (** the mode is on and kept rows are still not on the card; the string
+          names them by uuid *)
 
 type answer = Done | Owed of owed | Failed of failure
 
 val converge_card :
      gate:(unit -> (Gate.t, Gate.closed) result)
   -> occupied:(unit -> bool)
+  -> restore:(Gpu_partition_probe.t -> Xapi_gpu_partition_reconcile.kept list)
   -> observe:
-       (unit -> ((unit, unit) Gpu_partition_helper.observation, string) result)
+       (   unit
+        -> ( ( Xapi_gpu_partition_reconcile.kept list
+             , unit
+             )
+             Gpu_partition_helper.observation
+           , string
+           )
+           result
+       )
+  -> create_offered:(unit -> (unit, Gpu_partition_probe.refusal) result)
   -> mode_on:(unit -> Gpu_partition_probe.mode_outcome)
+  -> create_instances:((int * int) list -> Gpu_partition_probe.create_outcome)
   -> record:(Gpu_partition_probe.reply -> unit)
   -> answer
-(** A GPU that is divided already needs nothing. A mode that is set to turn on
-    at the next reset is owed, as is a card whose host driver is too old *)
+(** A GPU that is divided already needs nothing, unless [restore] finds kept
+    rows missing in its read: [restore] runs after [record], and the kept
+    partitions are made again at their stored placements, with
+    [create_instances] taking the pairs of profile id and placement start. A
+    kept row that stores no profile id refuses the step before the card is
+    touched, and so does [create_offered] when it refuses, which runs before
+    the mode is turned on and only when there is a row to make. A refusal of
+    the create step, after the mode is on, is answered after a read that
+    records the card's mode. A mode that is set to turn on at the next reset
+    is owed, as is a card whose host driver is too old *)
 
 val turn_off_card :
      gate:(unit -> (Gate.t, Gate.closed) result)
