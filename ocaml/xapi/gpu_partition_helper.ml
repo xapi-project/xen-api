@@ -199,6 +199,75 @@ let record_probe ~__context ~self probe =
     D.warn "%s: GPU %s: recording its partitions failed: %s" __FUNCTION__
       (Ref.string_of self) (Printexc.to_string e)
 
+(* The names of the profiles that the card's catalogue lists, and of those it
+   can still make now. A catalogue is read with the MIG mode on or off, but
+   only a divided card has instances to count: while the mode is off, nothing
+   can be made yet. [None] when the reply holds no catalogue, so that a read
+   that failed leaves the stored sets as they were *)
+let profile_sets (reply : Gpu_partition_probe.reply) =
+  let module Geometry = Gpumon_interface.Partition_helper.V1_0.Geometry in
+  match Gpu_partition_probe.(ask Catalogue reply) with
+  | None ->
+      None
+  | Some profiles -> (
+      let names keep =
+        List.filter keep profiles
+        |> List.map (fun (p : Geometry.profile) -> p.name)
+        |> List.sort_uniq String.compare
+      in
+      let remaining_now (p : Geometry.profile) =
+        match p.remaining with
+        | Value remaining ->
+            remaining > 0
+        | Null ->
+            false
+      in
+      match reply.probe with
+      | Partitions {mode; _} | None_carved {mode} ->
+          let divided = Gpu.Partition_mode.((axis_of_mode mode).enabled) in
+          Some
+            ( names (fun _ -> true)
+            , if divided then
+                names remaining_now
+              else
+                []
+            )
+      | Unreadable _ | Not_applicable ->
+          None
+    )
+
+(* Stores the card's two sets of profile names, writing only the one that
+   changed, to spare the events of a set that a read leaves as it was *)
+let record_profile_sets ~__context ~self reply =
+  let store ~get ~set names =
+    if
+      not
+        (List.equal String.equal
+           (List.sort_uniq String.compare (get ~__context ~self))
+           names
+        )
+    then
+      set ~__context ~self ~value:names
+  in
+  try
+    Option.iter
+      (fun (supported, remaining) ->
+        store ~get:Db.PGPU.get_supported_partition_profiles
+          ~set:Db.PGPU.set_supported_partition_profiles supported ;
+        store ~get:Db.PGPU.get_remaining_partition_profiles
+          ~set:Db.PGPU.set_remaining_partition_profiles remaining
+      )
+      (profile_sets reply)
+  with e ->
+    D.log_backtrace e ;
+    D.warn "%s: GPU %s: recording its profile sets failed: %s" __FUNCTION__
+      (Ref.string_of self) (Printexc.to_string e)
+
+(* What a good read of one GPU records: its mode, its rows and its sets *)
+let record_reply ~__context ~self (reply : Gpu_partition_probe.reply) =
+  record_probe ~__context ~self reply.probe ;
+  record_profile_sets ~__context ~self reply
+
 (* A GPU whose read waited for the GPU lock in vain was not read: nothing is
    written for it, and the other GPUs are still read. After a host-wide
    failure, the GPUs not yet read get its reason without a read; not its mode,
@@ -206,18 +275,20 @@ let record_probe ~__context ~self probe =
 let read_cards ~__context ~read_card cards =
   let read (host_wide, unread) (self, pci) =
     let bdf = pci.API.pCI_pci_id in
-    let answer =
+    let reply, answer =
       match host_wide with
       | Some reason ->
-          Gpu_partition_probe.Unreadable {mode= None; reason}
+          (None, Gpu_partition_probe.Unreadable {mode= None; reason})
       | None -> (
         (* Any exception, even one before the helper runs, costs only this
            GPU; the warning names it *)
-        try (read_card bdf).Gpu_partition_probe.probe
+        try
+          let reply = read_card bdf in
+          (Some reply, reply.Gpu_partition_probe.probe)
         with e ->
           D.log_backtrace e ;
           D.warn "%s: GPU %s: %s" __FUNCTION__ bdf (Printexc.to_string e) ;
-          Unreadable {mode= None; reason= Xapi Helper_crashed}
+          (None, Unreadable {mode= None; reason= Xapi Helper_crashed})
       )
     in
     match (answer, host_wide) with
@@ -226,6 +297,7 @@ let read_cards ~__context ~read_card cards =
         (host_wide, self :: unread)
     | _ ->
         record_probe ~__context ~self answer ;
+        Option.iter (record_profile_sets ~__context ~self) reply ;
         D.info "%s: GPU %s: partition_mode %s%s" __FUNCTION__ bdf
           (API.partition_mode_to_string
              (Db.PGPU.get_partition_mode ~__context ~self)

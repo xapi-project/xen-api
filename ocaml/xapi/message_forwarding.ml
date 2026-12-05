@@ -6469,6 +6469,51 @@ functor
             Xapi_gpu_partition.destroy_marked ~__context ~self (fun () ->
                 do_op_on ~local_fn ~__context ~host ~remote_fn
             )
+
+      (* Every refusal that the coordinator's database can give is given here,
+         before the GPU's host is asked, so that a refused call writes nothing
+         and does not reach the host. The host checks the intent and the
+         profile again against its own read: these are advisory, as those of
+         the per-card setter are *)
+      let create ~__context ~pGPU ~profile ~placement_start =
+        info
+          "GPU_partition.create: pgpu = '%s'; profile = '%s'; placement_start \
+           = %Ld"
+          (pgpu_uuid ~__context pGPU)
+          profile placement_start ;
+        Xapi_pgpu.assert_gpu_partitioning_can_be_turned_on ~__context ;
+        if Int64.compare placement_start (-1L) < 0 then
+          raise
+            Api_errors.(
+              Server_error
+                ( invalid_value
+                , ["placement_start"; Int64.to_string placement_start]
+                )
+            ) ;
+        Xapi_pgpu.assert_card_can_be_divided ~__context ~self:pGPU ;
+        Xapi_pgpu.assert_not_passed_through ~__context ~self:pGPU ;
+        Xapi_gpu_partition.assert_card_enabled ~__context ~card:pGPU
+          ~enabled:(Xapi_gpu_converge.resolves_enabled ~__context ~pgpu:pGPU) ;
+        (* sets that no read has stored yet cannot refuse *)
+        ( match
+            Db.PGPU.get_supported_partition_profiles ~__context ~self:pGPU
+          with
+        | [] ->
+            ()
+        | supported ->
+            Xapi_gpu_partition.assert_profile_offered ~card:pGPU ~profile
+              ~supported
+              ~remaining:
+                (Db.PGPU.get_remaining_partition_profiles ~__context ~self:pGPU)
+        ) ;
+        let host = Db.PGPU.get_host ~__context ~self:pGPU in
+        let local_fn =
+          Local.GPU_partition.create ~pGPU ~profile ~placement_start
+        in
+        let remote_fn =
+          Client.GPU_partition.create ~pGPU ~profile ~placement_start
+        in
+        do_op_on ~local_fn ~__context ~host ~remote_fn
     end
 
     module LVHD = struct end

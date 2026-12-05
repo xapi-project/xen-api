@@ -80,6 +80,28 @@ module Creatable_next_view = struct
   type t = {data: data} [@@deriving rpcty]
 end
 
+(* The catalogue of page 1, read after the core like the creatable section: a
+   fault in it is logged and costs only the catalogue, so that a profile that
+   cannot be decoded never makes the mode unreadable *)
+module Catalogue_view = struct
+  type geometry = {profiles: Wire.Geometry.nullable_profile_list}
+  [@@deriving rpcty]
+
+  type data = {geometry: geometry option} [@@deriving rpcty]
+
+  type t = {data: data} [@@deriving rpcty]
+end
+
+(* The slice of the catalogue that a page after the first holds *)
+module Catalogue_next_view = struct
+  type geometry = {profiles: Wire.Geometry.profile list option}
+  [@@deriving rpcty]
+
+  type data = {geometry: geometry option} [@@deriving rpcty]
+
+  type t = {data: data} [@@deriving rpcty]
+end
+
 type xapi_kind =
   | Helper_absent
   | Helper_not_executable
@@ -159,12 +181,14 @@ type first_page = {
     core: Wire.Envelope.Core.t
   ; mode: Mode_view.t
   ; creatable: (Wire.Creatable.t option, [`Msg of string]) result
+  ; catalogue: (Wire.Geometry.profile list option, [`Msg of string]) result
 }
 
 (* A page after the first as read, built only by [read_next_page] *)
 type next_page = {
     next: Next_view.t
   ; creatable: (Wire.Creatable.Next.t option, [`Msg of string]) result
+  ; catalogue: (Wire.Geometry.profile list option, [`Msg of string]) result
 }
 
 (* The pages of one reply, page 1 first *)
@@ -349,13 +373,43 @@ let next_creatable ~bdf rpc =
   read_section Creatable_next_view.typ_of ~bdf rpc
   |> Result.map (fun ({data= {creatable}} : Creatable_next_view.t) -> creatable)
 
+(* [None] when the page lists no catalogue: the helper did not read it *)
+let first_catalogue ~bdf rpc =
+  read_section Catalogue_view.typ_of ~bdf rpc
+  |> Result.map (fun ({data= {geometry}} : Catalogue_view.t) ->
+      match geometry with
+      | Some {profiles= Value profiles} ->
+          Some profiles
+      | Some {profiles= Null} | None ->
+          None
+  )
+
+let next_catalogue ~bdf rpc =
+  read_section Catalogue_next_view.typ_of ~bdf rpc
+  |> Result.map (fun ({data= {geometry}} : Catalogue_next_view.t) ->
+      match geometry with Some {profiles} -> profiles | None -> None
+  )
+
 let read_page ~bdf ~no_document (core, rpc) =
   let* mode = read_view Mode_view.typ_of ~bdf ~no_document rpc in
-  Ok {core; mode; creatable= first_creatable ~bdf rpc}
+  Ok
+    {
+      core
+    ; mode
+    ; creatable= first_creatable ~bdf rpc
+    ; catalogue= first_catalogue ~bdf rpc
+    }
 
 let read_next_page ~bdf ~no_document (_, rpc) =
   let* next = read_view Next_view.typ_of ~bdf ~no_document rpc in
-  Ok ({next; creatable= next_creatable ~bdf rpc} : next_page)
+  Ok
+    ( {
+        next
+      ; creatable= next_creatable ~bdf rpc
+      ; catalogue= next_catalogue ~bdf rpc
+      }
+      : next_page
+      )
 
 (* One reply per line, each shorter than the page size asked for; its core is
    read first, and its views only once every page's core is checked *)
@@ -510,9 +564,27 @@ let creatable_sections {first; next} =
   ; next= List.map (fun (p : next_page) -> p.creatable) next
   }
 
+(* The catalogue of every page, page 1's first. It is read only when every
+   page's section is: a catalogue with a slice missing would count a profile
+   as unsupported that the card offers. A first page that lists no catalogue
+   leaves it unread, whatever a later page lists *)
+let catalogue {first; next} =
+  let* head = first.catalogue in
+  let* tail =
+    Xapi_stdext_std.Listext.List.try_map
+      (fun (p : next_page) -> p.catalogue)
+      next
+  in
+  Ok
+    (Option.map
+       (fun head -> head @ List.concat_map (Option.value ~default:[]) tail)
+       head
+    )
+
 type _ question =
   | Mode : t question
   | Creatable : Wire.Creatable.view option question
+  | Catalogue : Wire.Geometry.profile list option question
 
 let ask : type a. a question -> reply -> a =
  fun question reply ->
@@ -526,6 +598,10 @@ let ask : type a. a question -> reply -> a =
             ~gi_ids:(gpu_instance_ids pages) (creatable_sections pages)
         )
         reply.pages
+  | Catalogue ->
+      Option.bind reply.pages (fun pages ->
+          Result.value (catalogue pages) ~default:None
+      )
 
 (* The write verbs are the helper's minor version 1.1 *)
 module Write_wire = Gpumon_interface.Partition_helper.V1_1

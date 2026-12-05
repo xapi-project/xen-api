@@ -297,6 +297,119 @@ val destroy :
     garbage collector runs {!clear_destroyed_refs}, and {!resolve_ref} reads it
     as [Destroyed] meanwhile. *)
 
+(** {2 Creating a row} *)
+
+(** What the run that a new row asked for did *)
+type run_end =
+  | Made  (** the row's partition was made *)
+  | Waiting of string
+      (** the run is owed, for the reason given: the row stays [pending] *)
+  | Declined of exn
+      (** the card is as it was; the exception is the run's own refusal, which
+          {!create} raises after it removed the row *)
+  | Unfinished of exn
+      (** the card may have changed; the row stays, and {!create} raises the
+          exception *)
+
+(** The reasons of GPU_PARTITION_REQUEST_REFUSED that {!create} gives, each
+    raised by one guard below *)
+module Create_reason : sig
+  val wrong_partition_mode : string
+
+  val card_not_enabled : string
+
+  val partitions_not_on_card : string
+
+  val profile_unsupported : string
+
+  val profile_unavailable : string
+
+  val placement_not_valid : string
+
+  val in_use_on_card : string
+end
+
+val assert_card_enabled :
+  __context:Context.t -> card:[`PGPU] Ref.t -> enabled:bool -> unit
+(** Refuses with [card_not_enabled] unless [enabled]; the message names the
+    call that sets the GPU's partition mode intent to enabled *)
+
+val assert_profile_offered :
+     card:[`PGPU] Ref.t
+  -> profile:string
+  -> supported:string list
+  -> remaining:string list
+  -> unit
+(** Refuses with [profile_unsupported] when the profile is not in [supported],
+    and with [profile_unavailable] when it is not in [remaining]. A caller that
+    has no read of the GPU, and whose stored [supported] is empty, does not
+    ask *)
+
+val assert_placement :
+     card:[`PGPU] Ref.t
+  -> taken:(int * int) list
+  -> requested:int option
+  -> Gpumon_interface.Partition_helper.V1_0.Geometry.placement list
+  -> Gpumon_interface.Partition_helper.V1_0.Geometry.placement
+(** The place of a new partition among the profile's [placements]: the lowest
+    one that no [taken] (start, size) overlaps when [requested] is [None], or
+    the requested start. Refuses with [profile_unavailable] when no place is
+    free, with [placement_not_valid] when the requested start is not one of the
+    placements, and with [in_use_on_card] when it overlaps a [taken] one *)
+
+val create :
+     __context:Context.t
+  -> pGPU:API.ref_PGPU
+  -> profile:string
+  -> placement_start:int64
+  -> read:
+       (   held:'held
+        -> __context:Context.t
+        -> card:API.ref_PGPU
+        -> ( ( 'c
+             , Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+             )
+             Gpu_partition_helper.observation
+           , string
+           )
+           result
+       )
+  -> hold:'held hold
+  -> run:
+       (   held:'held
+        -> __context:Context.t
+        -> host:API.ref_host
+        -> pgpu:API.ref_PGPU
+        -> run_end
+       )
+  -> resolves_enabled:(__context:Context.t -> pgpu:API.ref_PGPU -> bool)
+  -> API.ref_GPU_partition
+(** [create ~__context ~pGPU ~profile ~placement_start ~read ~hold ~run
+    ~resolves_enabled] inserts a [pending], [manual] row for a partition of
+    [profile] on the GPU and asks for the GPU's run, which makes the partition
+    at the row's place; the next read of the GPU turns the row [present]. It
+    writes no intent field. Everything runs under [hold], on one read of the
+    GPU by [read]. [placement_start] is the start asked for, or below 0 for the
+    lowest free start of the profile. Refusals, each before anything is
+    written, are GPU_PARTITION_REQUEST_REFUSED with the reason:
+    - [wrong_partition_mode]: the GPU is not bound to the nvidia driver, or is
+      not divided;
+    - [card_not_enabled]: [resolves_enabled] says the stored intent does not
+      make the GPU divided;
+    - [partitions_not_on_card]: a row of the GPU is [pending] or [destroying]
+      once the read is recorded;
+    - [profile_unsupported], [profile_unavailable]: the profile against the
+      catalogue of the read, or no place of it is free;
+    - [placement_not_valid]: the start asked for is not a start of the
+      profile;
+    - [in_use_on_card]: the place asked for overlaps a partition or a row;
+
+    or GPU_PARTITION_HELPER_UNAVAILABLE when the GPU or its profiles were not
+    read, or OTHER_OPERATION_IN_PROGRESS when the hold stays busy. Gives the
+    row; it is still [pending] when [run] says it is owed. When [run] ends
+    [Declined] the row is deleted and the exception raised; when [Unfinished]
+    the row stays and the exception is raised. *)
+
 (** {2 Clearing} *)
 
 val clear_destroyed_refs : __context:Context.t -> unit

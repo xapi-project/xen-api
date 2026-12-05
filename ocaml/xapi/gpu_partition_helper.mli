@@ -144,6 +144,24 @@ val record_probe :
 (** Writes the GPU's partition_mode and its partition rows from what was read;
     a failure to write the rows is logged and does not escape *)
 
+val profile_sets :
+  Gpu_partition_probe.reply -> (string list * string list) option
+(** The card's supported and remaining profile names, each sorted without
+    repeats, from the catalogue of a reply that read one; [None] otherwise.
+    Remaining is every profile with a count above 0 while the MIG mode is on,
+    and empty while it is off *)
+
+val record_profile_sets :
+  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.reply -> unit
+(** Stores {!profile_sets} on the GPU, writing a set only if it differs from
+    the stored one, and leaves both as they were when the reply holds no
+    catalogue. A failure to write is logged and does not escape. Callers hold
+    gpu_partitioning_m, as for {!record_probe} *)
+
+val record_reply :
+  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.reply -> unit
+(** {!record_probe} of the reply's case, then {!record_profile_sets} *)
+
 val observe_card :
      ?num_vfs:(string -> (int option, string) result)
   -> read_card:(string -> Gpu_partition_probe.reply)

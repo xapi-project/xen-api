@@ -23,6 +23,13 @@ val resolve :
 (** The request that a GPU follows: its own, or, when it has none ([`inherited]),
     [`enabled] while it holds partition rows, else [`disabled] *)
 
+val holds_rows : __context:Context.t -> pgpu:API.ref_PGPU -> bool
+(** Whether the database holds a partition row of the GPU, in any state *)
+
+val resolves_enabled : __context:Context.t -> pgpu:API.ref_PGPU -> bool
+(** Whether the GPU's stored request, once [`inherited] is resolved by
+    {!holds_rows}, is [`enabled]: the GPU is to be divided *)
+
 (** Why a step must not run now *)
 module Gate : sig
   (** Made only by {!make}: no step runs without it *)
@@ -133,6 +140,9 @@ val asks_retry : answer -> bool
     the GPU, a drain that did not settle, kept partitions that are not yet back
     on the card, or VFs that failed to enable (not a busy card or a card that
     does not report its VF count) *)
+
+val failure_error : card:API.ref_PGPU -> host:API.ref_host -> failure -> exn
+(** The error of {!raise_failure}, not raised *)
 
 val raise_failure : card:API.ref_PGPU -> host:API.ref_host -> failure -> 'a
 (** The error that the setter's call answers. A VF set-up that was not taken in

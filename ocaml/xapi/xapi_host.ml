@@ -3206,11 +3206,16 @@ let converge_gate ~__context ~host ~pgpu () =
          (Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
       )
 
+(* What a converge did, as the pair of counts on the GPU and the evaluation
+   say it *)
+let settle_converge ~__context ~pgpu ~retry answer =
+  Xapi_gpu_converge.record_answer ~__context ~pgpu ~retry answer ;
+  Xapi_gpu_partition.wake_evaluation_if_leaving ~__context
+
 (* What a converge did, as the setter's call and the log say it *)
 let finish_converge ~__context ~host ~pgpu ~retry answer =
   let module C = Xapi_gpu_converge in
-  C.record_answer ~__context ~pgpu ~retry answer ;
-  Xapi_gpu_partition.wake_evaluation_if_leaving ~__context ;
+  settle_converge ~__context ~pgpu ~retry answer ;
   match answer with
   | C.Done ->
       ()
@@ -3301,13 +3306,7 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
    or [nothing] when nothing ran: the evaluation gives [Done] there, so that a
    request that resolves to nothing counts as applied and is not run again *)
 let converge_by_intent ~__context ~pgpu ~value ~converge ~turn_off ~nothing =
-  let has_rows () =
-    match Db.PGPU.get_partitions ~__context ~self:pgpu with
-    | [] ->
-        false
-    | _ :: _ ->
-        true
-  in
+  let has_rows () = Xapi_gpu_converge.holds_rows ~__context ~pgpu in
   let nothing () =
     debug "%s: GPU %s: nothing to apply for request %s" __FUNCTION__
       (Db.PGPU.get_uuid ~__context ~self:pgpu)
@@ -3782,6 +3781,35 @@ let refuse_superseded ~pgpu =
 let converge_card_run ~held ~__context ~host ~pgpu =
   converge_partition_mode ~held ~__context ~host ~pgpu
     ~retry:retry_gpu_lock_switch
+
+(* The run that a new row asks for, as [Xapi_gpu_partition.create] reads its
+   end. A refusal, or a step that was declined, leaves the card as it was, and
+   the row that was inserted for the run goes; any other failure may have
+   changed the card, so the row stays. The request counts are settled as the
+   setter's call settles them, so that a run that is owed or failed is tried
+   again *)
+let run_for_new_row ~held ~__context ~host ~pgpu =
+  let module C = Xapi_gpu_converge in
+  request_partition_run ~__context ~pgpu ;
+  let answer = converge_partition_mode_answer ~held ~__context ~host ~pgpu in
+  settle_converge ~__context ~pgpu ~retry:retry_gpu_lock_switch answer ;
+  match answer with
+  | C.Done ->
+      Xapi_gpu_partition.Made
+  | C.Owed owed ->
+      Xapi_gpu_partition.Waiting (C.describe_owed owed)
+  | C.Failed ((C.Refused _ | C.Step_declined _) as failure) ->
+      Xapi_gpu_partition.Declined (C.failure_error ~card:pgpu ~host failure)
+  | C.Failed
+      ( ( C.Not_read _
+        | C.Incomplete _
+        | C.Drain_unsettled _
+        | C.Drain_stuck _
+        | C.Drain_partly _
+        | C.Rows_not_restored _
+        | C.Vfs_not_enabled _ ) as failure
+      ) ->
+      Xapi_gpu_partition.Unfinished (C.failure_error ~card:pgpu ~host failure)
 
 let turn_off_card_run ~held ~__context ~host ~pgpu =
   converge_partition_mode_off ~held ~__context ~host ~pgpu

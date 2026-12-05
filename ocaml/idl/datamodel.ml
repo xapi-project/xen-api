@@ -8283,6 +8283,62 @@ let gpu_partition_managed_by =
 (** Partitions of a physical GPU *)
 
 module GPU_partition = struct
+  let create =
+    call ~name:"create" ~lifecycle:[]
+      ~doc:
+        "Record a partition of a pGPU that is divided already, then ask the \
+         pGPU's host to make it: its row is returned, with the state pending \
+         until the pGPU's next read shows the partition. The partition is as \
+         large as the profile and starts at the lowest free slice, or at \
+         placement_start. The pGPU must resolve to partitioned (see \
+         PGPU.set_partition_mode_intent), and no row of the pGPU may be \
+         waiting to be made."
+      ~versioned_params:
+        [
+          {
+            param_type= Ref _pgpu
+          ; param_name= "PGPU"
+          ; param_doc= "The pGPU to partition"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= None
+          }
+        ; {
+            param_type= String
+          ; param_name= "profile"
+          ; param_doc=
+              "The name of the partition's profile, as the pGPU reports it, \
+               for example \"MIG 1g.5gb\""
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= None
+          }
+        ; {
+            param_type= Int
+          ; param_name= "placement_start"
+          ; param_doc=
+              "The start slice of the new partition; one of the profile's \
+               placements. -1, the default, lets xapi choose the lowest free \
+               one"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= Some (VInt (-1L))
+          }
+        ]
+      ~result:(Ref _gpu_partition, "The new partition's row")
+      ~errs:
+        Api_errors.
+          [
+            not_supported_during_upgrade
+          ; feature_restricted
+          ; other_operation_in_progress
+          ; invalid_value
+          ; pgpu_in_use_by_vm
+          ; gpu_partition_helper_unavailable
+          ; gpu_partition_request_refused
+          ; gpu_partition_operation_incomplete
+          ; gpu_partitioning_status_not_reported
+          ; host_offline
+          ]
+      ~allowed_roles:_R_POOL_OP ()
+
   let destroy =
     call ~name:"destroy" ~lifecycle:[]
       ~doc:
@@ -8305,7 +8361,7 @@ module GPU_partition = struct
     create_obj ~name:_gpu_partition
       ~descr:"A hardware partition of a physical GPU (pGPU)" ~doccomments:[]
       ~gen_constructor_destructor:false ~gen_events:true ~in_db:true
-      ~lifecycle:[] ~messages:[destroy]
+      ~lifecycle:[] ~messages:[create; destroy]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
       ~contents:
