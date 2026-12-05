@@ -70,3 +70,17 @@ val assert_partition_mode_intent_accepted :
   value:API.partition_mode_intent -> unit
 (** Raises VALUE_NOT_SUPPORTED for a value this release does not accept:
     [`adopted], [`not_checked] and [`delegated] *)
+
+val host_is_live : __context:Context.t -> API.ref_host -> bool
+(** Whether the host is among the pool's live hosts *)
+
+val name_other_failed_cards :
+     __context:Context.t
+  -> first_card:API.ref_PGPU
+  -> others:(API.ref_PGPU * exn * Printexc.raw_backtrace) list
+  -> exn
+  -> exn
+(** The error that a run over several GPUs raises: the first failure, [first]
+    of [first_card], unchanged. When [others] failed too, they are logged once
+    with each one's exception, and, if the first failure is one of the GPU
+    partition errors, named at the end of its last parameter, the free message *)

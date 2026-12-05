@@ -138,3 +138,71 @@ let assert_partition_mode_intent_accepted ~value =
       refuse_value ~value "this release does not adopt a GPU yet"
   | `not_checked | `delegated ->
       refuse_value ~value "no call sets it"
+
+(* Whether the host is among the pool's live hosts *)
+let host_is_live ~__context host =
+  List.exists
+    (fun live -> Int.equal (Ref.compare live host) 0)
+    (Helpers.get_live_hosts ~__context)
+
+(* A run over several GPUs raises the first failure, whose code stays the
+   run's own. When
+   other cards failed too, and the first failure is one of the GPU partition
+   errors, they are named at the end of its last parameter, the free message,
+   and logged once with each one's exception *)
+let name_other_failed_cards ~__context ~first_card ~others first =
+  let partition_family code =
+    List.exists (String.equal code)
+      Api_errors.
+        [
+          gpu_partition_request_refused
+        ; gpu_partition_operation_incomplete
+        ; gpu_partition_helper_unavailable
+        ]
+  in
+  let uuid_of_card pgpu = Db.PGPU.get_uuid ~__context ~self:pgpu in
+  let uuid_of (pgpu, (_ : exn), (_ : Printexc.raw_backtrace)) =
+    uuid_of_card pgpu
+  in
+  match others with
+  | [] ->
+      first
+  | _ :: _ -> (
+      error "%s: %d GPUs failed, the first being %s: %s" __FUNCTION__
+        (List.length others + 1)
+        (uuid_of_card first_card)
+        (String.concat "; "
+           (Printf.sprintf "%s: %s" (uuid_of_card first_card)
+              (Printexc.to_string first)
+           :: List.map
+                (fun ((_, e, _) as failed) ->
+                  Printf.sprintf "%s: %s" (uuid_of failed) (Printexc.to_string e)
+                )
+                others
+           )
+        ) ;
+      match first with
+      | Api_errors.Server_error (code, params) when partition_family code -> (
+        match List.rev params with
+        | message :: before ->
+            Api_errors.Server_error
+              ( code
+              , List.rev
+                  (Printf.sprintf
+                     "%s; %d other GPU%s also failed: %s (see the host log)"
+                     message (List.length others)
+                     ( if List.length others = 1 then
+                         ""
+                       else
+                         "s"
+                     )
+                     (String.concat ", " (List.map uuid_of others))
+                  :: before
+                  )
+              )
+        | [] ->
+            first
+      )
+      | _ ->
+          first
+    )
