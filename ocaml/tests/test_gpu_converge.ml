@@ -922,7 +922,7 @@ let raises =
 
 (* Applies a request on a host whose status is [status], counting the wake-ups
    of the evaluation that the apply caused *)
-let wakes_after_apply ~status value =
+let wakes_after_apply ?expect_owed ~status value =
   let __context, host, pgpu = host_setup () in
   Db.Host.set_gpu_partitioning_status ~__context ~self:host ~value:status ;
   Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
@@ -934,6 +934,13 @@ let wakes_after_apply ~status value =
         ~fence:"this"
     )
     (fun () -> Xapi_gpu_partition.set_evaluation_waker ignore) ;
+  Option.iter
+    (fun owed ->
+      Alcotest.(check bool)
+        "the card is owed after the call" owed
+        (Xapi_gpu_partition.card_owed ~__context pgpu)
+    )
+    expect_owed ;
   !calls
 
 let host_wakes =
@@ -957,6 +964,16 @@ let host_wakes =
         Alcotest.(check int)
           "not woken" 0
           (wakes_after_apply ~status:`inactive `disabled)
+    )
+  ; (* Planted fault: [settle_converge] calls the wake that also fires for an
+       owed card; the request stays owed here, so it would wake once *)
+    Alcotest.test_case
+      "a setter call that leaves a GPU owed while its VM runs does not ask for \
+       another evaluation"
+      `Quick (fun () ->
+        Alcotest.(check int)
+          "not woken" 0
+          (wakes_after_apply ~expect_owed:true ~status:`active `disabled)
     )
   ]
 

@@ -1126,14 +1126,37 @@ let evaluation_waker : (unit -> unit) Atomic.t = Atomic.make ignore
 
 let set_evaluation_waker waker = Atomic.set evaluation_waker waker
 
-let wake_evaluation_if_leaving ~__context =
+(* Whether the card's stored request has not been applied yet. Read from the
+   database only *)
+let card_owed ~__context pgpu =
+  Int64.compare
+    (Db.PGPU.get_partition_requested ~__context ~self:pgpu)
+    (Db.PGPU.get_partition_applied ~__context ~self:pgpu)
+  > 0
+
+(* Runs the registered wake-up when [wanted] says so of the local host. A
+   failure to read or to wake is logged and never raised *)
+let wake_evaluation_when ~__context wanted =
   try
     let host = Helpers.get_localhost ~__context in
-    match Db.Host.get_gpu_partitioning_status ~__context ~self:host with
-    | `leaving ->
-        (Atomic.get evaluation_waker) ()
-    | `inactive | `entering | `active | `not_reported ->
-        ()
+    if wanted ~host then (Atomic.get evaluation_waker) ()
   with e ->
     warn "Waking the GPU partitioning evaluation failed: %s"
       (Printexc.to_string e)
+
+let host_is_leaving ~__context ~host =
+  match Db.Host.get_gpu_partitioning_status ~__context ~self:host with
+  | `leaving ->
+      true
+  | `inactive | `entering | `active | `not_reported ->
+      false
+
+let wake_evaluation_if_leaving ~__context =
+  wake_evaluation_when ~__context (host_is_leaving ~__context)
+
+let wake_evaluation_if_waiting ~__context =
+  wake_evaluation_when ~__context (fun ~host ->
+      host_is_leaving ~__context ~host
+      || List.exists (card_owed ~__context)
+           (Db.Host.get_PGPUs ~__context ~self:host)
+  )

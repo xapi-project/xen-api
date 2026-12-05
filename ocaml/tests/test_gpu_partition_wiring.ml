@@ -267,6 +267,120 @@ let test_halting_a_vm_without_a_vgpu_does_not_wake () =
   in
   Alcotest.(check int) "a VM with no vGPU wakes nothing" 0 calls
 
+(* -- the wake-up of a host with an owed card ------------------------------- *)
+
+(* A card of the local host whose request is [requested] and was applied
+   [applied] times *)
+let make_card ?host ~__context ~requested ~applied () =
+  let host =
+    match host with Some h -> h | None -> Helpers.get_localhost ~__context
+  in
+  let pgpu = Test_common.make_pgpu ~__context ~host () in
+  Db.PGPU.set_partition_requested ~__context ~self:pgpu ~value:requested ;
+  Db.PGPU.set_partition_applied ~__context ~self:pgpu ~value:applied ;
+  pgpu
+
+(* A VM with a vGPU, as the release block of a state reset looks for *)
+let make_vm_with_a_vgpu ~__context =
+  let vm = Test_common.make_vm ~__context () in
+  let gPU_group = Test_common.make_gpu_group ~__context () in
+  let _type =
+    Test_common.make_vgpu_type ~__context ~implementation:`nvidia ()
+  in
+  let (_ : API.ref_VGPU) =
+    Test_common.make_vgpu ~__context ~vM:vm ~gPU_group ~_type ()
+  in
+  vm
+
+let wakes_when_the_vm_is_reset ~__context ~vm value =
+  count_wakes (fun () ->
+      Xapi_vm_lifecycle.force_state_reset ~__context ~self:vm ~value
+  )
+
+(* Planted fault: [wake_evaluation_if_waiting] wakes only a leaving host *)
+let test_a_release_wakes_when_a_card_is_owed () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let (_ : API.ref_PGPU) = make_card ~__context ~requested:2L ~applied:1L () in
+  let vm = make_vm_with_a_vgpu ~__context in
+  Alcotest.(check int)
+    "one wake for the halted VM" 1
+    (wakes_when_the_vm_is_reset ~__context ~vm `Halted)
+
+(* Planted fault: [wake_evaluation_if_waiting] wakes whatever the cards say *)
+let test_a_release_wakes_nothing_when_no_card_is_owed () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let (_ : API.ref_PGPU) = make_card ~__context ~requested:2L ~applied:2L () in
+  let vm = make_vm_with_a_vgpu ~__context in
+  Alcotest.(check int)
+    "no wake for the halted VM" 0
+    (wakes_when_the_vm_is_reset ~__context ~vm `Halted)
+
+(* Planted fault: [wake_evaluation_if_waiting] looks only at the cards, and
+   this host has none *)
+let test_a_release_on_a_leaving_host_wakes () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `leaving ;
+  let vm = make_vm_with_a_vgpu ~__context in
+  Alcotest.(check int)
+    "one wake for the halted VM" 1
+    (wakes_when_the_vm_is_reset ~__context ~vm `Halted)
+
+(* A suspend leaves through the release block of a halt. The calls of a
+   migration away are in [pool_migrate] and [migrate_send], which these tests
+   cannot run. Planted fault: the call in the release block is removed *)
+let test_a_suspend_wakes_when_a_card_is_owed () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let (_ : API.ref_PGPU) = make_card ~__context ~requested:2L ~applied:1L () in
+  let vm = make_vm_with_a_vgpu ~__context in
+  Alcotest.(check int)
+    "one wake for the suspended VM" 1
+    (wakes_when_the_vm_is_reset ~__context ~vm `Suspended)
+
+(* Planted fault: [wake_evaluation_if_waiting] asks for the owed cards of every
+   host, and not of this one *)
+let test_an_owed_card_of_another_host_wakes_nothing () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let other = Test_common.make_host2 ~__context () in
+  let (_ : API.ref_PGPU) =
+    make_card ~host:other ~__context ~requested:2L ~applied:1L ()
+  in
+  let vm = make_vm_with_a_vgpu ~__context in
+  Alcotest.(check int)
+    "no wake for the halted VM" 0
+    (wakes_when_the_vm_is_reset ~__context ~vm `Halted)
+
+(* Planted fault: the wake that fails is not caught *)
+let test_a_failed_wake_does_not_fail_the_reset () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let (_ : API.ref_PGPU) = make_card ~__context ~requested:2L ~applied:1L () in
+  let vm = make_vm_with_a_vgpu ~__context in
+  Xapi_gpu_partition.set_evaluation_waker (fun () -> failwith "cannot wake") ;
+  Xapi_stdext_pervasives.Pervasiveext.finally
+    (fun () ->
+      Xapi_vm_lifecycle.force_state_reset ~__context ~self:vm ~value:`Halted
+    )
+    (fun () -> Xapi_gpu_partition.set_evaluation_waker ignore) ;
+  Alcotest.(check string)
+    "the VM is halted" "Halted"
+    (API.vm_power_state_to_string (Db.VM.get_power_state ~__context ~self:vm))
+
+(* A reboot leaves the VM running: its state is never reset to halted, so it
+   does not reach the release block. Planted fault: the call is moved out of
+   the block that tests the state *)
+let test_a_reboot_wakes_nothing () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let (_ : API.ref_PGPU) = make_card ~__context ~requested:2L ~applied:1L () in
+  let vm = make_vm_with_a_vgpu ~__context in
+  Alcotest.(check int)
+    "no wake for the running VM" 0
+    (wakes_when_the_vm_is_reset ~__context ~vm `Running)
+
 let test =
   [
     ( "every transition is inert with the default chooser"
@@ -324,5 +438,34 @@ let test =
   ; ( "halting a VM without a vGPU wakes nothing"
     , `Quick
     , test_halting_a_vm_without_a_vgpu_does_not_wake
+    )
+  ; ( "a VM's release wakes the evaluation when a card of the host is owed"
+    , `Quick
+    , test_a_release_wakes_when_a_card_is_owed
+    )
+  ; ( "a VM's release wakes nothing when no card is owed and the host is not \
+       leaving"
+    , `Quick
+    , test_a_release_wakes_nothing_when_no_card_is_owed
+    )
+  ; ( "a VM's release on a leaving host wakes the evaluation"
+    , `Quick
+    , test_a_release_on_a_leaving_host_wakes
+    )
+  ; ( "a VM's suspend wakes the evaluation when a card of the host is owed"
+    , `Quick
+    , test_a_suspend_wakes_when_a_card_is_owed
+    )
+  ; ( "a card of another host that is owed wakes nothing"
+    , `Quick
+    , test_an_owed_card_of_another_host_wakes_nothing
+    )
+  ; ( "a failed wake does not fail the VM's state reset"
+    , `Quick
+    , test_a_failed_wake_does_not_fail_the_reset
+    )
+  ; ( "a VM reboot does not wake the evaluation"
+    , `Quick
+    , test_a_reboot_wakes_nothing
     )
   ]
