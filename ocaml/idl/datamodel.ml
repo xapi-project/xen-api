@@ -7926,6 +7926,27 @@ module GPU_group = struct
         )
       ~allowed_roles:_R_READ_ONLY ()
 
+  let set_partition_mode_intent =
+    call ~name:"set_partition_mode_intent" ~lifecycle:[]
+      ~doc:
+        "Store what an administrator asks of the GPUs of this group whose own \
+         request is 'inherited'. Refused during a pool update or upgrade, also \
+         while the hosts' versions differ with no rolling pool upgrade marked. \
+         Only 'inherited' is accepted for now"
+      ~params:
+        [
+          (Ref _gpu_group, "self", "The GPU group")
+        ; ( partition_mode_intent
+          , "value"
+          , "The request. Only 'inherited' is accepted for now"
+          )
+        ]
+      ~errs:
+        [
+          Api_errors.value_not_supported; Api_errors.not_supported_during_upgrade
+        ]
+      ~allowed_roles:_R_POOL_OP ()
+
   let allocation_algorithm =
     Enum
       ( "allocation_algorithm"
@@ -7954,6 +7975,7 @@ module GPU_group = struct
         ; update_enabled_VGPU_types
         ; update_supported_VGPU_types
         ; get_remaining_capacity
+        ; set_partition_mode_intent
         ]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
@@ -7992,6 +8014,11 @@ module GPU_group = struct
             ~lifecycle:[(Published, rel_vgpu_productisation, "")]
             "enabled_VGPU_types"
             "vGPU types supported on at least one of the pGPUs in this group"
+        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent ~lifecycle:[]
+            ~default_value:(Some (VEnum "inherited")) "partition_mode_intent"
+            "What an administrator asks of the GPUs of this group whose own \
+             request is 'inherited', set with set_partition_mode_intent. \
+             'inherited' means no request on this group"
         ]
       ()
 end

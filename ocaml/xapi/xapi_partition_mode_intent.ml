@@ -62,16 +62,39 @@ let assert_gpu_partitioning_can_be_turned_on ~__context =
   assert_gpu_partitioning_can_be_enabled ~__context ;
   assert_every_host_reported_gpu_partitioning ~__context
 
-(* The request that a GPU follows: its own, or, when it has none, [enabled]
-   while it holds partition rows, else [disabled] *)
-let resolve ~has_rows = function
-  | `inherited ->
-      if has_rows () then
-        `enabled
-      else
-        `disabled
+(* The request that a GPU follows: its own when it has one. When it has none,
+   its group's, which [group] reads and which is read only then. A GPU that
+   holds partition rows follows [enabled] when its group asks nothing or
+   adopts, so that rows are never left to a GPU that nobody asked to divide; a
+   group's own request reaches the GPUs that follow it even when they hold
+   rows *)
+let resolve ~has_rows ~group = function
+  | `inherited -> (
+    match group () with
+    | (`enabled | `disabled | `not_checked | `delegated) as asked ->
+        asked
+    | `inherited ->
+        if has_rows () then
+          `enabled
+        else
+          `disabled
+    | `adopted ->
+        if has_rows () then
+          `enabled
+        else
+          `adopted
+  )
   | (`enabled | `disabled | `adopted | `not_checked | `delegated) as own ->
       own
+
+(* What the GPU's group asks of the GPUs that follow it; a GPU with no group
+   follows no request *)
+let group_request ~__context ~self =
+  let group = Db.PGPU.get_GPU_group ~__context ~self in
+  if Db.is_valid_ref __context group then
+    Db.GPU_group.get_partition_mode_intent ~__context ~self:group
+  else
+    `inherited
 
 (* Whether the database holds a partition row of the GPU *)
 let holds_rows ~__context ~pgpu =
@@ -84,33 +107,34 @@ let holds_rows ~__context ~pgpu =
 (* Whether storing the request would make the GPU divided, or adopted, by its
    effect: the pool's checks for turning partitioning on apply then, whatever
    the value's name *)
-let turns_on ~value ~has_rows =
-  match resolve ~has_rows value with
+let turns_on ~value ~has_rows ~group =
+  match resolve ~has_rows ~group value with
   | `enabled | `adopted ->
       true
   | `disabled | `inherited | `not_checked | `delegated ->
       false
 
+(* The refusal of a value, with the reason the administrator is given *)
+let refuse_value ~value reason =
+  raise
+    Api_errors.(
+      Server_error
+        ( value_not_supported
+        , [
+            "partition_mode_intent"
+          ; API.partition_mode_intent_to_string value
+          ; reason
+          ]
+        )
+    )
+
 (* A call sets one request at a time, and only the ones that the convergence
    is built for are accepted *)
 let assert_partition_mode_intent_accepted ~value =
-  let refuse reason =
-    raise
-      Api_errors.(
-        Server_error
-          ( value_not_supported
-          , [
-              "partition_mode_intent"
-            ; API.partition_mode_intent_to_string value
-            ; reason
-            ]
-          )
-      )
-  in
   match value with
   | `enabled | `disabled | `inherited ->
       ()
   | `adopted ->
-      refuse "this release does not adopt a GPU yet"
+      refuse_value ~value "this release does not adopt a GPU yet"
   | `not_checked | `delegated ->
-      refuse "no call sets it"
+      refuse_value ~value "no call sets it"

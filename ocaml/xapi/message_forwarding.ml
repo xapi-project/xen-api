@@ -6327,6 +6327,13 @@ functor
             Local.GPU_group.destroy ~__context ~self
         )
 
+      let set_partition_mode_intent ~__context ~self ~value =
+        info
+          "GPU_group.set_partition_mode_intent: gpu_group = '%s'; value = '%s'"
+          (gpu_group_uuid ~__context self)
+          (API.partition_mode_intent_to_string value) ;
+        Local.GPU_group.set_partition_mode_intent ~__context ~self ~value
+
       let update_enabled_VGPU_types ~__context ~self =
         info "GPU_group.update_enabled_VGPU_types: gpu_group = '%s'"
           (gpu_group_uuid ~__context self) ;

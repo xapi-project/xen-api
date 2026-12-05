@@ -29,6 +29,9 @@ let resolves_enabled ~__context ~pgpu =
       ~has_rows:(fun () ->
         Xapi_partition_mode_intent.holds_rows ~__context ~pgpu
       )
+      ~group:(fun () ->
+        Xapi_partition_mode_intent.group_request ~__context ~self:pgpu
+      )
       (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
   with
   | `enabled ->

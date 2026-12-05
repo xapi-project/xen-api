@@ -47,3 +47,14 @@ val get_remaining_capacity :
   -> self:[`GPU_group] Ref.t
   -> vgpu_type:[`VGPU_type] Ref.t
   -> int64
+
+val set_partition_mode_intent :
+     __context:Context.t
+  -> self:[`GPU_group] Ref.t
+  -> value:API.partition_mode_intent
+  -> unit
+(** Raises NOT_SUPPORTED_DURING_UPGRADE as
+    {!Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled} does,
+    then VALUE_NOT_SUPPORTED for every value but [`inherited]; [`enabled] and
+    [`disabled] are not accepted on a GPU group yet. Otherwise stores the value
+    on the group, a pool-wide record: no host is called *)

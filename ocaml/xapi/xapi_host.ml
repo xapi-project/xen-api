@@ -3298,8 +3298,8 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
 (* What a GPU's stored request asks of a converge: [turn_off] runs for a
    request that is [disabled] itself, [converge] for one that resolves to
    enabled, and nothing runs for the others. An [inherited] request that
-   resolves to disabled is left alone: a GPU with no request and no partition
-   rows was never divided by a request. The result is what the run returned,
+   resolves to disabled is left alone: a GPU with no request, no partition
+   rows and a group that asks nothing was never divided by a request. The result is what the run returned,
    or what [nothing ()] returns when nothing ran: it marks the request as
    applied, so that a request that resolves to nothing is not owed and is not
    run again. Before any read or step, a host behind the pool's newest version
@@ -3309,6 +3309,9 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
 let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~converge ~turn_off
     ~nothing =
   let has_rows () = Xapi_partition_mode_intent.holds_rows ~__context ~pgpu in
+  let group () =
+    Xapi_partition_mode_intent.group_request ~__context ~self:pgpu
+  in
   let nothing () =
     debug "%s: GPU %s: nothing to apply for request %s" __FUNCTION__
       (Db.PGPU.get_uuid ~__context ~self:pgpu)
@@ -3325,7 +3328,7 @@ let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~converge ~turn_off
         else
           turn_off ()
     | `inherited | `enabled | `adopted | `not_checked | `delegated -> (
-      match Xapi_partition_mode_intent.resolve ~has_rows value with
+      match Xapi_partition_mode_intent.resolve ~has_rows ~group value with
       | `enabled ->
           converge ()
       | `inherited | `disabled | `adopted | `not_checked | `delegated ->
