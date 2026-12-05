@@ -357,7 +357,7 @@ let exec_step ~__context ~card ~write = function
     | Unknown_outcome message ->
         Error (Outcome_unknown message)
   )
-  | Order.Vf_enable | Order.Divide _ | Order.Undivide _ ->
+  | Order.Vf_enable | Order.Divide _ | Order.Restore _ | Order.Undivide _ ->
       raise
         (Api_errors.Server_error
            ( Api_errors.internal_error

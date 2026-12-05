@@ -96,8 +96,13 @@ val settle : cap:int -> attempts -> card:API.ref_PGPU -> verdict -> outcome
     error, [Occupied] is not an error *)
 
 val card_occupied : __context:Context.t -> card:API.ref_PGPU -> bool
+
+val card_occupied_by_shown_rows :
+  __context:Context.t -> card:API.ref_PGPU -> bool
 (** Whether a VGPU is resident or scheduled to be resident on the GPU, or
-    occupies one of its partitions *)
+    occupies one of its partitions: those of rows that the last read showed
+    only. The drain keeps {!card_occupied}, which counts every row, as it
+    waits for each VM before it removes anything *)
 
 val record :
   __context:Context.t -> card:API.ref_PGPU -> Gpu_partition_probe.reply -> unit

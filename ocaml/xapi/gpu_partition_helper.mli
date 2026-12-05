@@ -75,6 +75,31 @@ val set_mig_mode_locked :
     lists none, or one that is not positive or is over 60 s. Run it with
     {!run_helper_within}. *)
 
+val create_instances_locked :
+     lock:Gpu_lock.t
+  -> run:(timeout:Mtime.Span.t -> string list -> Gpu_partition_probe.run_result)
+  -> string
+  -> instances:(int * int) list
+  -> Gpu_partition_probe.create_outcome
+(** Creates, on the GPU at a PCI address, the GPU instance of each (profile id,
+    placement start) pair, each with a compute instance spanning it. As
+    {!set_mig_mode_locked}: [run] first lists the helper's commands, to find
+    that it has the create command and a driver that allows it, and the
+    command then runs with [lock]'s lock arguments, the helper taking the host
+    GPU lock exclusive. A lock that is not got, or not engaged, is
+    [Create_refused (Lock_refused _)]: nothing ran. The create command waits
+    for the lock, the maximum duration the helper lists for the command, and
+    2 s; for 27 s in all when the helper lists none, or one that is not
+    positive or is over 60 s. Run it with {!run_helper_within}. *)
+
+val check_create_offered :
+     run:(timeout:Mtime.Span.t -> string list -> Gpu_partition_probe.run_result)
+  -> (unit, Gpu_partition_probe.refusal) result
+(** Whether the helper lists the create command and the driver allows it: the
+    version run of {!create_instances_locked}, which reads no card and takes no
+    lock, so it can run before the card's MIG mode is turned on. Run it with
+    {!run_helper_within} *)
+
 val read_cards_of_host :
      __context:Context.t
   -> host:API.ref_host

@@ -71,6 +71,8 @@ let runs (planned : (string, string, _) plan) =
           "vf_enable"
       | Divide c ->
           "divide " ^ c
+      | Restore c ->
+          "restore " ^ c
       | Destroy d ->
           "destroy " ^ d
       | Undivide d ->
@@ -93,6 +95,18 @@ let division c = function
       [string_of_refusal Partitions_without_vfs]
   | Error refusal ->
       [string_of_refusal refusal]
+
+(* A restore into [c], planned from a divided GPU with VFs, or the start
+   found *)
+let restoration c = function
+  | Ok (Vfs_enabled (Divided empty)) ->
+      runs (restore c empty)
+  | ( Ok
+        ( Vfs_disabled (Undivided _ | Divided _)
+        | Vfs_enabled (Undivided _)
+        | Holding _ )
+    | Error _ ) as other ->
+      [start other]
 
 (* [teardown] planned from a divided GPU with VFs, or the start found *)
 let teardown_with_vfs teardown = function
@@ -134,6 +148,10 @@ let transcripts =
       ["vf_enable"; "divide 4g"]
   ; lists "a division with the VFs enabled only divides" (division "4g")
       ~vfs:(Some 16) ~mode:(Some Disabled) Absent ["divide 4g"]
+  ; (* Planted fault: [Order.restore] builds [Divide c :: before] *)
+    lists "a restore on a divided GPU builds the restore step, not the divide"
+      (restoration "4g") ~vfs:(Some 16) ~mode:(Some Enabled) Present
+      ["restore 4g"]
   ; lists "a destruction keeps the GPU divided"
       (teardown_with_vfs (destroy "1"))
       ~vfs:(Some 16) ~mode:(Some Enabled) Present ["destroy 1"]

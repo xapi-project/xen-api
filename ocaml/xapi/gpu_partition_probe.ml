@@ -537,6 +537,8 @@ type refusal =
   | Expect_mismatch of string
   | Lock_refused of string
   | Helper_refused of string
+  | Row_without_profile_id of string
+  | No_vfs_on_card of string
 
 let refusal_reason = function
   | No_write_verb ->
@@ -551,6 +553,10 @@ let refusal_reason = function
       "gpu_lock_refused"
   | Helper_refused _ ->
       "helper_refused"
+  | Row_without_profile_id _ ->
+      "profile_id_unknown"
+  | No_vfs_on_card _ ->
+      "vfs_not_enabled"
 
 let refusal_message = function
   | No_write_verb ->
@@ -564,7 +570,9 @@ let refusal_message = function
   | In_use message
   | Expect_mismatch message
   | Lock_refused message
-  | Helper_refused message ->
+  | Helper_refused message
+  | Row_without_profile_id message
+  | No_vfs_on_card message ->
       message
 
 type destroy_outcome =
@@ -572,6 +580,17 @@ type destroy_outcome =
   | Refused of refusal
   | Incomplete of string
   | Unknown_outcome of string
+
+(* What a run of the create command did *)
+type create_outcome =
+  | Create_done  (** the helper reports the instances created *)
+  | Create_refused of refusal  (** it changed nothing *)
+  | Create_partly of string
+      (** a create failed and the rollback did not finish: instances that this
+          call made remain *)
+  | Create_unknown of string
+      (** it may or may not have changed the card: no answer, or one that is
+          not understood *)
 
 (* What a run of the mode command did *)
 type mode_outcome =
@@ -592,6 +611,8 @@ type mode_outcome =
 let version_args = ["--version"; Printf.sprintf "--schema=%d" schema_major]
 
 let destroy_command = "mig --destroy-instance"
+
+let create_command = "mig --create-instances"
 
 let mode_command = "--multi-instance-gpu"
 
@@ -627,6 +648,20 @@ let destroy_args ~bdf ~profile_id ~start =
   ; "--id=" ^ bdf
   ; "--destroy-instance"
   ; Printf.sprintf "--expect=%d:%d" profile_id start
+  ; Printf.sprintf "--schema=%d" schema_major
+  ]
+
+let create_args ~bdf ~instances =
+  [
+    "mig"
+  ; "--id=" ^ bdf
+  ; "--create-instances"
+  ; "--instances="
+    ^ String.concat ","
+        (List.map
+           (fun (profile_id, start) -> Printf.sprintf "%d:%d" profile_id start)
+           instances
+        )
   ; Printf.sprintf "--schema=%d" schema_major
   ]
 
@@ -687,9 +722,34 @@ let check_verb ~command run = Result.map ignore (check_verb_budget ~command run)
 
 let check_write_verb = check_verb ~command:destroy_command
 
-(* What a run of the destroy command did. The lock's own refusals are given
-   back, for the caller to say with the lock's words *)
-let decode_destroy :
+(* The kinds of a create that failed after it began: the card may have
+   changed, at any exit code *)
+let may_have_changed : Write_wire.Write.Error_kind.t option -> bool = function
+  | Some (Known (Write (Ci_create_failed | Rollback_failed))) ->
+      true
+  | Some
+      (Known
+         ( Write
+             ( Expect_mismatch
+             | Vgpu_resident
+             | Ci_destroyed_gi_kept
+             | Instances_present
+             | Activation_pending
+             | No_vfs
+             | Placement_occupied
+             | Insufficient_resources
+             | Invalid_argument )
+         | Common _ )
+        )
+  | Some (Unknown _)
+  | None ->
+      false
+
+(* What a run of a command that destroys or creates instances did, [succeeded]
+   saying which results of its report are the success. The lock's own refusals
+   are given back, for the caller to say with the lock's words *)
+
+let decode_write ~succeeded :
     run_result -> (destroy_outcome, [`Lock_timeout | `Lock_unsafe]) result =
   function
   | Error (Helper_absent | Helper_not_executable) ->
@@ -713,12 +773,13 @@ let decode_destroy :
             None
       in
       match (exit, reply) with
-      | ( Some 0
-        , Some {data= {report= Some {result= Known (Destroyed | Absent); _}}; _}
-        ) ->
+      | Some 0, Some {data= {report= Some {result= Known result; _}}; _}
+        when succeeded result ->
           Ok Reported
       | Some 0, _ ->
           Ok (Unknown_outcome "the helper's report was not understood")
+      | (Some _ | None), _ when may_have_changed kind ->
+          Ok (Incomplete message)
       | Some (2 | 75 | 77), _ -> (
         match kind with
         | Some (Known (Write Expect_mismatch)) ->
@@ -731,13 +792,21 @@ let decode_destroy :
             Ok (Refused No_write_verb)
         | Some (Known (Common No_permission)) ->
             Ok (Refused (Helper_refused message))
+        | Some (Known (Write No_vfs)) ->
+            Ok (Refused (No_vfs_on_card message))
+        | Some (Known (Write Placement_occupied)) ->
+            Ok (Refused (In_use message))
         | Some
             (Known
                ( Write
                    ( Vgpu_resident
                    | Ci_destroyed_gi_kept
                    | Instances_present
-                   | Activation_pending )
+                   | Activation_pending
+                   | Insufficient_resources
+                   | Invalid_argument
+                   | Ci_create_failed
+                   | Rollback_failed )
                | Common _ )
               )
         | Some (Unknown _)
@@ -746,14 +815,49 @@ let decode_destroy :
       )
       (* These exits are given only before the card is touched: a usage
          error, a library that is not there, a card or library that refuses
-         the destroy call itself. A failure after the first destroy is given
-         as the partly done exit, so these are a refusal *)
+         the destroy or create call itself. A failure after the first destroy
+         or create is given as the partly done exit, so these are a refusal.
+         The kinds of a create that failed after it began are
+         [Incomplete] before this, at any exit *)
       | Some (1 | 64 | 69), _ ->
           Ok (Refused (Helper_refused message))
       | Some 3, _ ->
           Ok (Incomplete message)
       | Some _, _ | None, _ ->
           Ok (Unknown_outcome message)
+    )
+
+let decode_destroy =
+  decode_write ~succeeded:(function
+    | Write_wire.Write.Outcome.Destroyed | Absent ->
+        true
+    | Set | Already | Created ->
+        false
+    )
+
+(* The create command shares the destroy's exits: a refusal before the card is
+   touched (2), a refusal by the card after which the call was rolled back (1),
+   and a partly done call (3) *)
+let decode_create run =
+  Result.map
+    (function
+      | Reported ->
+          Create_done
+      | Refused refusal ->
+          Create_refused refusal
+      | Incomplete message ->
+          Create_partly message
+      | Unknown_outcome message ->
+          Create_unknown message
+      )
+    (decode_write
+       ~succeeded:(function
+         | Write_wire.Write.Outcome.Created ->
+             true
+         | Destroyed | Absent | Set | Already ->
+             false
+         )
+       run
     )
 
 let mode_args ~bdf ~enable =
@@ -796,7 +900,11 @@ let decode_mode :
       | ( Some 0
         , Some
             {
-              data= {report= Some {result= Known Set; mig_mode; partition= _}}
+              data=
+                {
+                  report=
+                    Some {result= Known Set; mig_mode; partition= _; created= _}
+                }
             ; _
             } ) ->
           Ok (Mode_set mig_mode)
@@ -804,7 +912,16 @@ let decode_mode :
         , Some
             {
               data=
-                {report= Some {result= Known Already; mig_mode; partition= _}}
+                {
+                  report=
+                    Some
+                      {
+                        result= Known Already
+                      ; mig_mode
+                      ; partition= _
+                      ; created= _
+                      }
+                }
             ; _
             } ) ->
           Ok (Mode_already mig_mode)
@@ -827,7 +944,15 @@ let decode_mode :
         | Some
             (Known
                ( Write
-                   (Expect_mismatch | Ci_destroyed_gi_kept | Activation_pending)
+                   ( Expect_mismatch
+                   | Ci_destroyed_gi_kept
+                   | Activation_pending
+                   | No_vfs
+                   | Placement_occupied
+                   | Insufficient_resources
+                   | Invalid_argument
+                   | Ci_create_failed
+                   | Rollback_failed )
                | Common _ )
               )
         | Some (Unknown _)

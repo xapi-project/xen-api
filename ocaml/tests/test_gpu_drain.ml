@@ -383,6 +383,49 @@ let occupancy =
       false
   ]
 
+let occupied_through_row ~state ~shown_only () =
+  let __context = Test_common.make_test_database () in
+  let host = Test_common.make_host ~__context () in
+  let card = Test_common.make_pgpu ~__context ~host () in
+  let partition =
+    Test_common.make_gpu_partition ~__context ~pGPU:card ~state ()
+  in
+  ignore (Test_common.make_vgpu ~__context ~resident_on_partition:partition ()) ;
+  if shown_only then
+    Drain.card_occupied_by_shown_rows ~__context ~card
+  else
+    Drain.card_occupied ~__context ~card
+
+let rows_not_shown =
+  [
+    Alcotest.test_case
+      "a VGPU bound only to a row that the read did not show does not occupy"
+      `Quick (fun () ->
+        Alcotest.(check bool)
+          "occupied" false
+          (occupied_through_row ~state:`pending ~shown_only:true ())
+    )
+  ; Alcotest.test_case "a VGPU bound to a row that the read shows occupies"
+      `Quick (fun () ->
+        Alcotest.(check bool)
+          "occupied" true
+          (occupied_through_row ~state:`present ~shown_only:true ())
+    )
+  ; Alcotest.test_case "a VGPU bound to a row that is being destroyed occupies"
+      `Quick (fun () ->
+        Alcotest.(check bool)
+          "occupied" true
+          (occupied_through_row ~state:`destroying ~shown_only:true ())
+    )
+  ; Alcotest.test_case
+      "the check that counts every row still counts a row not shown" `Quick
+      (fun () ->
+        Alcotest.(check bool)
+          "occupied" true
+          (occupied_through_row ~state:`pending ~shown_only:false ())
+    )
+  ]
+
 let test_record_pending_disable () =
   let __context = Test_common.make_test_database () in
   let host = Test_common.make_host ~__context () in
@@ -450,4 +493,4 @@ let occupancy =
         test_partition_occupant
     ]
 
-let test = drains @ recording @ nexts @ settling @ occupancy
+let test = drains @ recording @ nexts @ settling @ occupancy @ rows_not_shown
