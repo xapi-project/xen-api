@@ -139,6 +139,21 @@ type 'held hold = ('held -> unit) -> [`Ran | `Busy]
    waits for them is refused as busy: the one name, for every such refusal *)
 let apply_operation_type = "apply_gpu_partitioning"
 
+(* The answer of a GPU whose partitioning is being applied by another
+   operation: OTHER_OPERATION_IN_PROGRESS, as for the host *)
+let pgpu_busy pgpu =
+  Api_errors.(
+    Server_error
+      ( other_operation_in_progress
+      , [
+          "PGPU"
+        ; Ref.string_of pgpu
+        ; apply_operation_type
+        ; Ref.string_of Ref.null
+        ]
+      )
+  )
+
 let refuse code args = raise (Api_errors.Server_error (code, args))
 
 let vm_refs ~__context vgpus =

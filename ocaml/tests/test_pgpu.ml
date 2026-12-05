@@ -1169,6 +1169,436 @@ let test_set_partition_mode_intent =
       )
     ]
 
+(*--- The VF set-up mutexes ---*)
+
+let zero = Mtime.Span.zero
+
+let card_a = Xcp_pci.address_of_string "0000:3b:00.0"
+
+let card_a_second_device = Xcp_pci.address_of_string "0000:3b:01.0"
+
+let card_b = Xcp_pci.address_of_string "0000:86:00.0"
+
+let card_c = Xcp_pci.address_of_string "0000:01:00.0"
+
+let card_in_domain_one = Xcp_pci.address_of_string "0001:00:00.0"
+
+let card_late = Xcp_pci.address_of_string "0000:ff:00.0"
+
+let host_mutex = Xapi_pgpu.nvidia_vf_setup_mutex
+
+let card_mutex = Xapi_pgpu.card_vf_setup_mutex
+
+let engage engaged =
+  Xapi_pgpu.set_gpu_lock_engaged ~timeout:zero engaged
+  |> Result.iter_error Alcotest.fail
+
+(* Runs [f] with the flag at [engaged], and leaves it false *)
+let with_flag engaged f =
+  engage engaged ;
+  Fun.protect ~finally:(fun () -> engage false) f
+
+let holding mutex f =
+  Mutex.lock mutex ;
+  Fun.protect ~finally:(fun () -> Mutex.unlock mutex) f
+
+let is_free mutex = Mutex.try_lock mutex && (Mutex.unlock mutex ; true)
+
+let same_mutex =
+  Alcotest.testable (fun fmt _ -> Fmt.string fmt "a mutex") ( == )
+
+(* A take that only records the mutex, after [before] ran on the first take *)
+let recording ?(before = ignore) taken =
+  let first = ref true in
+  fun mutex run ->
+    if !first then (
+      first := false ;
+      before ()
+    ) ;
+    taken := mutex :: !taken ;
+    Ok (run ())
+
+let taken_for card ?before () =
+  let taken = ref [] and ran = ref 0 in
+  let (_ : (unit, unit) result) =
+    Xapi_pgpu.with_vf_setup_mutex_using ~take:(recording ?before taken) card
+      (fun () -> incr ran
+    )
+  in
+  (List.rev !taken, !ran)
+
+let test_gated_takes_the_card_mutex () =
+  with_flag true (fun () ->
+      Alcotest.(check (pair (list same_mutex) int))
+        "the card's mutex, once"
+        ([card_mutex card_a], 1)
+        (taken_for card_a ())
+  )
+
+let test_ungated_keeps_the_single_mutex () =
+  Alcotest.(check (pair (list same_mutex) int))
+    "the host's mutex, once" ([host_mutex], 1) (taken_for card_a ()) ;
+  Alcotest.(check (list same_mutex))
+    "the same for another card" [host_mutex]
+    (fst (taken_for card_b ()))
+
+let test_each_card_has_its_own_mutex () =
+  with_flag true (fun () ->
+      Alcotest.(check bool)
+        "two cards, two mutexes" false
+        (card_mutex card_a == card_mutex card_b) ;
+      Alcotest.check same_mutex "a card keeps its mutex" (card_mutex card_a)
+        (card_mutex card_a)
+  )
+
+let test_start_that_read_the_flag_before_engage () =
+  Fun.protect
+    ~finally:(fun () -> engage false)
+    (fun () ->
+      Alcotest.(check (pair (list same_mutex) int))
+        "the host's mutex, let go, then the card's; the step ran once"
+        ([host_mutex; card_mutex card_a], 1)
+        (taken_for card_a ~before:(fun () -> engage true) ())
+    )
+
+let test_start_that_read_the_flag_before_disengage () =
+  with_flag true (fun () ->
+      Alcotest.(check (pair (list same_mutex) int))
+        "the card's mutex, let go, then the host's; the step ran once"
+        ([card_mutex card_a; host_mutex], 1)
+        (taken_for card_a ~before:(fun () -> engage false) ())
+  )
+
+let test_engage_takes_no_card_mutex () =
+  ignore (card_mutex card_a) ;
+  holding (card_mutex card_a) (fun () ->
+      Alcotest.(check (result bool string))
+        "engaged while a card's mutex is held" (Ok false)
+        (Xapi_pgpu.set_gpu_lock_engaged ~timeout:zero true)
+  ) ;
+  engage false
+
+let test_engage_refused_while_the_host_mutex_is_held () =
+  holding host_mutex (fun () ->
+      Alcotest.(check bool)
+        "refused" true
+        (Result.is_error (Xapi_pgpu.set_gpu_lock_engaged ~timeout:zero true))
+  ) ;
+  Alcotest.(check bool) "still not engaged" false (Xapi_pgpu.gpu_lock_engaged ())
+
+let test_unchanged_value_takes_no_card_mutex () =
+  with_flag true (fun () ->
+      holding (card_mutex card_a) (fun () ->
+          Alcotest.(check (result bool string))
+            "engaged again while a card's mutex is held" (Ok true)
+            (Xapi_pgpu.set_gpu_lock_engaged ~timeout:zero true)
+      )
+  )
+
+let test_disengage_waits_for_every_card () =
+  with_flag true (fun () ->
+      ignore (card_mutex card_a) ;
+      holding (card_mutex card_b) (fun () ->
+          Alcotest.(check bool)
+            "refused while one card's VF set-up runs" true
+            (Result.is_error
+               (Xapi_pgpu.set_gpu_lock_engaged ~timeout:zero false)
+            )
+      )
+  )
+
+let test_refused_disengage_leaves_the_flag_engaged () =
+  with_flag true (fun () ->
+      holding (card_mutex card_b) (fun () ->
+          ignore (Xapi_pgpu.set_gpu_lock_engaged ~timeout:zero false)
+      ) ;
+      Alcotest.(check bool) "engaged" true (Xapi_pgpu.gpu_lock_engaged ())
+  )
+
+let test_refused_disengage_lets_every_mutex_go () =
+  with_flag true (fun () ->
+      ignore (card_mutex card_a) ;
+      holding (card_mutex card_b) (fun () ->
+          ignore (Xapi_pgpu.set_gpu_lock_engaged ~timeout:zero false) ;
+          Alcotest.(check (list bool))
+            "the host's and card a's mutexes are free" [true; true]
+            [is_free host_mutex; is_free (card_mutex card_a)]
+      )
+  )
+
+let test_disengage_lets_every_mutex_go_with_the_flag () =
+  with_flag true (fun () ->
+      ignore (card_mutex card_a) ;
+      engage false ;
+      Alcotest.(check (list bool))
+        "not engaged, and every mutex free" [false; true; true; true]
+        [
+          Xapi_pgpu.gpu_lock_engaged ()
+        ; is_free host_mutex
+        ; is_free (card_mutex card_a)
+        ; is_free (card_mutex card_b)
+        ]
+  )
+
+let every_card ?take f =
+  let take =
+    match take with
+    | Some take ->
+        take
+    | None ->
+        Xapi_pgpu.take_within (Clock.Timer.start ~duration:Mtime.Span.(1 * s))
+  in
+  Xapi_pgpu.with_every_card_vf_setup_mutex ~take f
+
+let test_disengage_holds_every_card_until_the_flag_is_set () =
+  let all = [card_a; card_b; card_c] in
+  (* the mutexes are looked up first: the lookup takes the table's mutex,
+     which the function holds while it runs *)
+  let mutexes = List.map card_mutex all in
+  Alcotest.(check (result (list bool) unit))
+    "no card's mutex is free while the function runs"
+    (Ok (List.map (fun _ -> false) all))
+    (every_card (fun _ -> List.map is_free mutexes))
+
+let test_disengage_takes_cards_in_address_order () =
+  let cards =
+    [card_in_domain_one; card_b; card_a_second_device; card_a; card_c]
+  in
+  List.iter (fun card -> ignore (card_mutex card)) cards ;
+  let wanted =
+    List.map card_mutex
+      [card_c; card_a; card_a_second_device; card_b; card_in_domain_one]
+  in
+  let taken = ref [] in
+  let take mutex run =
+    taken := mutex :: !taken ;
+    Ok (run ())
+  in
+  let (_ : (unit, unit) result) = every_card ~take (fun _ -> ()) in
+  let ours m = List.exists (fun w -> w == m) wanted in
+  Alcotest.(check (list same_mutex))
+    "by domain, bus, device and function" wanted
+    (List.filter ours (List.rev !taken))
+
+let test_disengage_takes_a_card_that_asked_late () =
+  ignore (card_mutex card_a) ;
+  let taken = ref [] in
+  let take =
+    recording ~before:(fun () -> ignore (card_mutex card_late)) taken
+  in
+  let (_ : (unit, unit) result) = every_card ~take (fun _ -> ()) in
+  Alcotest.(check bool)
+    "the late card's mutex was taken before the function ran" true
+    (List.exists (fun m -> m == card_mutex card_late) !taken)
+
+(* The lock of a private directory, held by another holder as a running
+   sriov-manage is, so that a take of it is refused as busy. The returned
+   function releases the lock and removes the directories *)
+let busy_gpu_lock () =
+  let base =
+    List.find Sys.file_exists ["/dev/shm"; Filename.get_temp_dir_name ()]
+  in
+  let dir =
+    Filename.concat base
+      (Printf.sprintf "pgpu-lock-%d-%d" (Unix.getpid ()) (Random.bits ()))
+  in
+  Unix.mkdir dir 0o700 ;
+  let parent = Unix.realpath dir in
+  let dir = parent ^ "/lock" in
+  Unix.mkdir dir 0o700 ;
+  let file = dir ^ "/host.lock" in
+  Xapi_stdext_unix.Unixext.write_string_to_file ~perms:0o600 file "" ;
+  let lock = Gpu_lock.create ~dir ~engaged:(fun () -> true) () in
+  let take () =
+    Gpu_lock.with_lock lock
+      (Vf_enable (Xcp_pci.address_of_string "0000:3b:00.0"))
+      ~timeout:Mtime.Span.(100 * ms)
+      (fun ~keep_fds:_ ~bounds:_ -> ())
+  in
+  let holder = Unix.openfile file [Unix.O_RDONLY; Unix.O_CLOEXEC] 0 in
+  assert (Xapi_stdext_unix.Unixext.flock_try holder ~exclusive:true) ;
+  let release () =
+    Unix.close holder ;
+    (* the directories hold only the lock file this test made *)
+    Sys.remove file ;
+    Unix.rmdir dir ;
+    Unix.rmdir parent
+  in
+  (take, release)
+
+(* Planted fault: with_busy_vf_setup_answer lets the refusal through, which
+   reaches the client as INTERNAL_ERROR *)
+let test_start_refused_late_by_the_gpu_lock () =
+  let __context = T.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pf =
+    T.make_pci ~__context ~host ~vendor_id:"10de" ~pci_id:"0000:3b:00.0" ()
+  in
+  let pgpu = T.make_pgpu ~__context ~pCI:pf ~host () in
+  let take, release = busy_gpu_lock () in
+  let answer =
+    Fun.protect ~finally:release (fun () ->
+        try
+          Xapi_host.with_busy_vf_setup_answer ~__context ~pf take ;
+          None
+        with Api_errors.Server_error (code, args) -> Some (code, args)
+    )
+  in
+  Alcotest.(check (option (pair string (list string))))
+    "OTHER_OPERATION_IN_PROGRESS, not INTERNAL_ERROR"
+    (Some
+       ( Api_errors.other_operation_in_progress
+       , [
+           "PGPU"
+         ; Ref.string_of pgpu
+         ; Xapi_gpu_partition.apply_operation_type
+         ; Ref.string_of Ref.null
+         ]
+       )
+    )
+    answer
+
+(* How a call ends, for the cases where the answer must stay what it was *)
+let ending f =
+  try f () ; "returned" with
+  | Gpu_lock.Refused _ ->
+      "the lock's own refusal"
+  | Api_errors.Server_error (code, _) ->
+      code
+
+let pci_with_pgpus ~__context ~host n =
+  let pf =
+    T.make_pci ~__context ~host ~vendor_id:"10de" ~pci_id:"0000:3b:00.0" ()
+  in
+  for _ = 1 to n do
+    ignore (T.make_pgpu ~__context ~pCI:pf ~host ())
+  done ;
+  pf
+
+let check_busy_refusal_of_pci_with_pgpus n =
+  let __context = T.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pf = pci_with_pgpus ~__context ~host n in
+  let take, release = busy_gpu_lock () in
+  Fun.protect ~finally:release (fun () ->
+      Alcotest.(check string)
+        "the refusal reaches the caller as the lock gave it"
+        "the lock's own refusal"
+        (ending (fun () ->
+             Xapi_host.with_busy_vf_setup_answer ~__context ~pf take
+         )
+        )
+  )
+
+(* Planted fault: the mapping ignores the PGPU count and answers
+   OTHER_OPERATION_IN_PROGRESS, naming a GPU that does not exist *)
+let test_refusal_of_a_pci_without_pgpus_keeps_its_error () =
+  check_busy_refusal_of_pci_with_pgpus 0
+
+(* Planted fault: the mapping takes the first of the PGPUs and answers
+   OTHER_OPERATION_IN_PROGRESS for it *)
+let test_refusal_of_a_pci_with_two_pgpus_keeps_its_error () =
+  check_busy_refusal_of_pci_with_pgpus 2
+
+(* Planted fault: the mapping drops the [transient] test, so that every
+   refusal of the lock is answered as busy *)
+let test_refusal_that_is_not_busy_keeps_its_error () =
+  let __context = T.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pf = pci_with_pgpus ~__context ~host 1 in
+  (* a lock whose directory cannot be made is refused as unusable *)
+  let lock =
+    Gpu_lock.create ~dir:"/dev/null/lock" ~engaged:(fun () -> true) ()
+  in
+  let take () =
+    Gpu_lock.with_lock lock
+      (Vf_enable (Xcp_pci.address_of_string "0000:3b:00.0"))
+      ~timeout:Mtime.Span.(100 * ms)
+      (fun ~keep_fds:_ ~bounds:_ -> ())
+  in
+  Alcotest.(check string)
+    "the refusal reaches the caller as the lock gave it"
+    "the lock's own refusal"
+    (ending (fun () -> Xapi_host.with_busy_vf_setup_answer ~__context ~pf take))
+
+let test_vf_setup_mutex =
+  [
+    ( "a gated host takes the card's VF mutex, not the host's"
+    , `Quick
+    , test_gated_takes_the_card_mutex
+    )
+  ; ( "an ungated host keeps the single mutex"
+    , `Quick
+    , test_ungated_keeps_the_single_mutex
+    )
+  ; ( "each card has its own VF mutex while gated"
+    , `Quick
+    , test_each_card_has_its_own_mutex
+    )
+  ; ( "a start that read the flag before engage takes the other mutex"
+    , `Quick
+    , test_start_that_read_the_flag_before_engage
+    )
+  ; ( "a start that read the flag before disengage takes the other mutex"
+    , `Quick
+    , test_start_that_read_the_flag_before_disengage
+    )
+  ; ("engage takes no card mutex", `Quick, test_engage_takes_no_card_mutex)
+  ; ( "engage is refused after the bound while the host's mutex is held"
+    , `Quick
+    , test_engage_refused_while_the_host_mutex_is_held
+    )
+  ; ( "an unchanged flag value takes no card mutex"
+    , `Quick
+    , test_unchanged_value_takes_no_card_mutex
+    )
+  ; ( "disengage waits for every card's VF set-up"
+    , `Quick
+    , test_disengage_waits_for_every_card
+    )
+  ; ( "a refused disengage leaves the flag engaged"
+    , `Quick
+    , test_refused_disengage_leaves_the_flag_engaged
+    )
+  ; ( "a refused disengage lets every mutex it took go"
+    , `Quick
+    , test_refused_disengage_lets_every_mutex_go
+    )
+  ; ( "disengage lets every mutex go once the flag is set"
+    , `Quick
+    , test_disengage_lets_every_mutex_go_with_the_flag
+    )
+  ; ( "disengage holds every card mutex until the flag is set"
+    , `Quick
+    , test_disengage_holds_every_card_until_the_flag_is_set
+    )
+  ; ( "disengage takes the cards in PCI address order"
+    , `Quick
+    , test_disengage_takes_cards_in_address_order
+    )
+  ; ( "disengage takes a card that asked for its mutex meanwhile"
+    , `Quick
+    , test_disengage_takes_a_card_that_asked_late
+    )
+  ; ( "a start refused late by the GPU lock answers \
+       OTHER_OPERATION_IN_PROGRESS, not INTERNAL_ERROR"
+    , `Quick
+    , test_start_refused_late_by_the_gpu_lock
+    )
+  ; ( "a refusal of a PCI without one PGPU keeps its error: no PGPU"
+    , `Quick
+    , test_refusal_of_a_pci_without_pgpus_keeps_its_error
+    )
+  ; ( "a refusal of a PCI without one PGPU keeps its error: two PGPUs"
+    , `Quick
+    , test_refusal_of_a_pci_with_two_pgpus_keeps_its_error
+    )
+  ; ( "a refusal of the GPU lock that is not busy keeps its error"
+    , `Quick
+    , test_refusal_that_is_not_busy_keeps_its_error
+    )
+  ]
+
 let test =
   test_can_run_vgpu
   @ test_remaining_capacity
@@ -1176,3 +1606,4 @@ let test =
   @ test_partition_mode
   @ test_sync_held_back
   @ test_set_partition_mode_intent
+  @ test_vf_setup_mutex

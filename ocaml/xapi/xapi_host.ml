@@ -3555,18 +3555,7 @@ let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
   | `Ran ->
       ()
   | `Busy ->
-      raise
-        Api_errors.(
-          Server_error
-            ( other_operation_in_progress
-            , [
-                "PGPU"
-              ; Ref.string_of pgpu
-              ; apply_operation_type
-              ; Ref.string_of Ref.null
-              ]
-            )
-        )
+      raise (Xapi_gpu_partition.pgpu_busy pgpu)
 
 (* One converge for each GPU of the host bound to the nvidia driver, toward
    the request stored on it, under one hold taken for the whole pass. Every
@@ -3710,7 +3699,28 @@ let apply_guest_agent_config ~__context ~host:_ =
 
 let mxgpu_vf_setup ~__context ~host:_ = Xapi_pgpu.mxgpu_vf_setup ~__context
 
+(* A start whose VF set-up the host GPU lock refuses as busy answers like the
+   other busy GPU answers, not with an internal error; a lock failure that is
+   not a busy one, and a PCI that is not a GPU, keep their own answers *)
+let with_busy_vf_setup_answer ~__context ~pf f =
+  try f ()
+  with Gpu_lock.Refused refusal as e when Gpu_lock.transient refusal -> (
+    match
+      Db.PGPU.get_refs_where ~__context
+        ~expr:(Eq (Field "PCI", Literal (Ref.string_of pf)))
+    with
+    | [pgpu] ->
+        raise (Xapi_gpu_partition.pgpu_busy pgpu)
+    | ([] | _ :: _ :: _) as pgpus ->
+        D.debug
+          "%s: the GPU lock refused a VF set-up of PCI %s, which has %d PGPUs \
+           instead of one: the refusal is not turned into a busy answer"
+          __FUNCTION__ (Ref.string_of pf) (List.length pgpus) ;
+        raise e
+  )
+
 let nvidia_vf_setup ~__context ~host:_ ~pf ~enable =
+  with_busy_vf_setup_answer ~__context ~pf @@ fun () ->
   Xapi_pgpu.nvidia_vf_setup ~__context ~pf ~enable
 
 let allocate_resources_for_vm ~__context ~self:_ ~vm:_ ~live:_ =

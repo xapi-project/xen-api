@@ -562,6 +562,11 @@ val apply_guest_agent_config : __context:Context.t -> host:API.ref_host -> unit
 (* See Xapi_pgpu.mxgpu_vf_setup *)
 val mxgpu_vf_setup : __context:Context.t -> host:API.ref_host -> unit
 
+val with_busy_vf_setup_answer :
+  __context:Context.t -> pf:API.ref_PCI -> (unit -> 'a) -> 'a
+(** [f ()], with the host GPU lock's busy refusal of a card's VF set-up
+    answered as OTHER_OPERATION_IN_PROGRESS on the card's GPU *)
+
 (* See Xapi_host.nvidia_vf_setup *)
 val nvidia_vf_setup :
      __context:Context.t
