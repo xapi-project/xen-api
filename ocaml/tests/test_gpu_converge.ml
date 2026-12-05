@@ -95,7 +95,7 @@ let converges =
   ; case "a GPU with VFs down is owed until the VFs are up"
       [sees ~vfs:(Some 0) [H.none_carved]]
       ~answer:"owed: the GPU's VFs are not enabled" ~calls:observe_record
-  ; case "a GPU that shows partitions with no VFs is refused"
+  ; case "the plan never enables VFs on a card that shows instances"
       [sees ~vfs:(Some 0) [H.partitions]]
       ~answer:"failed: refused Partitions_without_vfs" ~calls:observe_record
   ; case

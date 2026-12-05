@@ -740,9 +740,43 @@ let mxgpu_vf_setup ~__context =
    * already loaded before xapi was (re)started. *)
   Xapi_pci.update_pcis ~__context
 
-(* This must be run LOCALLY on the host that is about to start a VM that is
- * going to use a vgpu backed by an nvidia pgpu. *)
+(* Two VF set-ups of one card never overlap. While the host takes the GPU lock
+   (the flag below), each card has its own mutex; else the host has one mutex
+   for all its cards. The flag changes only under the host mutex, and only from
+   true to false once every card's mutex is also held *)
 let nvidia_vf_setup_mutex = Mutex.create ()
+
+module Card_map = Map.Make (struct
+  type t = Xcp_pci.address
+
+  (* the order of PCI addresses *)
+  let compare (a : t) (b : t) =
+    let ( <?> ) c next =
+      if Int.equal c 0 then
+        next ()
+      else
+        c
+    in
+    Int.compare a.domain b.domain <?> fun () ->
+    Int.compare a.bus b.bus <?> fun () ->
+    Int.compare a.dev b.dev <?> fun () -> Int.compare a.fn b.fn
+end)
+
+(* A card's mutex is made when it is first asked for. The table's mutex is a
+   leaf: nothing else is taken while it is held *)
+let card_vf_setup_mutexes = ref Card_map.empty
+
+let card_vf_setup_table_m = Mutex.create ()
+
+let card_vf_setup_mutex card =
+  with_lock card_vf_setup_table_m @@ fun () ->
+  match Card_map.find_opt card !card_vf_setup_mutexes with
+  | Some mutex ->
+      mutex
+  | None ->
+      let mutex = Mutex.create () in
+      card_vf_setup_mutexes := Card_map.add card mutex !card_vf_setup_mutexes ;
+      mutex
 
 (* written under nvidia_vf_setup_mutex, inside which VF setups read it *)
 let gpu_lock_engaged_flag = Atomic.make false
@@ -751,15 +785,141 @@ let gpu_lock_engaged () = Atomic.get gpu_lock_engaged_flag
 
 let gpu_lock = Gpu_lock.create ~engaged:gpu_lock_engaged ()
 
+type 'a vf_setup_turn = Ran of 'a | Flag_changed
+
+(* A [take] that cannot fail *)
+type never = |
+
+(* Runs [f] holding the mutex that serves [card]. The flag is read to choose
+   the mutex and again once it is held: if it changed in between, the mutex is
+   let go and the choice is made again, since the flag cannot change while the
+   host mutex is held, nor, when true, while a card's mutex is held. [take]
+   runs a function holding a mutex, or gives [Error] when it did not get it *)
+let rec with_vf_setup_mutex_using ~take card f =
+  let gated = gpu_lock_engaged () in
+  let mutex =
+    if gated then
+      card_vf_setup_mutex card
+    else
+      nvidia_vf_setup_mutex
+  in
+  let run () =
+    if Bool.equal gated (gpu_lock_engaged ()) then
+      Ran (f ())
+    else
+      Flag_changed
+  in
+  match take mutex run with
+  | Error missed ->
+      Error missed
+  | Ok (Ran result) ->
+      Ok result
+  | Ok Flag_changed ->
+      with_vf_setup_mutex_using ~take card f
+
+let with_vf_setup_mutex card f =
+  match
+    with_vf_setup_mutex_using
+      ~take:(fun mutex run -> Ok (with_lock mutex run))
+      card f
+  with
+  | Ok result ->
+      result
+  | Error (_ : never) ->
+      .
+
+(* Runs [run] holding [mutex], waiting for it no longer than what is left of
+   the bound that [timer] counts: one bound for any number of mutexes *)
+let take_within timer mutex run =
+  let left =
+    match Clock.Timer.remaining timer with
+    | Clock.Timer.Remaining span ->
+        span
+    | Clock.Timer.Expired _ ->
+        Mtime.Span.zero
+  in
+  Xapi_stdext_threads.Threadext.mutex_execute_within ~timeout:left mutex run
+  |> Option.to_result ~none:()
+
+type 'a held_cards = Held of 'a | Missing of (Xcp_pci.address * Mutex.t) list
+
+(* Runs [f] with the mutex of every card held, [take]n one by one in the order
+   of the PCI addresses: those that a pass finds missing, then those that a
+   card first asked for meanwhile. [f] runs under the table's mutex, so that no
+   card gets a mutex between the last pass and [f]. *)
+let with_every_card_vf_setup_mutex ~take f =
+  let rec pass held =
+    let found =
+      with_lock card_vf_setup_table_m @@ fun () ->
+      match
+        Card_map.bindings
+          (Card_map.filter
+             (fun card _ -> not (Card_map.mem card held))
+             !card_vf_setup_mutexes
+          )
+      with
+      | [] ->
+          Held (f (List.map fst (Card_map.bindings held)))
+      | missing ->
+          Missing missing
+    in
+    match found with
+    | Held result ->
+        Ok result
+    | Missing missing ->
+        hold held missing
+  and hold held = function
+    | [] ->
+        pass held
+    | (card, mutex) :: rest ->
+        take mutex (fun () -> hold (Card_map.add card mutex held) rest)
+        |> Result.join
+  in
+  pass Card_map.empty
+
+let cards_text cards =
+  String.concat ", " (List.map Xcp_pci.string_of_address cards)
+
 let set_gpu_lock_engaged ~timeout engaged =
-  let set () = Atomic.exchange gpu_lock_engaged_flag engaged in
-  Xapi_stdext_threads.Threadext.mutex_execute_within ~timeout
-    nvidia_vf_setup_mutex set
-  |> Option.to_result
-       ~none:(Fmt.str "a VF setup still ran after %a" Mtime.Span.pp timeout)
+  let timer = Clock.Timer.start ~duration:timeout in
+  let take mutex run = take_within timer mutex run in
+  let flip () = Atomic.exchange gpu_lock_engaged_flag engaged in
+  (* Engaging takes no card's mutex: none is held while the flag is false, as
+     a holder of one sees the flag change and goes to the host mutex. Only
+     disengaging waits for the cards, and releases them all together. A
+     disengage that gets no card in time leaves the flag as it was and every
+     mutex free; the host's GPU partitioning evaluation tries it again a
+     minute later (retry_gpu_lock_switch in Xapi_host) *)
+  let disengage () =
+    info "disengaging the GPU lock: waiting for the VF set-ups of the cards" ;
+    let flipped =
+      with_every_card_vf_setup_mutex ~take (fun cards ->
+          info "disengaging the GPU lock: the VF set-ups of cards [%s] ended"
+            (cards_text cards) ;
+          flip ()
+      )
+    in
+    if Result.is_error flipped then
+      info "disengaging the GPU lock: a card's VF set-up still ran after %s"
+        (Fmt.str "%a" Mtime.Span.pp timeout) ;
+    flipped
+  in
+  let change () =
+    if gpu_lock_engaged () && not engaged then
+      disengage ()
+    else
+      Ok (flip ())
+  in
+  take nvidia_vf_setup_mutex change
+  |> Result.join
+  |> Result.map_error (fun () ->
+      Fmt.str "a VF setup still ran after %a" Mtime.Span.pp timeout
+  )
 
 let gpu_lock_vf_enable_timeout = Gpu_lock.wait_timeout
 
+(* This must be run LOCALLY on the host that is about to start a VM that is
+ * going to use a vgpu backed by an nvidia pgpu. *)
 let nvidia_vf_setup ~__context ~pf ~enable =
   let sprintf = Printf.sprintf in
   let script = !Xapi_globs.nvidia_sriov_manage_script in
@@ -841,7 +1001,7 @@ let nvidia_vf_setup ~__context ~pf ~enable =
   in
   (* Update the gpus even if the VFs were present already, in case they were
    * already created before xapi was (re)started. *)
-  with_lock nvidia_vf_setup_mutex @@ fun () ->
+  with_vf_setup_mutex (addr_of pci) @@ fun () ->
   debug "nvidia_vf_setup_mutex - enter" ;
   dequarantine pci ;
   (* this is always safe to do *)

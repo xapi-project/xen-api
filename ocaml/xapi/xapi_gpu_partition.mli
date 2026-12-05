@@ -169,6 +169,11 @@ val apply_operation_type : string
 (** The operation that OTHER_OPERATION_IN_PROGRESS names when a caller that
     waits for the host's GPU partitioning evaluations is refused as busy. *)
 
+val pgpu_busy : [`PGPU] Ref.t -> exn
+(** The error that a caller is refused with, when the evaluation of this GPU's
+    partitioning is busy: OTHER_OPERATION_IN_PROGRESS, naming the GPU and
+    {!apply_operation_type}. *)
+
 val mark_destroying :
   __context:Context.t -> self:API.ref_GPU_partition -> API.gpu_partition_state
 (** [mark_destroying ~__context ~self] sets the state of the row [self] to
