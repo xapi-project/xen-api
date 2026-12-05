@@ -7694,15 +7694,21 @@ module PGPU = struct
          at a later call that names the GPU. Refused during a pool update or \
          upgrade, also while the hosts' versions differ with no rolling pool \
          upgrade marked, while a host has not reported its GPU partitioning \
-         status, and, for [enabled], for a GPU that cannot be divided. Also \
-         needs a pool license that includes GPU features. A newer call on the \
-         same GPU supersedes an older one that has not been stored yet."
+         status, and, for a request that makes the GPU divided, for a GPU that \
+         cannot be divided. Also needs a pool license that includes GPU \
+         features. A request that does not make the GPU divided ([disabled], \
+         or [inherited] on a GPU with no partitions) is refused only during a \
+         pool update or upgrade. A newer call on the same GPU supersedes an \
+         older one that has not been stored yet."
       ~params:
         [
           (Ref _pgpu, "self", "The GPU")
         ; ( partition_mode_intent
           , "value"
-          , "The request. Only 'enabled' and 'disabled' are accepted"
+          , "The request. 'enabled', 'disabled' and 'inherited' are accepted; \
+             'inherited' makes the GPU divided while it holds partitions and \
+             leaves it as it is otherwise; to take a GPU back to undivided use \
+             'disabled'"
           )
         ]
       ~errs:

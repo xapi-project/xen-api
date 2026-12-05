@@ -59,17 +59,41 @@ val shown_as :
     not keep. [None] when the read shows no such partition, or is not a read
     that shows partitions *)
 
+val string_of_instance :
+  Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance -> string
+(** A partition as the logs and the alert name it: its profile, and its
+    placement as start:size *)
+
+(** Whether {!apply_manual} makes a row for a partition that the read shows and
+    no row stands for: [`Record] makes it, [`Withhold] leaves it on the card
+    with no row. The other writes of {!apply_manual} are the same under both *)
+type new_rows = [`Record | `Withhold]
+
+val unrecorded :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> Gpu_partition_probe.t
+  -> Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance list
+(** The partitions of the read that [apply_manual] with [`Record] would make a
+    row for now: those of [plan_manual]'s [create] for the rows that the
+    database holds for the GPU [self] *)
+
 val apply_manual :
-  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
+     new_rows:new_rows
+  -> __context:Context.t
+  -> self:API.ref_PGPU
+  -> Gpu_partition_probe.t
+  -> unit
 (** Creates the rows of [plan_manual] for the GPU [self], with state [present],
-    managed_by [manual] and the read's profile id, writes the new vendor ids of
-    the [renumbered] rows, the profile ids of the [identified] rows and, unless
-    the plan is empty, logs one line naming what it created, withheld, did not
-    see, shows again (a state change to [present]), renumbered and gave a
-    profile id. The rows of a good read take the state [present] if it shows
-    them and [pending] if it does not, and a write happens only when the state
-    changes; a row that is [destroying] keeps that state, and a GPU that could
-    not be read keeps its rows' states *)
+    managed_by [manual] and the read's profile id (none of them under
+    [~new_rows:`Withhold]), writes the new
+    vendor ids of the [renumbered] rows, the profile ids of the [identified]
+    rows and, unless the plan is empty, logs one line naming what it created,
+    withheld, did not see, shows again (a state change to [present]),
+    renumbered and gave a profile id. The rows of a good read take the state
+    [present] if it shows them and [pending] if it does not, and a write
+    happens only when the state changes; a row that is [destroying] keeps that
+    state, and a GPU that could not be read keeps its rows' states *)
 
 (** A kept row whose partition is to be made again: its uuid, the profile id
     that the row stores, [None] when it is unknown (-1), and the stored

@@ -518,7 +518,7 @@ let resolve_case name ~has_rows value expected =
   Alcotest.(check string)
     "resolved" expected
     (API.partition_mode_intent_to_string
-       (C.resolve ~has_rows:(fun () -> has_rows) value)
+       (Xapi_pgpu.resolve ~has_rows:(fun () -> has_rows) value)
     )
 
 let resolves =

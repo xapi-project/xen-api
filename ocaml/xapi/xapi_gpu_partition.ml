@@ -281,7 +281,9 @@ let seen_of row = function
    the next reconcile pass records the rest *)
 let delete_and_record ~__context ~self ~card probe =
   Db.GPU_partition.destroy ~__context ~self ;
-  Xapi_gpu_partition_reconcile.apply_manual ~__context ~self:card probe
+  Xapi_gpu_partition_reconcile.apply_manual
+    ~new_rows:(Gpu_partition_helper.new_rows_for ~__context ~self:card)
+    ~__context ~self:card probe
 
 (* After the row went on the helper's report: what the card shows now, so that
    a partition this row withheld is recorded in the same call. A read that
@@ -290,7 +292,10 @@ let delete_and_record ~__context ~self ~card probe =
 let record_after_destroy ~__context ~card seen =
   match seen with
   | Off_card probe -> (
-    try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self:card probe
+    try
+      Xapi_gpu_partition_reconcile.apply_manual
+        ~new_rows:(Gpu_partition_helper.new_rows_for ~__context ~self:card)
+        ~__context ~self:card probe
     with e ->
       log_backtrace e ;
       warn "%s: recording the GPU's partitions failed: %s" __FUNCTION__

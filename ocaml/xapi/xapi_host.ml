@@ -3306,7 +3306,7 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
    or [nothing] when nothing ran: the evaluation gives [Done] there, so that a
    request that resolves to nothing counts as applied and is not run again *)
 let converge_by_intent ~__context ~pgpu ~value ~converge ~turn_off ~nothing =
-  let has_rows () = Xapi_gpu_converge.holds_rows ~__context ~pgpu in
+  let has_rows () = Xapi_pgpu.holds_rows ~__context ~pgpu in
   let nothing () =
     debug "%s: GPU %s: nothing to apply for request %s" __FUNCTION__
       (Db.PGPU.get_uuid ~__context ~self:pgpu)
@@ -3317,7 +3317,7 @@ let converge_by_intent ~__context ~pgpu ~value ~converge ~turn_off ~nothing =
   | `disabled ->
       turn_off ()
   | `inherited | `enabled | `adopted | `not_checked | `delegated -> (
-    match Xapi_gpu_converge.resolve ~has_rows value with
+    match Xapi_pgpu.resolve ~has_rows value with
     | `enabled ->
         converge ()
     | `inherited | `disabled | `adopted | `not_checked | `delegated ->

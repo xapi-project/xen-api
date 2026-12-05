@@ -1450,6 +1450,28 @@ let a_request_with_nothing_to_apply_is_not_owed () =
   Alcotest.(check int64) "and stays" 2L (applied ~__context pgpu) ;
   Alcotest.(check int) "no evaluation asked a retry" 0 !retries
 
+(* Planted fault: [converge_by_intent] reads [`inherited] as [`disabled]
+   whatever the card's rows, so that the card is not converged *)
+let inherited_on_a_card_with_rows_converges_it_divided () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~intent:`inherited () in
+  let (_ : API.ref_GPU_partition) =
+    make_gpu_partition ~__context ~pGPU:pgpu ()
+  in
+  let converge, calls = counted Xapi_gpu_converge.Done in
+  evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int) "converged once" 1 !calls ;
+  Alcotest.(check int64) "applied caught up" 2L (applied ~__context pgpu)
+
+(* Planted fault: [converge_by_intent] turns a card off when [`inherited]
+   resolves to [`disabled], so that a hand-divided card is torn down *)
+let inherited_on_a_card_with_no_rows_is_left_as_it_is () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~intent:`inherited () in
+  evaluate_owed ~__context ~converge:(not_called "converge")
+    ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int64) "applied caught up" 2L (applied ~__context pgpu)
+
 (* Planted fault: the loop stops at the first card that raises; the card met
    second is then not applied. Whichever card is met first raises *)
 let one_cards_exception_does_not_stop_the_next_card () =
@@ -1583,6 +1605,12 @@ let owed_request_tests =
       )
     ; ( "a request with nothing to apply is not owed"
       , a_request_with_nothing_to_apply_is_not_owed
+      )
+    ; ( "inherited on a card with rows converges it divided"
+      , inherited_on_a_card_with_rows_converges_it_divided
+      )
+    ; ( "inherited on a card with no rows is left as it is"
+      , inherited_on_a_card_with_no_rows_is_left_as_it_is
       )
     ; ( "one card's exception does not stop the next card"
       , one_cards_exception_does_not_stop_the_next_card

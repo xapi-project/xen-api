@@ -1096,11 +1096,206 @@ let test_intent_refused_when_a_host_has_not_reported () =
     Api_errors.gpu_partitioning_status_not_reported
     (set_intent ~__context ~pgpu `enabled)
 
-let test_intent_disabled_refused_when_a_host_has_not_reported () =
+(* Planted fault: [assert_request_may_be_stored] runs
+   [assert_gpu_partitioning_can_be_turned_on] for every value, so that a request
+   that leaves the GPU undivided is refused while a host has not reported *)
+let test_intent_disabled_needs_no_report_of_every_host () =
   let __context, host, pgpu = intent_setup () in
   Db.Host.set_gpu_partitioning_status ~__context ~self:host ~value:`not_reported ;
-  check_refused "a host has not reported"
+  match set_intent ~__context ~pgpu `disabled with
+  | Ok (), [(_, _, value, _)] ->
+      Alcotest.(check string)
+        "the value sent to the host" "disabled"
+        (API.partition_mode_intent_to_string value)
+  | Ok (), calls ->
+      Alcotest.failf "%d calls to the host" (List.length calls)
+  | Error (code, _), _ ->
+      Alcotest.failf "refused with %s" code
+
+(* A card that holds a partition row of its own *)
+let intent_setup_with_a_row ?features ?partition_mode () =
+  let __context, host, pgpu = intent_setup ?features ?partition_mode () in
+  let (_ : API.ref_GPU_partition) =
+    T.make_gpu_partition ~__context ~pGPU:pgpu ()
+  in
+  (__context, host, pgpu)
+
+(* Planted fault: the not-divisible check looks at the value [`enabled] alone
+   and not at what the value turns the card into *)
+let test_intent_inherited_on_a_card_with_rows_that_cannot_be_divided_is_refused
+    () =
+  let __context, _, pgpu =
+    intent_setup_with_a_row ~partition_mode:`not_supported ()
+  in
+  check_refused "inherited on a card with rows that cannot be divided"
+    Api_errors.gpu_partition_request_refused
+    (set_intent ~__context ~pgpu `inherited)
+
+(* Planted fault: the arm of [assert_partition_mode_intent_accepted] for
+   [`inherited] refuses it, as this release did before *)
+let test_intent_inherited_without_rows_is_accepted_and_changes_nothing () =
+  let __context, host, pgpu = intent_setup () in
+  ( match set_intent ~__context ~pgpu `inherited with
+  | Ok (), [(called, card, value, fence)] ->
+      Alcotest.(check (list string))
+        "the host, the card, the value and the fence of the call"
+        [
+          Ref.string_of host
+        ; Ref.string_of pgpu
+        ; "inherited"
+        ; Db.PGPU.get_partition_last_write ~__context ~self:pgpu
+        ]
+        [
+          Ref.string_of called
+        ; Ref.string_of card
+        ; API.partition_mode_intent_to_string value
+        ; fence
+        ]
+  | Ok (), calls ->
+      Alcotest.failf "%d calls to the host" (List.length calls)
+  | Error (code, _), _ ->
+      Alcotest.failf "refused with %s" code
+  ) ;
+  Alcotest.(check (pair int string))
+    "the coordinator made no row, and left the partition mode" (0, "disabled")
+    ( List.length (Db.PGPU.get_partitions ~__context ~self:pgpu)
+    , API.partition_mode_to_string
+        (Db.PGPU.get_partition_mode ~__context ~self:pgpu)
+    )
+
+(* Planted fault: [turns_on] gives false for [`inherited] whatever the rows, so
+   that the licence is not asked of a card that the request leaves divided *)
+let test_intent_inherited_with_rows_is_refused_without_the_gpu_feature () =
+  let __context, _, pgpu = intent_setup_with_a_row ~features:[] () in
+  check_refused "inherited on a card with rows, unlicensed"
+    Api_errors.feature_restricted
+    (set_intent ~__context ~pgpu `inherited)
+
+(* Planted fault: [assert_request_may_be_stored] asks the licence of every
+   value, [`disabled] and an [`inherited] request that resolves to disabled
+   included *)
+let test_intent_inherited_without_rows_needs_no_licence () =
+  let __context, _, pgpu = intent_setup ~features:[] () in
+  match set_intent ~__context ~pgpu `inherited with
+  | Ok (), [(_, _, value, _)] ->
+      Alcotest.(check string)
+        "the value sent to the host" "inherited"
+        (API.partition_mode_intent_to_string value)
+  | Ok (), calls ->
+      Alcotest.failf "%d calls to the host" (List.length calls)
+  | Error (code, _), _ ->
+      Alcotest.failf "refused with %s" code
+
+(* Planted fault: [turns_on] ignores the card's rows, so that [`inherited]
+   never asks for the hosts' reports *)
+let test_intent_inherited_with_rows_is_refused_while_a_host_has_not_reported ()
+    =
+  let __context, host, pgpu = intent_setup_with_a_row () in
+  Db.Host.set_gpu_partitioning_status ~__context ~self:host ~value:`not_reported ;
+  check_refused "inherited on a card with rows, a host has not reported"
     Api_errors.gpu_partitioning_status_not_reported
+    (set_intent ~__context ~pgpu `inherited)
+
+(* Planted fault: [assert_request_may_be_stored] asks
+   [assert_card_can_be_divided] for every value that is not [`disabled], as the
+   setter did before *)
+let test_intent_inherited_on_a_card_that_cannot_be_divided_is_accepted () =
+  let __context, _, pgpu = intent_setup ~partition_mode:`not_supported () in
+  match set_intent ~__context ~pgpu `inherited with
+  | Ok (), [(_, card, value, _)] ->
+      Alcotest.(check (pair string string))
+        "the card and the value sent to the host"
+        (Ref.string_of pgpu, "inherited")
+        (Ref.string_of card, API.partition_mode_intent_to_string value)
+  | Ok (), calls ->
+      Alcotest.failf "%d calls to the host" (List.length calls)
+  | Error (code, _), _ ->
+      Alcotest.failf "refused with %s" code
+
+(* Planted fault: the setter sends the host [`disabled] for an [`inherited]
+   request on a card with no rows, so that the host turns it off *)
+let test_intent_inherited_on_a_divided_card_with_no_rows_leaves_mig_on () =
+  let __context, _, pgpu = intent_setup ~partition_mode:`enabled () in
+  ( match set_intent ~__context ~pgpu `inherited with
+  | Ok (), [(_, _, value, _)] ->
+      Alcotest.(check string)
+        "the value sent to the host" "inherited"
+        (API.partition_mode_intent_to_string value)
+  | Ok (), calls ->
+      Alcotest.failf "%d calls to the host" (List.length calls)
+  | Error (code, _), _ ->
+      Alcotest.failf "refused with %s" code
+  ) ;
+  Alcotest.(check string)
+    "the card is still divided" "enabled"
+    (API.partition_mode_to_string
+       (Db.PGPU.get_partition_mode ~__context ~self:pgpu)
+    )
+
+(* Planted fault: [turns_on] gives true for [`disabled], as the setter checked
+   it before *)
+let test_intent_disabled_needs_no_licence () =
+  let __context, _, pgpu = intent_setup ~features:[] () in
+  match set_intent ~__context ~pgpu `disabled with
+  | Ok (), [(_, _, value, _)] ->
+      Alcotest.(check string)
+        "the value sent to the host" "disabled"
+        (API.partition_mode_intent_to_string value)
+  | Ok (), calls ->
+      Alcotest.failf "%d calls to the host" (List.length calls)
+  | Error (code, _), _ ->
+      Alcotest.failf "refused with %s" code
+
+(* Planted fault: the arm for [`adopted] accepts it, or keeps the old reason
+   text *)
+let test_intent_adopted_is_refused_saying_adoption_is_not_in_this_release () =
+  let __context, _, pgpu = intent_setup () in
+  let outcome, calls = set_intent ~__context ~pgpu `adopted in
+  check_refused "adopted" Api_errors.value_not_supported (outcome, calls) ;
+  Alcotest.(check (result unit (pair string (list string))))
+    "the value and the reason"
+    (Error
+       ( Api_errors.value_not_supported
+       , [
+           "partition_mode_intent"
+         ; "adopted"
+         ; "this release does not adopt a GPU yet"
+         ]
+       )
+    )
+    outcome ;
+  Alcotest.(check string)
+    "no fence written" ""
+    (Db.PGPU.get_partition_last_write ~__context ~self:pgpu)
+
+(* Planted fault: the setter returns without calling the host when the value
+   equals the card's stored request, so that the second call does nothing *)
+let test_intent_a_repeated_inherited_requests_the_cards_run_again () =
+  let __context, _, pgpu = intent_setup () in
+  let one_call () =
+    match set_intent ~__context ~pgpu `inherited with
+    | Ok (), [(_, _, _, fence)] ->
+        fence
+    | Ok (), calls ->
+        Alcotest.failf "%d calls to the host" (List.length calls)
+    | Error (code, _), _ ->
+        Alcotest.failf "refused with %s" code
+  in
+  let first = one_call () in
+  let second = one_call () in
+  Alcotest.(check bool)
+    "the second call reached the host with its own fence" true
+    ((not (String.equal first "")) && not (String.equal first second))
+
+(* Planted fault: the update check is made only when the request turns
+   partitioning on, so that [`disabled] is stored during a rolling upgrade *)
+let test_intent_disabled_is_refused_during_a_rolling_upgrade () =
+  let __context, _, pgpu = intent_setup () in
+  Db.Pool.add_to_other_config ~__context
+    ~self:(Helpers.get_pool ~__context)
+    ~key:Xapi_globs.rolling_upgrade_in_progress ~value:"true" ;
+  check_refused "upgrade marked, disabled"
+    Api_errors.not_supported_during_upgrade
     (set_intent ~__context ~pgpu `disabled)
 
 (* Pool operators may run it; the role below them may not *)
@@ -1138,13 +1333,17 @@ let test_set_partition_mode_intent =
     , test_intent_disabled_on_a_card_that_cannot_be_divided_is_stored
     )
   ]
-  @ List.map intent_value_refused
-      [`inherited; `adopted; `not_checked; `delegated]
+  @ List.map intent_value_refused [`not_checked; `delegated]
   @ [
       ( "set_partition_mode_intent: enabled on a GPU that cannot be divided is \
          refused"
       , `Quick
       , test_intent_not_supported_card_refused
+      )
+    ; ( "set_partition_mode_intent: inherited on a GPU with partitions that \
+         cannot be divided is refused"
+      , `Quick
+      , test_intent_inherited_on_a_card_with_rows_that_cannot_be_divided_is_refused
       )
     ; ( "set_partition_mode_intent: refused during a rolling upgrade"
       , `Quick
@@ -1158,10 +1357,51 @@ let test_set_partition_mode_intent =
       , `Quick
       , test_intent_refused_when_a_host_has_not_reported
       )
-    ; ( "set_partition_mode_intent: disabled is refused while a host has not \
-         reported"
+    ; ( "set_partition_mode_intent: disabled needs no report of every host"
       , `Quick
-      , test_intent_disabled_refused_when_a_host_has_not_reported
+      , test_intent_disabled_needs_no_report_of_every_host
+      )
+    ; ( "the per-card setter accepts inherited on a card with no rows and \
+         changes nothing"
+      , `Quick
+      , test_intent_inherited_without_rows_is_accepted_and_changes_nothing
+      )
+    ; ( "inherited on a card with rows is refused without the GPU feature"
+      , `Quick
+      , test_intent_inherited_with_rows_is_refused_without_the_gpu_feature
+      )
+    ; ( "inherited on a card with no rows needs no licence"
+      , `Quick
+      , test_intent_inherited_without_rows_needs_no_licence
+      )
+    ; ( "inherited on a card with rows is refused while a host has not reported"
+      , `Quick
+      , test_intent_inherited_with_rows_is_refused_while_a_host_has_not_reported
+      )
+    ; ( "inherited on a card that cannot be divided and has no rows is accepted"
+      , `Quick
+      , test_intent_inherited_on_a_card_that_cannot_be_divided_is_accepted
+      )
+    ; ( "inherited on a divided card with no rows leaves MIG on"
+      , `Quick
+      , test_intent_inherited_on_a_divided_card_with_no_rows_leaves_mig_on
+      )
+    ; ( "disabled needs no licence"
+      , `Quick
+      , test_intent_disabled_needs_no_licence
+      )
+    ; ( "the per-card setter still refuses adopted, saying adoption is not in \
+         this release"
+      , `Quick
+      , test_intent_adopted_is_refused_saying_adoption_is_not_in_this_release
+      )
+    ; ( "a repeated inherited requests the card's run again"
+      , `Quick
+      , test_intent_a_repeated_inherited_requests_the_cards_run_again
+      )
+    ; ( "set_partition_mode_intent: disabled is refused during a rolling upgrade"
+      , `Quick
+      , test_intent_disabled_is_refused_during_a_rolling_upgrade
       )
     ; ( "set_partition_mode_intent: pool operators only"
       , `Quick
