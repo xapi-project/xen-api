@@ -6459,7 +6459,8 @@ functor
       let destroy ~__context ~self =
         info "GPU_partition.destroy: gpu_partition = '%s'"
           (Db.GPU_partition.get_uuid ~__context ~self) ;
-        Xapi_pgpu.assert_gpu_partitioning_can_be_enabled ~__context ;
+        Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled
+          ~__context ;
         let local_fn = Local.GPU_partition.destroy ~self in
         match Xapi_gpu_partition.locate ~__context self with
         | None ->
@@ -6483,7 +6484,8 @@ functor
            = %Ld"
           (pgpu_uuid ~__context pGPU)
           profile placement_start ;
-        Xapi_pgpu.assert_gpu_partitioning_can_be_turned_on ~__context ;
+        Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_turned_on
+          ~__context ;
         if Int64.compare placement_start (-1L) < 0 then
           raise
             Api_errors.(

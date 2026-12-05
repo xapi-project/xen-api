@@ -144,20 +144,21 @@ val new_rows_for :
   -> self:API.ref_PGPU
   -> Xapi_gpu_partition_reconcile.new_rows
 (** Whether the partitions that a read of the GPU shows, and that no row stands
-    for, become rows now: [`Record] when its request, with {!Xapi_pgpu.resolve}
-    giving [`inherited] its meaning, turns the GPU on; [`Withhold] otherwise *)
+    for, become rows now: [`Record] when its request, with
+    {!Xapi_partition_mode_intent.resolve} giving [`inherited] its meaning,
+    turns the GPU on; [`Withhold] otherwise *)
 
 val record_probe :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
 (** Writes the GPU's partition_mode and its partition rows from what was read;
     a failure to write the rows is logged and does not escape. The partitions
     of the read that no row stands for become rows only when the GPU's request,
-    once {!Xapi_pgpu.resolve} gives [`inherited] its meaning, is [`enabled] or
-    [`adopted]. Otherwise they stay on the card with no row, and a message
-    GPU_PARTITIONS_NOT_RECORDED names them and the next step, once for each GPU
-    and set of partitions and request: a repeat read of the same set sends
-    nothing, and a read that withholds none, or another request, resets it. Rows
-    that exist are updated as before, whatever the request *)
+    once {!Xapi_partition_mode_intent.resolve} gives [`inherited] its meaning,
+    is [`enabled] or [`adopted]. Otherwise they stay on the card with no row,
+    and a message GPU_PARTITIONS_NOT_RECORDED names them and the next step, once
+    for each GPU and set of partitions and request: a repeat read of the same
+    set sends nothing, and a read that withholds none, or another request,
+    resets it. Rows that exist are updated as before, whatever the request *)
 
 val send_alert :
   (msg:string * int64 -> cls:API.cls -> obj_uuid:string -> body:string -> unit)

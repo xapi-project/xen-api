@@ -502,7 +502,7 @@ let assert_partitioning_active ~__context ~host =
       ]
 
 let destroy ~__context ~self ~read ~write ~hold ~card_occupied =
-  Xapi_pgpu.assert_gpu_partitioning_can_be_enabled ~__context ;
+  Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled ~__context ;
   match locate ~__context self with
   | None ->
       Db.GPU_partition.destroy ~__context ~self

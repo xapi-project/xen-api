@@ -4708,7 +4708,8 @@ let call_apply_gpu_partitioning ~rpc ~session_id ~self:host =
 let set_gpu_partitioning ~__context ~self ~value =
   with_lock set_gpu_partitioning_m (fun () ->
       if Xapi_pgpu.gpu_partitioning_on value then
-        Xapi_pgpu.assert_gpu_partitioning_can_be_turned_on ~__context ;
+        Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_turned_on
+          ~__context ;
       Db.Pool.set_gpu_partitioning ~__context ~self ~value
   ) ;
   let hosts = Db.Host.get_all ~__context in
