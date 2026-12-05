@@ -392,3 +392,6 @@ let all_running_vms_in_anti_affinity_grp_on_single_host =
 let sm_gc_no_space = addMessage "SM_GC_NO_SPACE" 3L
 
 let gpu_partitions_not_recorded = addMessage "GPU_PARTITIONS_NOT_RECORDED" 3L
+
+let gpu_partitioning_not_converged =
+  addMessage "GPU_PARTITIONING_NOT_CONVERGED" 3L

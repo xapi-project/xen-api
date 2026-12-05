@@ -3304,8 +3304,13 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
    resolves to disabled is left alone: a GPU with no request and no partition
    rows was never divided by a request. The result is what the run returned,
    or [nothing] when nothing ran: the evaluation gives [Done] there, so that a
-   request that resolves to nothing counts as applied and is not run again *)
-let converge_by_intent ~__context ~pgpu ~value ~converge ~turn_off ~nothing =
+   request that resolves to nothing counts as applied and is not run again.
+   Before any read or step, a host behind the pool's newest version answers
+   [owed Host_behind], whatever the request, and a request that takes the GPU
+   back to undivided answers [owed Update_running] while the pool is being
+   updated: the GPU is taken back once the update has ended *)
+let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~converge ~turn_off
+    ~nothing =
   let has_rows () = Xapi_pgpu.holds_rows ~__context ~pgpu in
   let nothing () =
     debug "%s: GPU %s: nothing to apply for request %s" __FUNCTION__
@@ -3313,39 +3318,41 @@ let converge_by_intent ~__context ~pgpu ~value ~converge ~turn_off ~nothing =
       (API.partition_mode_intent_to_string value) ;
     nothing
   in
-  match value with
-  | `disabled ->
-      turn_off ()
-  | `inherited | `enabled | `adopted | `not_checked | `delegated -> (
-    match Xapi_pgpu.resolve ~has_rows value with
-    | `enabled ->
-        converge ()
-    | `inherited | `disabled | `adopted | `not_checked | `delegated ->
-        nothing ()
-  )
+  if Xapi_pgpu.sync_held_back ~__context ~host then
+    owed Xapi_gpu_converge.Host_behind
+  else
+    match value with
+    | `disabled ->
+        if Xapi_pgpu.pool_is_updating ~__context then
+          owed Xapi_gpu_converge.Update_running
+        else
+          turn_off ()
+    | `inherited | `enabled | `adopted | `not_checked | `delegated -> (
+      match Xapi_pgpu.resolve ~has_rows value with
+      | `enabled ->
+          converge ()
+      | `inherited | `disabled | `adopted | `not_checked | `delegated ->
+          nothing ()
+    )
 
 (* One [run] for each of [cards], whatever one of them raises, except what
-   cannot be survived. The first failure is returned, with its backtrace, for
-   the caller to raise or to drop *)
+   cannot be survived. The failures are returned in the order the cards ran,
+   each with its card and backtrace, for the caller to raise the first of or
+   to drop *)
 let converge_cards ~__context ~cards ~run =
-  let run_one first_failure (pgpu, (_ : API.pCI_t)) =
-    try run pgpu ; first_failure with
+  let run_one failures (pgpu, (_ : API.pCI_t)) =
+    try run pgpu ; failures with
     | (Out_of_memory | Stack_overflow | Sys.Break) as fatal ->
         raise fatal
-    | e -> (
+    | e ->
         (* Not narrowed: every GPU must run whatever one of them raises *)
         let backtrace = Printexc.get_raw_backtrace () in
         warn "%s: GPU %s: %s" __FUNCTION__
           (Db.PGPU.get_uuid ~__context ~self:pgpu)
           (Printexc.to_string e) ;
-        match first_failure with
-        | None ->
-            Some (e, backtrace)
-        | Some _ ->
-            first_failure
-      )
+        (pgpu, e, backtrace) :: failures
   in
-  List.fold_left run_one None cards
+  List.rev (List.fold_left run_one [] cards)
 
 (* A request that failed in a way that asks for a retry, counted on the card
    it is owed to *)
@@ -3377,6 +3384,58 @@ let owed_cards ~__context ~host =
     )
     (Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
 
+(* Sends an alert; tests replace it *)
+let send_alert = ref Xapi_alert.add
+
+(* What a failed card run answers, as the setter's call would raise it: the
+   error's code and its parameters *)
+let failure_error_text ~card ~host failure =
+  try Xapi_gpu_converge.raise_failure ~card ~host failure
+  with Api_errors.Server_error (code, params) ->
+    Printf.sprintf "%s (%s)" code (String.concat "; " params)
+
+(* One alert on the host for the cards that one evaluation pass held, with what
+   each failed with and what ends the hold. The alert class has none for a
+   GPU, so it is on the host and its body names the GPUs *)
+let tell_held_cards ~__context ~host held =
+  match held with
+  | [] ->
+      ()
+  | _ :: _ -> (
+      let host_uuid = Db.Host.get_uuid ~__context ~self:host in
+      let describe (pgpu, why) =
+        let pci = Db.PGPU.get_PCI ~__context ~self:pgpu in
+        Printf.sprintf "GPU %s (%s), request %s: %s"
+          (Db.PGPU.get_uuid ~__context ~self:pgpu)
+          (Db.PCI.get_pci_id ~__context ~self:pci)
+          (API.partition_mode_intent_to_string
+             (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+          )
+          why
+      in
+      (* A failed send must not fail the pass: the cards are already held and
+         logged, and the next pass would not run them again *)
+      try
+        !send_alert ~msg:Api_messages.gpu_partitioning_not_converged ~cls:`Host
+          ~obj_uuid:host_uuid
+          ~body:
+            (Printf.sprintf
+               "The host no longer retries these GPUs, whose stored request \
+                did not converge: %s. After fixing the cause, run 'xe \
+                pgpu-scan host-uuid=%s', or repeat the GPU's setter, for \
+                example 'xe pgpu-param-set uuid=<GPU uuid> \
+                partition-mode-intent=<value>'."
+               (String.concat "; " (List.map describe held))
+               host_uuid
+            )
+      with
+      | (Out_of_memory | Stack_overflow | Sys.Break) as fatal ->
+          raise fatal
+      | e ->
+          warn "%s: the alert for the held cards was not sent: %s" __FUNCTION__
+            (Printexc.to_string e)
+    )
+
 (* Carries out the request that each owed card has stored, under the hold the
    evaluation has. A card whose request fails [gpu_drain_attempt_cap] times in a
    row in a way that asks for a retry, or raises, is held: its failure is
@@ -3401,6 +3460,7 @@ let converge_owed_cards ~held ~__context ~host ~retry ~converge ~turn_off =
         None
     )
     gpu_converge_failures ;
+  let held_cards = ref [] in
   let run pgpu =
     let key = key pgpu in
     let failures =
@@ -3413,7 +3473,8 @@ let converge_owed_cards ~held ~__context ~host ~retry ~converge ~turn_off =
     else
       let failures = failures + 1 in
       let uuid = Db.PGPU.get_uuid ~__context ~self:pgpu in
-      let held_error last =
+      let held_error ~told last =
+        held_cards := (pgpu, told) :: !held_cards ;
         error
           "%s: GPU %s: request %Ld failed %d passes in a row and is held; the \
            evaluation does not retry it, a new request or a scan does; the \
@@ -3421,8 +3482,9 @@ let converge_owed_cards ~held ~__context ~host ~retry ~converge ~turn_off =
           __FUNCTION__ uuid key.Owed_request.request failures last
       in
       match
-        converge_by_intent ~__context ~pgpu
+        converge_by_intent ~__context ~host ~pgpu
           ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+          ~owed:(fun reason -> C.Owed reason)
           ~converge:(fun () -> converge ~held ~pgpu)
           ~turn_off:(fun () -> turn_off ~held ~pgpu)
           ~nothing:C.Done
@@ -3435,7 +3497,7 @@ let converge_owed_cards ~held ~__context ~host ~retry ~converge ~turn_off =
           let backtrace = Printexc.get_raw_backtrace () in
           Owed_counts.replace gpu_converge_failures key failures ;
           if failures >= gpu_drain_attempt_cap then
-            held_error (Printexc.to_string e)
+            held_error ~told:(Printexc.to_string e) (Printexc.to_string e)
           else
             retry () ;
           Printexc.raise_with_backtrace e backtrace
@@ -3464,10 +3526,14 @@ let converge_owed_cards ~held ~__context ~host ~retry ~converge ~turn_off =
               warn "%s: GPU %s: the request failed (pass %d of %d): %s"
                 __FUNCTION__ uuid failures gpu_drain_attempt_cap
                 (C.describe_failure failure) ;
-              if held_now then held_error (C.describe_failure failure)
+              if held_now then
+                held_error
+                  ~told:(failure_error_text ~card:pgpu ~host failure)
+                  (C.describe_failure failure)
         )
   in
-  ignore (converge_cards ~__context ~cards ~run)
+  ignore (converge_cards ~__context ~cards ~run) ;
+  tell_held_cards ~__context ~host (List.rev !held_cards)
 
 (* The converge that each evaluation runs on a card, with the host's own GPU
    lock *)
@@ -3480,6 +3546,32 @@ let turn_off_owed_by_host ~held ~__context ~pgpu =
   converge_partition_mode_off_answer ~held ~__context
     ~host:(Helpers.get_localhost ~__context)
     ~pgpu
+
+(* The stored requests and what they are applied: the pair says a change is
+   owed while its two numbers differ *)
+let request_partition_run ~__context ~pgpu =
+  Db.PGPU.set_partition_requested ~__context ~self:pgpu
+    ~value:(Int64.succ (Db.PGPU.get_partition_requested ~__context ~self:pgpu))
+
+(* Set by a call or a start that makes every card owed, and taken by the next
+   evaluation under its hold, so that a request that coalesces with others, or
+   an evaluation that cannot read the GPUs, loses nothing *)
+let every_card_requested = Atomic.make false
+
+(* Makes every card of the host that is bound to the nvidia driver owe a run of
+   its stored request. Under the evaluation's hold, so that the count never
+   races the record of a converge's answer. A failure puts the request back for
+   the evaluation that the failure retries *)
+let take_request_for_every_card ~__context ~host =
+  if Atomic.exchange every_card_requested false then
+    try
+      List.iter
+        (fun (pgpu, (_ : API.pCI_t)) -> request_partition_run ~__context ~pgpu)
+        (Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
+    with e ->
+      Unixext.raise_with_preserved_backtrace e (fun () ->
+          Atomic.set every_card_requested true
+      )
 
 (* Callers hold gpu_partitioning_m. [retry] asks for the evaluation again in a
    minute; any failure that a later run may mend asks for it, and so does a
@@ -3501,6 +3593,7 @@ let evaluate_gpu_partitioning ~held ~__context ~lock ~retry ~read ~converge
     match gpu_partitioning_wanted ~__context ~self with
     | Ok () -> (
         Xapi_gpu_drain.reset_attempts gpu_drain_attempts ;
+        take_request_for_every_card ~__context ~host:self ;
         let entered =
           match read_gpu_lock_state ~lock with
           | Ok Fully_on ->
@@ -3687,9 +3780,15 @@ let raise_not_applied ~self cause =
         )
     )
 
-let apply_gpu_partitioning_within ~__context ~timeout =
+(* Asks for an evaluation that makes every card owed its stored request, as
+   the pool's switch and every xapi start do *)
+let request_every_card () =
+  Atomic.set every_card_requested true ;
+  request_evaluation ()
+
+let apply_within ~request ~__context ~timeout =
   let evaluation = Lazy.force gpu_partitioning_evaluation in
-  let n = request_evaluation () in
+  let n = request () in
   debug "%s: waits for the evaluation that covers request %d" __FUNCTION__ n ;
   match At_least_once_more.await ~timeout evaluation n with
   | At_least_once_more.Finished (Ok ()) ->
@@ -3707,9 +3806,11 @@ let apply_gpu_partitioning_within ~__context ~timeout =
             )
         )
 
+let apply_gpu_partitioning_within = apply_within ~request:request_evaluation
+
 let sync_gpu_partitioning ~__context =
   let (_ : gpu_partitioning_outcome) =
-    apply_gpu_partitioning_within ~__context ~timeout:None
+    apply_within ~request:request_every_card ~__context ~timeout:None
   in
   ()
 
@@ -3746,19 +3847,13 @@ let scan_answer ~__context = function
    the call carries no value: the host re-evaluates from the stored state *)
 let apply_gpu_partitioning ~__context ~host =
   match
-    apply_gpu_partitioning_within ~__context
+    apply_within ~request:request_every_card ~__context
       ~timeout:(Some !Xapi_globs.gpu_partitioning_apply_timeout)
   with
   | Done | Held (_ : API.ref_PGPU list) ->
       ()
   | Retried cause ->
       raise_not_applied ~self:host cause
-
-(* The stored requests and what they are applied: the pair says a change is
-   owed while its two numbers differ *)
-let request_partition_run ~__context ~pgpu =
-  Db.PGPU.set_partition_requested ~__context ~self:pgpu
-    ~value:(Int64.succ (Db.PGPU.get_partition_requested ~__context ~self:pgpu))
 
 let store_partition_mode_intent ~__context ~pgpu value =
   Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value ;
@@ -3815,6 +3910,11 @@ let turn_off_card_run ~held ~__context ~host ~pgpu =
   converge_partition_mode_off ~held ~__context ~host ~pgpu
     ~retry:retry_gpu_lock_switch
 
+(* What a card's call or scan does with an owed answer that no step produced *)
+let owed_card_run ~__context ~host ~pgpu owed =
+  finish_converge ~__context ~host ~pgpu ~retry:retry_gpu_lock_switch
+    (Xapi_gpu_converge.Owed owed)
+
 (* A hold that was not taken in time answers like the other busy GPU calls *)
 let answer_hold ~pgpu = function
   | `Ran ->
@@ -3835,7 +3935,8 @@ let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
     then
       refuse_superseded ~pgpu ;
     store_partition_mode_intent ~__context ~pgpu value ;
-    converge_by_intent ~__context ~pgpu ~value
+    converge_by_intent ~__context ~host ~pgpu ~value
+      ~owed:(owed_card_run ~__context ~host ~pgpu)
       ~converge:(fun () -> converge_card_run ~held ~__context ~host ~pgpu)
       ~turn_off:(fun () -> turn_off_card_run ~held ~__context ~host ~pgpu)
       ~nothing:()
@@ -3859,8 +3960,9 @@ let reapply_partition_mode_intent_within ~hold ~__context ~host ~pgpu =
         __FUNCTION__ (Ref.string_of pgpu)
     else (
       request_partition_run ~__context ~pgpu ;
-      converge_by_intent ~__context ~pgpu
+      converge_by_intent ~__context ~host ~pgpu
         ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+        ~owed:(owed_card_run ~__context ~host ~pgpu)
         ~converge:(fun () -> converge_card_run ~held ~__context ~host ~pgpu)
         ~turn_off:(fun () -> turn_off_card_run ~held ~__context ~host ~pgpu)
         ~nothing:()
@@ -3872,6 +3974,67 @@ let reapply_partition_mode_intent ~__context ~host ~pgpu =
   reapply_partition_mode_intent_within ~hold:with_gpu_partitioning_hold
     ~__context ~host ~pgpu
 
+(* The scan raises the first failure, whose code stays the run's own. When
+   other cards failed too, and the first failure is one of the GPU partition
+   errors, they are named at the end of its last parameter, the free message,
+   and logged once with each one's exception *)
+let name_other_failed_cards ~__context ~first_card ~others first =
+  let partition_family code =
+    List.exists (String.equal code)
+      Api_errors.
+        [
+          gpu_partition_request_refused
+        ; gpu_partition_operation_incomplete
+        ; gpu_partition_helper_unavailable
+        ]
+  in
+  let uuid_of_card pgpu = Db.PGPU.get_uuid ~__context ~self:pgpu in
+  let uuid_of (pgpu, (_ : exn), (_ : Printexc.raw_backtrace)) =
+    uuid_of_card pgpu
+  in
+  match others with
+  | [] ->
+      first
+  | _ :: _ -> (
+      error "%s: %d GPUs failed, the first being %s: %s" __FUNCTION__
+        (List.length others + 1)
+        (uuid_of_card first_card)
+        (String.concat "; "
+           (Printf.sprintf "%s: %s" (uuid_of_card first_card)
+              (Printexc.to_string first)
+           :: List.map
+                (fun ((_, e, _) as failed) ->
+                  Printf.sprintf "%s: %s" (uuid_of failed) (Printexc.to_string e)
+                )
+                others
+           )
+        ) ;
+      match first with
+      | Api_errors.Server_error (code, params) when partition_family code -> (
+        match List.rev params with
+        | message :: before ->
+            Api_errors.Server_error
+              ( code
+              , List.rev
+                  (Printf.sprintf
+                     "%s; %d other GPU%s also failed: %s (see the host log)"
+                     message (List.length others)
+                     ( if List.length others = 1 then
+                         ""
+                       else
+                         "s"
+                     )
+                     (String.concat ", " (List.map uuid_of others))
+                  :: before
+                  )
+              )
+        | [] ->
+            first
+      )
+      | _ ->
+          first
+    )
+
 (* One converge for each GPU of the host bound to the nvidia driver, toward
    the request stored on it, under one hold taken for the whole pass. Every
    GPU runs, and the first failure is raised after the last one ran. A GPU
@@ -3882,13 +4045,14 @@ let reapply_partition_mode_intent ~__context ~host ~pgpu =
    request, and keeps its own count of the passes that asked for a retry *)
 let scan_cards ~__context ~host ~timeout ~converge ~turn_off =
   let run held pgpu =
-    converge_by_intent ~__context ~pgpu
+    converge_by_intent ~__context ~host ~pgpu
       ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+      ~owed:(owed_card_run ~__context ~host ~pgpu)
       ~converge:(fun () -> converge ~held ~pgpu)
       ~turn_off:(fun () -> turn_off ~held ~pgpu)
       ~nothing:()
   in
-  let first_failure = ref None in
+  let failures = ref [] in
   let bound =
     if Mtime.Span.is_shorter timeout ~than:gpu_partitioning_hold_bound then
       timeout
@@ -3897,7 +4061,7 @@ let scan_cards ~__context ~host ~timeout ~converge ~turn_off =
   in
   match
     with_gpu_partitioning_hold_within ~bound (fun held ->
-        first_failure :=
+        failures :=
           converge_cards ~__context
             ~cards:(Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
             ~run:(run held)
@@ -3917,11 +4081,13 @@ let scan_cards ~__context ~host ~timeout ~converge ~turn_off =
             )
         )
   | `Ran -> (
-    match !first_failure with
-    | None ->
+    match !failures with
+    | [] ->
         ()
-    | Some (e, backtrace) ->
-        Printexc.raise_with_backtrace e backtrace
+    | (first_card, first, backtrace) :: others ->
+        Printexc.raise_with_backtrace
+          (name_other_failed_cards ~__context ~first_card ~others first)
+          backtrace
   )
 
 let apply_gpu_partitioning_by ~__context ~timeout =

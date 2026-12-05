@@ -870,6 +870,16 @@ val gpu_partitioning_m : Mutex.t
 val gpu_partitioning_started : bool Atomic.t
 (** Set by {!write_gpu_partitioning_at_start}; tests set it themselves *)
 
+val send_alert :
+  (msg:string * int64 -> cls:API.cls -> obj_uuid:string -> body:string -> unit)
+  ref
+(** Sends an alert; tests replace it *)
+
+val every_card_requested : bool Atomic.t
+(** Set by the pool's switch and by every xapi start, and taken by the next
+    evaluation, which makes every card of the host that is bound to the nvidia
+    driver owe its stored request; tests set it themselves *)
+
 val gpu_drain_attempt_cap : int
 (** How many evaluations in a row may find a GPU not drained, or may fail a
     card's owed request in a way that asks for a retry, before the GPU or card
@@ -903,9 +913,10 @@ val converge_cards :
      __context:Context.t
   -> cards:(API.ref_PGPU * API.pCI_t) list
   -> run:(API.ref_PGPU -> unit)
-  -> (exn * Printexc.raw_backtrace) option
+  -> (API.ref_PGPU * exn * Printexc.raw_backtrace) list
 (** Runs [run] on every card, whatever one of them raises (except what cannot
-    be survived), and answers the first failure with its backtrace *)
+    be survived), and answers every failure with its card and backtrace, in the
+    order the cards ran *)
 
 val set_gpu_partitioning_forced :
      __context:Context.t

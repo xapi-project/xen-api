@@ -49,6 +49,15 @@ type owed =
   | Driver_too_old of string
       (** the host's driver is below the floor, and the card is as it was,
           except for a VF or mode step that ran first *)
+  | Host_behind
+      (** the host's versions are behind the pool's newest: nothing was read and
+          no step ran, and the host's start at the newest version requests every
+          card again *)
+  | Update_running
+      (** a pool update is running and the request takes the card back to
+          undivided: nothing was read and no step ran, and the card is tried
+          again every minute until the update ends; the attempt cap does not
+          count it *)
 
 (** Why the VFs were not enabled *)
 type vf_failure =
