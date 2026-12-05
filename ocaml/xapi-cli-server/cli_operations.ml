@@ -7822,7 +7822,14 @@ let pgpu_scan _printer rpc session_id params =
     Record_util.pgpu_scan_partitioning_of_string
       (Cli_args.get_default "with-gpu-partitioning" params "yes")
   in
-  Client.PGPU.scan ~rpc ~session_id ~host ~with_gpu_partitioning
+  let pgpu =
+    match Cli_args.get_opt "uuid" params with
+    | Some uuid ->
+        Client.PGPU.get_by_uuid ~rpc ~session_id ~uuid
+    | None ->
+        Ref.null
+  in
+  Client.PGPU.scan ~rpc ~session_id ~host ~with_gpu_partitioning ~pgpu
 
 let lvhd_enable_thin_provisioning _printer rpc session_id params =
   let sr_uuid = Cli_args.get "sr-uuid" params in
