@@ -3953,6 +3953,17 @@ let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
         )
     then
       refuse_superseded ~pgpu ;
+    (* A GPU that holds partition rows already is not adopted: its request
+       may be enabled. Checked here, under the hold, so that a row created
+       meanwhile is seen *)
+    ( match value with
+    | `adopted when Xapi_partition_mode_intent.holds_rows ~__context ~pgpu ->
+        Xapi_partition_mode_intent.refuse_value ~value
+          "the GPU holds partition rows already: its request may be enabled"
+    | `adopted | `enabled | `disabled | `inherited | `not_checked | `delegated
+      ->
+        ()
+    ) ;
     store_partition_mode_intent ~__context ~pgpu value ;
     converge_by_intent ~__context ~host ~pgpu ~value
       ~owed:(owed_card_run ~__context ~host ~pgpu)

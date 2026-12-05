@@ -72,8 +72,9 @@ val refuse_value : value:API.partition_mode_intent -> string -> 'a
 
 val assert_partition_mode_intent_accepted :
   value:API.partition_mode_intent -> unit
-(** Raises VALUE_NOT_SUPPORTED for a value this release does not accept:
-    [`adopted], [`not_checked] and [`delegated] *)
+(** Raises VALUE_NOT_SUPPORTED for a value no call sets: [`not_checked] and
+    [`delegated]. [`enabled], [`disabled], [`inherited] and [`adopted] are
+    accepted *)
 
 val host_is_live : __context:Context.t -> API.ref_host -> bool
 (** Whether the host is among the pool's live hosts *)

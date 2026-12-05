@@ -91,8 +91,8 @@ val set_partition_mode_intent :
   -> self:API.ref_PGPU
   -> value:API.partition_mode_intent
   -> unit
-(** Raises VALUE_NOT_SUPPORTED for a value this release does not accept
-    ([`adopted] among them), and NOT_SUPPORTED_DURING_UPGRADE as
+(** Raises VALUE_NOT_SUPPORTED for a value no call sets ([`not_checked] and
+    [`delegated]; [`adopted] is accepted), and NOT_SUPPORTED_DURING_UPGRADE as
     {!Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled} does.
     When {!Xapi_partition_mode_intent.turns_on} holds for the value and the
     GPU, it also raises the errors of

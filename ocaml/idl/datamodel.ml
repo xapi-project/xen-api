@@ -7720,9 +7720,11 @@ module PGPU = struct
           (Ref _pgpu, "self", "The GPU")
         ; ( partition_mode_intent
           , "value"
-          , "The request. 'enabled', 'disabled' and 'inherited' are accepted; \
-             'inherited' makes the GPU divided while it holds partitions and \
-             leaves it as it is otherwise; to take a GPU back to undivided use \
+          , "The request. 'enabled', 'disabled', 'inherited' and 'adopted' are \
+             accepted; 'inherited' makes the GPU divided while it holds \
+             partitions and leaves it as it is otherwise; 'adopted' takes over \
+             the partitions the GPU shows, and is refused for a GPU that \
+             already holds partition rows; to take a GPU back to undivided use \
              'disabled'"
           )
         ]
@@ -7959,8 +7961,9 @@ module GPU_group = struct
           (Ref _gpu_group, "self", "The GPU group")
         ; ( partition_mode_intent
           , "value"
-          , "The request. 'enabled', 'disabled' and 'inherited' are accepted; \
-             'inherited' asks nothing of the GPUs that follow the group"
+          , "The request. 'enabled', 'disabled', 'inherited' and 'adopted' are \
+             accepted; 'inherited' asks nothing of the GPUs that follow the \
+             group; 'adopted' takes over the partitions that those GPUs show"
           )
         ]
       ~errs:

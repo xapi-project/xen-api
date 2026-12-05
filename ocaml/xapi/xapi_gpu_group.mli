@@ -55,7 +55,8 @@ val set_partition_mode_intent :
   -> unit
 (** Raises NOT_SUPPORTED_DURING_UPGRADE as
     {!Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled} does,
-    then VALUE_NOT_SUPPORTED for [`adopted], [`not_checked] and [`delegated],
+    then VALUE_NOT_SUPPORTED for [`not_checked] and [`delegated] ([`adopted]
+    is accepted),
     and, for a request that makes the GPUs following the group divided,
     FEATURE_RESTRICTED or GPU_PARTITIONING_STATUS_NOT_REPORTED as
     {!Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_turned_on}

@@ -1342,27 +1342,18 @@ let test_intent_disabled_needs_no_licence () =
   | Error (code, _), _ ->
       Alcotest.failf "refused with %s" code
 
-(* Planted fault: the arm for [`adopted] accepts it, or keeps the old reason
-   text *)
-let test_intent_adopted_is_refused_saying_adoption_is_not_in_this_release () =
+(* Planted fault: the arm for [`adopted] refuses it again *)
+let test_intent_adopted_is_sent_to_the_host () =
   let __context, _, pgpu = intent_setup () in
-  let outcome, calls = set_intent ~__context ~pgpu `adopted in
-  check_refused "adopted" Api_errors.value_not_supported (outcome, calls) ;
-  Alcotest.(check (result unit (pair string (list string))))
-    "the value and the reason"
-    (Error
-       ( Api_errors.value_not_supported
-       , [
-           "partition_mode_intent"
-         ; "adopted"
-         ; "this release does not adopt a GPU yet"
-         ]
-       )
-    )
-    outcome ;
-  Alcotest.(check string)
-    "no fence written" ""
-    (Db.PGPU.get_partition_last_write ~__context ~self:pgpu)
+  match set_intent ~__context ~pgpu `adopted with
+  | Ok (), [(_, _, value, _)] ->
+      Alcotest.(check string)
+        "the value sent to the host" "adopted"
+        (API.partition_mode_intent_to_string value)
+  | Ok (), calls ->
+      Alcotest.failf "%d calls to the host" (List.length calls)
+  | Error (code, _), _ ->
+      Alcotest.failf "refused with %s" code
 
 (* Planted fault: the setter returns without calling the host when the value
    equals the card's stored request, so that the second call does nothing *)
@@ -1486,10 +1477,9 @@ let test_set_partition_mode_intent =
       , `Quick
       , test_intent_disabled_needs_no_licence
       )
-    ; ( "the per-card setter still refuses adopted, saying adoption is not in \
-         this release"
+    ; ( "the per-card setter sends an adopted request to the host"
       , `Quick
-      , test_intent_adopted_is_refused_saying_adoption_is_not_in_this_release
+      , test_intent_adopted_is_sent_to_the_host
       )
     ; ( "a repeated inherited requests the card's run again"
       , `Quick

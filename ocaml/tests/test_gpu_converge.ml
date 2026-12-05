@@ -747,6 +747,51 @@ let a_request_on_a_host_that_cannot_change_the_gpu_stays_owed () =
     , Db.PGPU.get_partition_applied ~__context ~self:pgpu
     )
 
+(* Planted fault: the arm for [`adopted] of the setters' check refuses it
+   again, so that the call raises *)
+let a_gpus_request_may_be_adopted () =
+  let __context, host, pgpu = host_setup () in
+  (* the converge of an adopted request reads the card, so the card has a PCI *)
+  Db.PGPU.set_PCI ~__context ~self:pgpu
+    ~value:(Test_common.make_pci ~__context ~host ~vendor_id:"10de" ()) ;
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
+  Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu ~value:`adopted
+    ~fence:"this" ;
+  Alcotest.(check string)
+    "the stored request" "adopted"
+    (API.partition_mode_intent_to_string
+       (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+    )
+
+(* Planted fault: the check of the rows is removed, or placed after the
+   store, so that the request is stored before it is refused *)
+let a_gpu_that_holds_rows_refuses_an_adopted_request () =
+  let __context, host, pgpu = host_setup () in
+  ignore (Test_common.make_gpu_partition ~__context ~pGPU:pgpu ()) ;
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`enabled ;
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
+  ( match
+      Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu
+        ~value:`adopted ~fence:"this"
+    with
+  | () ->
+      Alcotest.fail "the request was stored"
+  | exception Api_errors.Server_error (code, [_; value; reason])
+    when String.equal code Api_errors.value_not_supported ->
+      Alcotest.(check (pair string string))
+        "the refused value and its reason"
+        ( "adopted"
+        , "the GPU holds partition rows already: its request may be enabled"
+        )
+        (value, reason)
+  ) ;
+  Alcotest.(check (pair string int64))
+    "the request and its count are kept" ("enabled", 0L)
+    ( API.partition_mode_intent_to_string
+        (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+    , Db.PGPU.get_partition_requested ~__context ~self:pgpu
+    )
+
 (* What the host writes of an answer: the pair says a change is owed while
    its two numbers differ *)
 let written answer =
@@ -1007,6 +1052,12 @@ let host =
   ; Alcotest.test_case
       "a request on a host that cannot change the GPU is stored and stays owed"
       `Quick a_request_on_a_host_that_cannot_change_the_gpu_stays_owed
+  ; Alcotest.test_case "a GPU's request may be adopted" `Quick
+      a_gpus_request_may_be_adopted
+  ; Alcotest.test_case
+      "a GPU that holds partition rows refuses an adopted request, and keeps \
+       its request"
+      `Quick a_gpu_that_holds_rows_refuses_an_adopted_request
   ]
 
 (* PGPU.scan's card runs: [converge] stands in for the converge of one GPU *)

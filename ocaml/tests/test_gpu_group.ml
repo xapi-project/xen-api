@@ -121,19 +121,6 @@ let the_group_setter_stores_inherited () =
     "the stored request" "inherited"
     (stored_intent ~__context ~self)
 
-(* Planted fault: the arm for [`adopted] stores it, or keeps another reason *)
-let the_group_setter_refuses_adopted () =
-  let __context = Test_common.make_test_database () in
-  let self = Test_common.make_gpu_group ~__context () in
-  Alcotest.check_raises "adopted is refused"
-    (value_not_supported `adopted "this release does not adopt a GPU yet")
-    (fun () ->
-      Xapi_gpu_group.set_partition_mode_intent ~__context ~self ~value:`adopted
-  ) ;
-  Alcotest.(check string)
-    "nothing stored" "inherited"
-    (stored_intent ~__context ~self)
-
 (* Planted fault: the arm for [`not_checked] or [`delegated] stores it, or
    keeps another reason *)
 let the_group_setter_refuses reason value () =
@@ -254,6 +241,16 @@ let check_calls name expected calls =
 
 let check_stored name ~__context ~self expected =
   Alcotest.(check string) name expected (stored_intent ~__context ~self)
+
+(* Planted fault: the arm for [`adopted] refuses it again *)
+let the_group_setter_stores_adopted () =
+  let __context, host, self = fan_out_setup () in
+  let card = card_on ~__context ~host ~group:self () in
+  let outcome, calls = set_group_intent ~__context ~self `adopted in
+  Alcotest.(check (result unit (pair string (list string))))
+    "no error" (Ok ()) outcome ;
+  check_stored "the stored request" ~__context ~self "adopted" ;
+  check_calls "the following card runs" [card] calls
 
 (* Planted fault: the setter stores and does not run the cards *)
 let the_group_setter_with_enabled_converges_each_following_card_on_its_host () =
@@ -503,9 +500,9 @@ let test =
     , `Quick
     , the_group_setter_stores_inherited
     )
-  ; ( "the group setter refuses adopted, saying adoption is not in this release"
+  ; ( "the group setter stores adopted on a GPU group"
     , `Quick
-    , the_group_setter_refuses_adopted
+    , the_group_setter_stores_adopted
     )
   ; ( "the group setter refuses not_checked"
     , `Quick
