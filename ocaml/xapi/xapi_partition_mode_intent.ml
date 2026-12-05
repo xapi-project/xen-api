@@ -1,0 +1,116 @@
+(*
+ * Copyright (C) 2026 Cloud Software Group
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; version 2.1 only. with the special
+ * exception on linking described in file LICENSE.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *)
+
+module D = Debug.Make (struct let name = __MODULE__ end)
+
+open D
+
+let versions_of ~__context host =
+  Helpers.Checks.RPU.get_software_versions ~__context (Helpers.LocalObject host)
+  |> Helpers.Checks.versions_string_of
+
+(* The pool is being updated or upgraded, or its hosts' versions differ *)
+let pool_is_updating ~__context =
+  Helpers.rolling_upgrade_in_progress ~__context
+  || Helpers.Checks.RPU.pool_has_different_host_platform_versions ~__context
+
+let assert_gpu_partitioning_can_be_enabled ~__context =
+  if pool_is_updating ~__context then (
+    info "%s: refused during a pool update or upgrade; host versions: [ %s ]"
+      __FUNCTION__
+      (Db.Host.get_all ~__context
+      |> List.map (fun host ->
+          Printf.sprintf "%s: %s"
+            (Db.Host.get_uuid ~__context ~self:host)
+            (versions_of ~__context host)
+      )
+      |> String.concat "; "
+      ) ;
+    raise Api_errors.(Server_error (not_supported_during_upgrade, []))
+  )
+
+let assert_every_host_reported_gpu_partitioning ~__context =
+  let not_reported self =
+    match Db.Host.get_gpu_partitioning_status ~__context ~self with
+    | `not_reported ->
+        Some (Ref.string_of self)
+    | `inactive | `entering | `active | `leaving ->
+        None
+  in
+  match List.filter_map not_reported (Db.Host.get_all ~__context) with
+  | [] ->
+      ()
+  | hosts ->
+      raise
+        Api_errors.(Server_error (gpu_partitioning_status_not_reported, hosts))
+
+(* What every call that turns GPU partitioning on checks first *)
+let assert_gpu_partitioning_can_be_turned_on ~__context =
+  if not (Pool_features.is_enabled ~__context Features.GPU) then
+    raise Api_errors.(Server_error (feature_restricted, [])) ;
+  assert_gpu_partitioning_can_be_enabled ~__context ;
+  assert_every_host_reported_gpu_partitioning ~__context
+
+(* The request that a GPU follows: its own, or, when it has none, [enabled]
+   while it holds partition rows, else [disabled] *)
+let resolve ~has_rows = function
+  | `inherited ->
+      if has_rows () then
+        `enabled
+      else
+        `disabled
+  | (`enabled | `disabled | `adopted | `not_checked | `delegated) as own ->
+      own
+
+(* Whether the database holds a partition row of the GPU *)
+let holds_rows ~__context ~pgpu =
+  match Db.PGPU.get_partitions ~__context ~self:pgpu with
+  | [] ->
+      false
+  | _ :: _ ->
+      true
+
+(* Whether storing the request would make the GPU divided, or adopted, by its
+   effect: the pool's checks for turning partitioning on apply then, whatever
+   the value's name *)
+let turns_on ~value ~has_rows =
+  match resolve ~has_rows value with
+  | `enabled | `adopted ->
+      true
+  | `disabled | `inherited | `not_checked | `delegated ->
+      false
+
+(* A call sets one request at a time, and only the ones that the convergence
+   is built for are accepted *)
+let assert_partition_mode_intent_accepted ~value =
+  let refuse reason =
+    raise
+      Api_errors.(
+        Server_error
+          ( value_not_supported
+          , [
+              "partition_mode_intent"
+            ; API.partition_mode_intent_to_string value
+            ; reason
+            ]
+          )
+      )
+  in
+  match value with
+  | `enabled | `disabled | `inherited ->
+      ()
+  | `adopted ->
+      refuse "this release does not adopt a GPU yet"
+  | `not_checked | `delegated ->
+      refuse "no call sets it"

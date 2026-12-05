@@ -1,0 +1,58 @@
+(*
+ * Copyright (C) 2026 Cloud Software Group
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; version 2.1 only. with the special
+ * exception on linking described in file LICENSE.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *)
+
+(** The rules of a partition request: which values are accepted, what a GPU
+    follows when it has none of its own, and the checks that turning GPU
+    partitioning on needs. They sit below the GPU and GPU group modules, which
+    both carry the request *)
+
+val versions_of : __context:Context.t -> API.ref_host -> string
+(** The software versions of the host, as a string for a log line *)
+
+val pool_is_updating : __context:Context.t -> bool
+(** Whether the pool is being updated or upgraded, or its hosts' versions
+    differ *)
+
+val assert_gpu_partitioning_can_be_enabled : __context:Context.t -> unit
+(** Raises NOT_SUPPORTED_DURING_UPGRADE while a rolling pool upgrade is marked
+    or the hosts' versions differ *)
+
+val assert_gpu_partitioning_can_be_turned_on : __context:Context.t -> unit
+(** What every call that turns GPU partitioning on checks first. Raises
+    FEATURE_RESTRICTED without a pool license that includes GPU features,
+    NOT_SUPPORTED_DURING_UPGRADE as {!assert_gpu_partitioning_can_be_enabled}
+    does, then GPU_PARTITIONING_STATUS_NOT_REPORTED naming the hosts that have
+    not reported their GPU partitioning status *)
+
+val resolve :
+     has_rows:(unit -> bool)
+  -> API.partition_mode_intent
+  -> [> `enabled | `disabled | `adopted | `not_checked | `delegated]
+(** The request that a GPU follows: its own, or, when it has none
+    ([`inherited]), [`enabled] while it holds partition rows, else
+    [`disabled] *)
+
+val holds_rows : __context:Context.t -> pgpu:API.ref_PGPU -> bool
+(** Whether the database holds a partition row of the GPU, in any state *)
+
+val turns_on :
+  value:API.partition_mode_intent -> has_rows:(unit -> bool) -> bool
+(** Whether storing [value] on a GPU would make it follow [`enabled] or
+    [`adopted], once {!resolve} has given [`inherited] its meaning: the checks
+    for turning GPU partitioning on apply to such a request and to no other *)
+
+val assert_partition_mode_intent_accepted :
+  value:API.partition_mode_intent -> unit
+(** Raises VALUE_NOT_SUPPORTED for a value this release does not accept:
+    [`adopted], [`not_checked] and [`delegated] *)

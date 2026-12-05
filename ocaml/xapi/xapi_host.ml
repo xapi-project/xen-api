@@ -3311,7 +3311,7 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
    updated: the GPU is taken back once the update has ended *)
 let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~converge ~turn_off
     ~nothing =
-  let has_rows () = Xapi_pgpu.holds_rows ~__context ~pgpu in
+  let has_rows () = Xapi_partition_mode_intent.holds_rows ~__context ~pgpu in
   let nothing () =
     debug "%s: GPU %s: nothing to apply for request %s" __FUNCTION__
       (Db.PGPU.get_uuid ~__context ~self:pgpu)
@@ -3323,12 +3323,12 @@ let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~converge ~turn_off
   else
     match value with
     | `disabled ->
-        if Xapi_pgpu.pool_is_updating ~__context then
+        if Xapi_partition_mode_intent.pool_is_updating ~__context then
           owed Xapi_gpu_converge.Update_running
         else
           turn_off ()
     | `inherited | `enabled | `adopted | `not_checked | `delegated -> (
-      match Xapi_pgpu.resolve ~has_rows value with
+      match Xapi_partition_mode_intent.resolve ~has_rows value with
       | `enabled ->
           converge ()
       | `inherited | `disabled | `adopted | `not_checked | `delegated ->

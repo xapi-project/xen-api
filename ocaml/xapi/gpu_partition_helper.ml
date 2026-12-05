@@ -197,8 +197,10 @@ let cards_bound_to_nvidia ~__context ~host =
    read of the card does, once *)
 let new_rows_for ~__context ~self : Xapi_gpu_partition_reconcile.new_rows =
   let request = Db.PGPU.get_partition_mode_intent ~__context ~self in
-  let has_rows () = Xapi_pgpu.holds_rows ~__context ~pgpu:self in
-  if Xapi_pgpu.turns_on ~value:request ~has_rows then
+  let has_rows () =
+    Xapi_partition_mode_intent.holds_rows ~__context ~pgpu:self
+  in
+  if Xapi_partition_mode_intent.turns_on ~value:request ~has_rows then
     `Record
   else
     `Withhold

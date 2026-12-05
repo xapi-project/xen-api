@@ -18,7 +18,8 @@
 
 val resolves_enabled : __context:Context.t -> pgpu:API.ref_PGPU -> bool
 (** Whether the GPU's stored request, once [`inherited] is resolved by
-    {!Xapi_pgpu.holds_rows}, is [`enabled]: the GPU is to be divided *)
+    {!Xapi_partition_mode_intent.holds_rows}, is [`enabled]: the GPU is to be
+    divided *)
 
 (** Why a step must not run now *)
 module Gate : sig
