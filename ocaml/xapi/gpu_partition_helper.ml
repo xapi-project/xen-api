@@ -206,20 +206,41 @@ let new_rows_for ~__context ~self : Xapi_gpu_partition_reconcile.new_rows =
   else
     `Withhold
 
-(* What the alert says to do, by the GPU's own request *)
-let next_step_of ~uuid : API.partition_mode_intent -> string = function
+(* The xe command that sets a GPU's request *)
+let set_request_command ~uuid request =
+  Printf.sprintf "xe pgpu-param-set uuid=%s partition-mode-intent=%s" uuid
+    (API.partition_mode_intent_to_string request)
+
+(* What the alert says to do, by the GPU's own request. A GPU that holds
+   partition rows is not offered [adopted]: setting it is refused *)
+let next_step_of ~uuid ~holds_rows : API.partition_mode_intent -> string =
+  let command = set_request_command ~uuid in
+  let or_adopted what =
+    if holds_rows then
+      ""
+    else
+      Printf.sprintf ". Or set it to adopted, which %s: %s" what
+        (command `adopted)
+  in
+  function
   | `disabled ->
       Printf.sprintf
         "The GPU's request is disabled: its hand-made partitions are not \
          recorded, and it is taken back to undivided when it is free. To keep \
-         them, set its request to enabled: xe pgpu-param-set uuid=%s \
-         partition-mode-intent=enabled"
-        uuid
-  | `inherited | `enabled | `adopted | `not_checked | `delegated ->
+         them, set its request to enabled: %s%s"
+        (command `enabled)
+        (or_adopted "takes them over as they are")
+  | `adopted ->
       Printf.sprintf
         "To record the hand-made partitions, set the GPU's request to enabled: \
-         xe pgpu-param-set uuid=%s partition-mode-intent=enabled"
-        uuid
+         %s"
+        (command `enabled)
+  | `inherited | `enabled | `not_checked | `delegated ->
+      Printf.sprintf
+        "To record the hand-made partitions, set the GPU's request to enabled: \
+         %s%s"
+        (command `enabled)
+        (or_adopted "takes over the partitions the GPU shows")
 
 (* Sends an alert; tests replace it *)
 let send_alert = ref Xapi_alert.add
@@ -267,7 +288,11 @@ let tell_not_recorded ~__context ~self ~request withheld =
         (Printf.sprintf
            "GPU %s holds partitions that no GPU partition records: %s. %s" uuid
            (String.concat "; " names)
-           (next_step_of ~uuid request)
+           (next_step_of ~uuid
+              ~holds_rows:
+                (Xapi_partition_mode_intent.holds_rows ~__context ~pgpu:self)
+              request
+           )
         ) ;
     (* Remembered only once the alert is sent: a send that failed is tried
        again at the next read *)
@@ -451,6 +476,20 @@ let partitions_of_probe :
   | Unreadable _ ->
       Unreadable
 
+type adoption = Adopt | Nothing_to_adopt
+
+(* What an administrator's hand-made partitions ask of an [adopted] GPU: a read
+   that shows partitions is adopted, one that shows none has nothing to adopt,
+   and one that could not be read is neither *)
+let adoption_of_probe : Gpu_partition_probe.t -> (adoption, string) result =
+  function
+  | Partitions _ ->
+      Ok Adopt
+  | None_carved _ | Not_applicable ->
+      Ok Nothing_to_adopt
+  | Unreadable {reason; _} ->
+      Error (Gpu_partition_probe.string_of_reason reason)
+
 let observe_card ?num_vfs ~read_card card =
   let bdf = Xcp_pci.string_of_address card in
   let err path = Printf.sprintf "Can't read %s to observe GPU %s" path bdf in
@@ -499,3 +538,41 @@ let run_steps (type c d e)
     )
   in
   run (ordered :> (c, d) Gpu.Gpu_partition_order.step list)
+
+(* Takes over what a good read of an [adopted] GPU shows. A GPU that shows
+   partitions has its own request set to [enabled] first, and its partitions
+   recorded after, because they are recorded as rows only under a request that
+   divides. No run is owed afterwards: the GPU is divided and recorded in the
+   same hold. A GPU that shows none, or that could not be read, stays
+   [adopted], and a later converge reads it again. Callers hold
+   gpu_partitioning_m *)
+let adopt_reply ~__context ~self (reply : Gpu_partition_probe.reply) =
+  let uuid = Db.PGPU.get_uuid ~__context ~self in
+  match adoption_of_probe reply.probe with
+  | Ok Adopt ->
+      D.info "%s: GPU %s: adopting the partitions it shows" __FUNCTION__ uuid ;
+      Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`enabled ;
+      record_reply ~__context ~self reply
+  | Ok Nothing_to_adopt ->
+      D.debug "%s: GPU %s: shows no partitions: nothing to adopt" __FUNCTION__
+        uuid
+  | Error why ->
+      D.warn "%s: GPU %s: not adopted, it could not be read: %s" __FUNCTION__
+        uuid why
+
+(* [adopt_reply] for the result of one read of the GPU. A read whose state is
+   refused (the mode changes at the next reset, or the reads disagree: see
+   [Gpu_partition_order.observe]) is not adopted, because partitions recorded
+   then could be lost; the GPU stays [adopted] with a warning, as for a read
+   that failed *)
+let adopt_read ~__context ~self = function
+  | Ok {reply; state= Ok _} ->
+      adopt_reply ~__context ~self reply
+  | Ok {state= Error refusal; _} ->
+      D.warn "%s: GPU %s: not adopted, its read was not usable: %s" __FUNCTION__
+        (Db.PGPU.get_uuid ~__context ~self)
+        (Gpu.Gpu_partition_order.message_of_refusal refusal)
+  | Error why ->
+      D.warn "%s: GPU %s: not adopted, it was not read: %s" __FUNCTION__
+        (Db.PGPU.get_uuid ~__context ~self)
+        why

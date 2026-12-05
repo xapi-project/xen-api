@@ -3298,6 +3298,15 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
   converge_partition_mode_off_answer ~held ~__context ~host ~pgpu
   |> finish_converge ~__context ~host ~pgpu ~retry
 
+(* The step for a request that resolves [adopted], under the hold: the GPU is
+   read once, and a GPU that shows partitions has its own request set to
+   [enabled] and its partitions recorded. A read that fails, or whose state is
+   refused, leaves the GPU [adopted] with a warning: a later converge reads it
+   again *)
+let adopt_gpu ~held ~__context ~pgpu =
+  read_gpu ~held ~__context ~lock:Xapi_pgpu.gpu_lock ~card:pgpu
+  |> Gpu_partition_helper.adopt_read ~__context ~self:pgpu
+
 (* What a GPU's stored request asks of a converge: [turn_off] runs for a
    request that is [disabled] itself, and for an [inherited] one whose group
    asks [disabled], [converge] for one that resolves to enabled, and nothing
@@ -3311,9 +3320,12 @@ let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
    Before any read or step, a host behind the pool's newest version answers
    [owed Host_behind], whatever the request, and a request that takes the GPU
    back to undivided answers [owed Update_running] while the pool is being
-   updated: the GPU is taken back once the update has ended *)
-let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~converge ~turn_off
-    ~nothing =
+   updated: the GPU is taken back once the update has ended.
+   A request that resolves [adopted] has the GPU read once, by [adopt]: a GPU
+   that shows partitions has its own request set to [enabled] and its
+   partitions recorded; the answer is [nothing] either way *)
+let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~adopt ~converge
+    ~turn_off ~nothing =
   let has_rows () = Xapi_partition_mode_intent.holds_rows ~__context ~pgpu in
   let group_once =
     lazy (Xapi_partition_mode_intent.group_request ~__context ~self:pgpu)
@@ -3349,7 +3361,9 @@ let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~converge ~turn_off
         | `inherited | `enabled | `adopted | `not_checked | `delegated ->
             nothing ()
       )
-      | `inherited | `adopted | `not_checked | `delegated ->
+      | `adopted ->
+          adopt () ; nothing ()
+      | `inherited | `not_checked | `delegated ->
           nothing ()
     )
 
@@ -3498,6 +3512,7 @@ let converge_owed_cards ~held ~__context ~host ~retry ~converge ~turn_off =
         converge_by_intent ~__context ~host ~pgpu
           ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
           ~owed:(fun reason -> C.Owed reason)
+          ~adopt:(fun () -> adopt_gpu ~held ~__context ~pgpu)
           ~converge:(fun () -> converge ~held ~pgpu)
           ~turn_off:(fun () -> turn_off ~held ~pgpu)
           ~nothing:C.Done
@@ -3961,6 +3976,7 @@ let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
     store_partition_mode_intent ~__context ~pgpu value ;
     converge_by_intent ~__context ~host ~pgpu ~value
       ~owed:(owed_card_run ~__context ~host ~pgpu)
+      ~adopt:(fun () -> adopt_gpu ~held ~__context ~pgpu)
       ~converge:(fun () -> converge_card_run ~held ~__context ~host ~pgpu)
       ~turn_off:(fun () -> turn_off_card_run ~held ~__context ~host ~pgpu)
       ~nothing:()
@@ -3988,6 +4004,7 @@ let reapply_partition_mode_intent_within ~hold ~__context ~host ~pgpu ~converge
       converge_by_intent ~__context ~host ~pgpu
         ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
         ~owed:(owed_card_run ~__context ~host ~pgpu)
+        ~adopt:(fun () -> adopt_gpu ~held ~__context ~pgpu)
         ~converge:(fun () -> converge ~held ~pgpu)
         ~turn_off:(fun () -> turn_off ~held ~pgpu)
         ~nothing:()
@@ -4022,6 +4039,7 @@ let scan_cards ~__context ~host ~timeout ~converge ~turn_off =
     converge_by_intent ~__context ~host ~pgpu
       ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
       ~owed:(owed_card_run ~__context ~host ~pgpu)
+      ~adopt:(fun () -> adopt_gpu ~held ~__context ~pgpu)
       ~converge:(fun () -> converge ~held ~pgpu)
       ~turn_off:(fun () -> turn_off ~held ~pgpu)
       ~nothing:()

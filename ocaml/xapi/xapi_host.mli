@@ -762,6 +762,27 @@ val with_gpu_partitioning_hold : (held -> unit) -> [`Ran | `Busy]
     evaluation keeps the lock for longer than 30 s (a provisional value), [f]
     does not run and the answer is [`Busy]. *)
 
+val converge_by_intent :
+     __context:Context.t
+  -> host:API.ref_host
+  -> pgpu:API.ref_PGPU
+  -> value:API.partition_mode_intent
+  -> owed:(Xapi_gpu_converge.owed -> 'a)
+  -> adopt:(unit -> unit)
+  -> converge:(unit -> 'a)
+  -> turn_off:(unit -> 'a)
+  -> nothing:'a
+  -> 'a
+(** What a GPU's stored request [value] asks of a converge: [turn_off] runs for
+    a request that is [disabled] itself, and for an [inherited] one whose group
+    asks [disabled]; [converge] for one that resolves to enabled; for one that
+    resolves [adopted], [adopt] reads the GPU once and takes over the
+    partitions it shows, and the answer is [nothing]. Nothing runs for the
+    others, and the answer is [nothing]. Before any read or step, a host behind
+    the pool's newest version answers [owed Host_behind], and a request that
+    takes the GPU back to undivided answers [owed Update_running] while the
+    pool is being updated *)
+
 val reapply_partition_mode_intent :
   __context:Context.t -> host:API.ref_host -> pgpu:API.ref_PGPU -> unit
 (** Runs again the request that is stored on one of the host's GPUs, as a new
