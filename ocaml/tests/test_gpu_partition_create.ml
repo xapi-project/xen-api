@@ -457,8 +457,8 @@ let test_refused_for_a_profile_with_none_remaining () =
   in
   no_rows ~__context "nothing is written" pgpu
 
-(* The guard of the stored sets, which the coordinator asks. Fault: [remaining]
-   is not asked, or is asked first *)
+(* The guard of the stored sets, which the host's create asks. Fault:
+   [remaining] is not asked, or is asked first *)
 let test_the_guard_of_the_stored_sets_tells_the_two_refusals_apart () =
   let __context = Test_common.make_test_database () in
   let pgpu = scene ~__context () in
@@ -478,6 +478,25 @@ let test_the_guard_of_the_stored_sets_tells_the_two_refusals_apart () =
   let (_ : string) = ask "2g" in
   P.assert_profile_offered ~card:pgpu ~profile:"1g" ~supported:["1g"; "2g"]
     ~remaining:["1g"]
+
+(* The guard that the coordinator asks. Fault: the guard accepts any profile *)
+let test_the_supported_guard_refuses_a_profile_the_card_does_not_list () =
+  let __context = Test_common.make_test_database () in
+  let pgpu = scene ~__context () in
+  let (_ : string) =
+    refused_as "unlisted" "profile_unsupported" (fun () ->
+        P.assert_profile_supported ~card:pgpu ~profile:"9g"
+          ~supported:["1g"; "2g"]
+    )
+  in
+  ()
+
+(* The case after a destroy: the stored room is empty. Fault: the guard also
+   asks for room *)
+let test_the_supported_guard_accepts_a_listed_profile_with_no_stored_room () =
+  let __context = Test_common.make_test_database () in
+  let pgpu = scene ~__context () in
+  P.assert_profile_supported ~card:pgpu ~profile:"2g" ~supported:["1g"; "2g"]
 
 (* -- the card ----------------------------------------------------------- *)
 
@@ -774,6 +793,14 @@ let test =
   ; ( "the guard of the stored sets tells the two refusals apart"
     , `Quick
     , test_the_guard_of_the_stored_sets_tells_the_two_refusals_apart
+    )
+  ; ( "the supported guard refuses a profile the card does not list"
+    , `Quick
+    , test_the_supported_guard_refuses_a_profile_the_card_does_not_list
+    )
+  ; ( "the supported guard accepts a listed profile with no stored room"
+    , `Quick
+    , test_the_supported_guard_accepts_a_listed_profile_with_no_stored_room
     )
   ; ( "create refused on a card attached to a VM"
     , `Quick
