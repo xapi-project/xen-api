@@ -60,7 +60,31 @@ let test_scheduled_vgpus () =
 
 (* -- resolve_ref: what a partition reference means now -------------------- *)
 
-module P = Xapi_gpu_partition
+(* Runs [f] with xapi taking the GPU lock on this host or not, as [engaged]
+   says, and puts the setting back *)
+let with_lock_engaged engaged f =
+  let set value =
+    match Xapi_pgpu.set_gpu_lock_engaged ~timeout:Mtime.Span.zero value with
+    | Ok previous ->
+        previous
+    | Error message ->
+        Alcotest.fail message
+  in
+  let previous = set engaged in
+  Fun.protect ~finally:(fun () -> ignore (set previous)) f
+
+(* [destroy] refuses a card on a host where xapi does not take the GPU lock:
+   the tests of what it does after that run with the lock taken, and the tests
+   of that refusal call [Xapi_gpu_partition.destroy] itself *)
+module P = struct
+  include Xapi_gpu_partition
+
+  let destroy ~__context ~self ~read ~write ~hold =
+    with_lock_engaged true (fun () ->
+        Xapi_gpu_partition.destroy ~__context ~self ~read ~write ~hold
+    )
+end
+
 module Lifecycle = Gpu.Gpu_partition_lifecycle
 module Order = Gpu.Gpu_partition_order
 
@@ -1108,6 +1132,100 @@ let test_destroy_hold_busy_restores_present () =
     ) ;
   check_state ~__context "the mark is given back" `present row
 
+(* The refusal of a call on a host where xapi does not take the GPU lock: the
+   helper-unavailable error with the reason [partitioning_not_active] and a
+   message that names the setting to change *)
+let check_not_active ~__context card f =
+  match f () with
+  | () ->
+      Alcotest.fail "the call was not refused"
+  | exception Api_errors.Server_error (code, [host; reason; message]) ->
+      Alcotest.(check string)
+        "the error" Api_errors.gpu_partition_helper_unavailable code ;
+      Alcotest.(check string)
+        "the host"
+        (Ref.string_of (Db.PGPU.get_host ~__context ~self:card.pgpu))
+        host ;
+      Alcotest.(check string) "the reason" "partitioning_not_active" reason ;
+      let self = Helpers.get_pool ~__context in
+      let pool = Db.Pool.get_uuid ~__context ~self in
+      Alcotest.(check bool)
+        "the message names the setting, with the pool's uuid" true
+        (Astring.String.is_infix
+           ~affix:(Printf.sprintf "uuid=%s gpu-partitioning=enabled" pool)
+           message
+        )
+
+let test_destroy_lock_engaged_proceeds () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  with_lock_engaged true (fun () ->
+      Xapi_gpu_partition.destroy ~__context ~self:row
+        ~read:(reads shows_another) ~write:writes_nothing ~hold:holds
+  ) ;
+  Alcotest.(check bool)
+    "the lock is engaged: the card is read and the row is deleted" false
+    (row_exists ~__context row)
+
+let test_destroy_lock_not_engaged_present () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  check_not_active ~__context card (fun () ->
+      with_lock_engaged false (fun () ->
+          Xapi_gpu_partition.destroy ~__context ~self:row ~read:reads_nothing
+            ~write:writes_nothing ~hold:hold_never_taken
+      )
+  ) ;
+  check_state ~__context "a present row stays present" `present row
+
+let test_destroy_lock_not_engaged_pending () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.GPU_partition.set_state ~__context ~self:row ~value:`pending ;
+  check_not_active ~__context card (fun () ->
+      with_lock_engaged false (fun () ->
+          Xapi_gpu_partition.destroy ~__context ~self:row ~read:reads_nothing
+            ~write:writes_nothing ~hold:hold_never_taken
+      )
+  ) ;
+  check_state ~__context "a pending row stays pending" `pending row
+
+let test_destroy_marked_lock_not_engaged_restores_present () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  check_not_active ~__context card (fun () ->
+      with_lock_engaged false (fun () ->
+          P.destroy_marked ~__context ~self:row (fun () ->
+              Xapi_gpu_partition.destroy ~__context ~self:row
+                ~read:reads_nothing ~write:writes_nothing ~hold:hold_never_taken
+          )
+      )
+  ) ;
+  check_state ~__context "the mark is given back: the row is present again"
+    `present row
+
+let test_destroy_marked_lock_not_engaged_keeps_pending_mark () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.GPU_partition.set_state ~__context ~self:row ~value:`pending ;
+  check_not_active ~__context card (fun () ->
+      with_lock_engaged false (fun () ->
+          P.destroy_marked ~__context ~self:row (fun () ->
+              Xapi_gpu_partition.destroy ~__context ~self:row
+                ~read:reads_nothing ~write:writes_nothing ~hold:hold_never_taken
+          )
+      )
+  ) ;
+  check_state ~__context
+    "a pending row stays destroying, as for any refusal: a call again finishes \
+     the work"
+    `destroying row
+
 let test_destroy_entry_read_failure_restores_present () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
@@ -1610,6 +1728,23 @@ let test =
   ; ( "hold_busy_restores_present"
     , `Quick
     , test_destroy_hold_busy_restores_present
+    )
+  ; ("lock_engaged_destroy_proceeds", `Quick, test_destroy_lock_engaged_proceeds)
+  ; ( "lock_not_engaged_refuses_and_present_row_stays_present"
+    , `Quick
+    , test_destroy_lock_not_engaged_present
+    )
+  ; ( "lock_not_engaged_refuses_and_pending_row_stays_pending"
+    , `Quick
+    , test_destroy_lock_not_engaged_pending
+    )
+  ; ( "lock_not_engaged_marked_present_row_gets_the_mark_back"
+    , `Quick
+    , test_destroy_marked_lock_not_engaged_restores_present
+    )
+  ; ( "lock_not_engaged_marked_pending_row_stays_destroying"
+    , `Quick
+    , test_destroy_marked_lock_not_engaged_keeps_pending_mark
     )
   ; ( "recall_after_incomplete_that_finds_busy_hold_keeps_destroying"
     , `Quick

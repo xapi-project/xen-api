@@ -235,8 +235,11 @@ val destroy :
     of a profile id that starts at a placement, and runs inside [hold] too.
     Raises [NOT_SUPPORTED_DURING_UPGRADE]
     while the pool is being updated or upgraded. If the GPU is gone from the
-    database, the row is deleted and nothing is read. Otherwise, with the GPU
-    observed:
+    database, the row is deleted and nothing is read. Otherwise, while the
+    host's GPU lock is not engaged, nothing is read or held:
+    [GPU_PARTITION_HELPER_UNAVAILABLE] with the reason [partitioning_not_active]
+    and a message that says to enable the pool's GPU partitioning. With the
+    lock engaged and the GPU observed:
     - VMs use the row: [GPU_PARTITION_IN_USE_BY_VM];
     - it does not show the partition: the row is deleted, and the partitions
       of the read that this row kept from being recorded are recorded now;
