@@ -1277,6 +1277,82 @@ let a_faulty_profiles_costs_only_the_catalogue_not_the_mode_read () =
      (probe, Partition_mode.(to_api (of_observations (axes probe))))
     )
 
+(* A page's members with these items as its slice of the geometry's
+   type_profiles, replacing what the page holds. Passed to edit_members,
+   which applies it after after_the_first, which would drop them *)
+let with_type_profiles_slice items members =
+  let in_geometry = function
+    | Rpc.Dict geometry ->
+        Rpc.Dict
+          (("type_profiles", Rpc.Enum items)
+          :: List.remove_assoc "type_profiles" geometry
+          )
+    | rpc ->
+        rpc
+  in
+  match List.assoc_opt "data" members with
+  | Some (Rpc.Dict data) ->
+      let geometry =
+        Option.value ~default:(Rpc.Dict []) (List.assoc_opt "geometry" data)
+      in
+      ( "data"
+      , Rpc.Dict
+          (("geometry", in_geometry geometry)
+          :: List.remove_assoc "geometry" data
+          )
+      )
+      :: List.remove_assoc "data" members
+  | Some _ | None ->
+      Alcotest.fail "a page without its data"
+
+let profile_entry id =
+  Rpc.Dict [("type_id", Rpc.Int 1561L); ("gi_profile_id", id)]
+
+(* A start-up read whose GPU's reply carries a vGPU type's profile id writes
+   it to the type that the reply names by its type id. Planted fault:
+   read_cards not recording the profiles of a good read *)
+let a_read_records_the_profile_ids_of_the_types () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let (_ : API.ref_PGPU) = gpu ~__context ~host card in
+  let self =
+    Test_common.make_vgpu_type ~__context
+      ~internal_config:[("type_id", "1561")]
+      ~partition_profile_id:(-1L) ()
+  in
+  let reply =
+    edit_members
+      (with_type_profiles_slice [profile_entry (Rpc.Int 47L)])
+      partitions
+  in
+  let run _ = Ok {exit= Some 0; stdout= reply ^ "\n"} in
+  let (_ : API.ref_PGPU list) =
+    Gpu_partition_helper.(
+      read_cards_at_start ~__context ~host
+        ~read_card:(read_card ~run ~lock_args:no_lock_args)
+    )
+  in
+  Alcotest.check Alcotest.int64 "the type's profile id after the start's read"
+    47L
+    (Db.VGPU_type.get_partition_profile_id ~__context ~self)
+
+(* The case and the vGPU types' profile ids that a reply of these pages gives *)
+let reads_case_and_type_profiles name pages expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let reply = decoded pages in
+  let probe = ask Mode reply in
+  ( (probe, Partition_mode.(to_api (of_observations (axes probe))))
+  , List.map
+      (fun (tp : Wire.Geometry.type_profile) ->
+        ( tp.type_id
+        , match tp.gi_profile_id with Value id -> Some id | Null -> None
+        )
+      )
+      (ask Type_profiles reply)
+  )
+  |> Alcotest.(check (pair reading (list (pair int (option int)))))
+       "case, partition mode and the vGPU types' profile ids" expected
+
 let a_decoded_reply_records_its_request () =
   let {bdf; page_size; sections; _} = (decoded [written partitions]).request in
   (bdf, page_size, (sections : Wire.Section_token.t list :> string list))
@@ -1313,6 +1389,35 @@ let answering =
       ; holding [not_an_entry] (page ~count:2 2 later_page)
       ]
       (partitioned, per_gi [(1, Wire.Creatable.(Not_read Section_malformed))])
+  ; (* Planted fault: the profiles bound with let*, so that one bad entry
+       makes the page, and the case with it, unreadable *)
+    reads_case_and_type_profiles
+      "a bad type_profiles entry costs only the profiles, not the read"
+      [
+        edit_members
+          (with_type_profiles_slice [profile_entry (Rpc.String "47")])
+          partitions
+      ]
+      (partitioned, [])
+  ; (* Planted fault: only the first page's profiles taken *)
+    reads_case_and_type_profiles
+      "the profiles of page 2 are added to those of page 1"
+      [
+        edit_members
+          (with_type_profiles_slice [profile_entry (Rpc.Int 47L)])
+          (page ~count:2 1 partitions)
+      ; edit_members
+          (with_type_profiles_slice
+             [
+               Rpc.Dict
+                 [("type_id", Rpc.Int 1562L); ("gi_profile_id", Rpc.Int 48L)]
+             ]
+          )
+          (page ~count:2 2 later_page)
+      ]
+      (partitioned, [(1561, Some 47); (1562, Some 48)])
+  ; Alcotest.test_case "a read records the profile ids of the types" `Quick
+      a_read_records_the_profile_ids_of_the_types
   ; (* A request for another GPU, so the case is not read *)
     creatable_reads "a reply whose case is not read carries no pages"
       ~request:(creatable_request "0000:27:00.0")

@@ -496,6 +496,108 @@ let restoring =
       ~renumbered:[(("MIG 1g.24gb", 0), 7L)]
   ]
 
+(* The vGPU types' profile ids: a type row in the database, as the type scan
+   stores one, with the [type_id] that a read names it by *)
+let type_profile ?(type_id = 1561) gi_profile_id : Geometry.type_profile =
+  {type_id; gi_profile_id; max_instance_per_gi= None}
+
+let make_type ~__context ?(type_id = "1561") partition_profile_id =
+  Test_common.make_vgpu_type ~__context
+    ~internal_config:[("type_id", type_id)]
+    ~partition_profile_id ()
+
+let stored_type_profile_id ~__context self =
+  Db.VGPU_type.get_partition_profile_id ~__context ~self
+
+let planned_ids ~__context read =
+  let rows =
+    Db.VGPU_type.get_internal_records_where ~__context
+      ~expr:Xapi_database.Db_filter_types.True
+  in
+  R.plan_type_profile_ids ~rows read
+  |> List.map (fun ((self, _), id) -> (self, id))
+
+let a_type_gets_the_reads_profile_id_when_none_is_stored () =
+  let __context = Test_common.make_test_database () in
+  let self = make_type ~__context (-1L) in
+  R.apply_type_profiles ~__context [type_profile (Value 47)] ;
+  Alcotest.check Alcotest.int64 "the type's profile id after the read" 47L
+    (stored_type_profile_id ~__context self)
+
+let a_type_whose_stored_profile_id_equals_the_reads_is_not_written () =
+  let __context = Test_common.make_test_database () in
+  let self = make_type ~__context 47L in
+  Alcotest.check
+    Alcotest.(list (pair (Alcotest_comparators.ref ()) int64))
+    "the types the plan writes" []
+    (planned_ids ~__context [type_profile (Value 47)]) ;
+  Alcotest.check Alcotest.int64 "the type's profile id after the read" 47L
+    (stored_type_profile_id ~__context self)
+
+let a_stored_profile_id_that_the_read_contradicts_is_overwritten () =
+  let __context = Test_common.make_test_database () in
+  let self = make_type ~__context 12L in
+  R.apply_type_profiles ~__context [type_profile (Value 47)] ;
+  Alcotest.check Alcotest.int64 "the type's profile id after the read" 47L
+    (stored_type_profile_id ~__context self)
+
+let a_time_sliced_type_keeps_no_profile_id_and_is_not_written () =
+  let __context = Test_common.make_test_database () in
+  let self = make_type ~__context (-1L) in
+  Alcotest.check
+    Alcotest.(list (pair (Alcotest_comparators.ref ()) int64))
+    "the types the plan writes" []
+    (planned_ids ~__context [type_profile Null]) ;
+  R.apply_type_profiles ~__context [type_profile Null] ;
+  Alcotest.check Alcotest.int64 "the type's profile id after the read" (-1L)
+    (stored_type_profile_id ~__context self)
+
+let a_read_that_gives_no_profile_id_never_erases_one_in_a_type () =
+  let __context = Test_common.make_test_database () in
+  let self = make_type ~__context 12L in
+  R.apply_type_profiles ~__context [type_profile Null] ;
+  Alcotest.check Alcotest.int64 "the type's profile id after the read" 12L
+    (stored_type_profile_id ~__context self)
+
+let a_negative_profile_id_never_overwrites_one_in_a_type () =
+  let __context = Test_common.make_test_database () in
+  let self = make_type ~__context 12L in
+  Alcotest.check
+    Alcotest.(list (pair (Alcotest_comparators.ref ()) int64))
+    "the types the plan writes" []
+    (planned_ids ~__context [type_profile (Value (-5))]) ;
+  R.apply_type_profiles ~__context [type_profile (Value (-5))] ;
+  Alcotest.check Alcotest.int64 "the type's profile id after the read" 12L
+    (stored_type_profile_id ~__context self)
+
+let a_negative_profile_id_is_not_written_to_a_type_without_one () =
+  let __context = Test_common.make_test_database () in
+  let self = make_type ~__context (-1L) in
+  R.apply_type_profiles ~__context [type_profile (Value (-5))] ;
+  Alcotest.check Alcotest.int64 "the type's profile id after the read" (-1L)
+    (stored_type_profile_id ~__context self)
+
+let a_type_that_the_read_does_not_mention_is_left_alone () =
+  let __context = Test_common.make_test_database () in
+  let other = make_type ~__context ~type_id:"1518" 12L in
+  let named = make_type ~__context (-1L) in
+  R.apply_type_profiles ~__context [type_profile (Value 47)] ;
+  Alcotest.check
+    Alcotest.(pair int64 int64)
+    "the profile ids of the type not mentioned, and of the one named" (12L, 47L)
+    ( stored_type_profile_id ~__context other
+    , stored_type_profile_id ~__context named
+    )
+
+(* A read that names type_id 0 does not reach a type without a type_id.
+   Planted fault: the type's missing type_id defaulting to 0 *)
+let a_type_without_a_type_id_is_left_alone () =
+  let __context = Test_common.make_test_database () in
+  let self = Test_common.make_vgpu_type ~__context () in
+  R.apply_type_profiles ~__context [type_profile ~type_id:0 (Value 47)] ;
+  Alcotest.check Alcotest.int64 "the type's profile id after the read" (-1L)
+    (stored_type_profile_id ~__context self)
+
 let applying =
   Alcotest.
     [
@@ -539,6 +641,24 @@ let applying =
     ; test_case "a new row from a negative profile id has none" `Quick
         a_new_row_from_a_negative_profile_id_has_none
     ; test_case "a quiet pass writes nothing" `Quick quiet_pass_writes_nothing
+    ; test_case "a type gets the read's profile id when none is stored" `Quick
+        a_type_gets_the_reads_profile_id_when_none_is_stored
+    ; test_case "a type whose profile id equals the read's is not written"
+        `Quick a_type_whose_stored_profile_id_equals_the_reads_is_not_written
+    ; test_case "a profile id that the read contradicts is overwritten" `Quick
+        a_stored_profile_id_that_the_read_contradicts_is_overwritten
+    ; test_case "a time-sliced type keeps no profile id and is not written"
+        `Quick a_time_sliced_type_keeps_no_profile_id_and_is_not_written
+    ; test_case "a read that gives no profile id never erases one in a type"
+        `Quick a_read_that_gives_no_profile_id_never_erases_one_in_a_type
+    ; test_case "a negative profile id never overwrites one in a type" `Quick
+        a_negative_profile_id_never_overwrites_one_in_a_type
+    ; test_case "a negative profile id is not written to a type without one"
+        `Quick a_negative_profile_id_is_not_written_to_a_type_without_one
+    ; test_case "a type that the read does not mention is left alone" `Quick
+        a_type_that_the_read_does_not_mention_is_left_alone
+    ; test_case "a type without a type id is left alone" `Quick
+        a_type_without_a_type_id_is_left_alone
     ]
 
 let test = planning @ restoring @ applying

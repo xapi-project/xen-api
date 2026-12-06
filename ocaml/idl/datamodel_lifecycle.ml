@@ -149,6 +149,8 @@ let prototyped_of_field = function
       Some "26.18.0-next"
   | "GPU_partition", "uuid" ->
       Some "26.18.0-next"
+  | "VGPU_type", "partition_profile_id" ->
+      Some "26.24.0-next"
   | "VGPU_type", "partition_max_vgpus" ->
       Some "26.24.0-next"
   | "VGPU_type", "partition_slices" ->

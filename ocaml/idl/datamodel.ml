@@ -8306,6 +8306,11 @@ module VGPU_type = struct
             ~default_value:(Some (VInt 0L)) "partition_max_vgpus"
             "How many VGPUs of this type can share one partition, as given by \
              the driver's manifest. 0 means the manifest gives none"
+        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VInt (-1L))) "partition_profile_id"
+            "The vendor's id of the GPU instance profile that one partition \
+             for this type needs, as a read of a GPU reports it; -1 if not \
+             known"
         ]
       ()
 end

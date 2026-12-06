@@ -22,6 +22,8 @@ module Geometry = Gpumon_interface.Partition_helper.V1_0.Geometry
 
 type row = API.ref_GPU_partition * Db_actions.gPU_partition_t
 
+type type_row = API.ref_VGPU_type * Db_actions.vGPU_type_t
+
 type manual_plan = {
     create: Geometry.gpu_instance list
   ; withheld: Geometry.gpu_instance list
@@ -65,28 +67,30 @@ let renumbered gpu_instances ((_, r) as row : row) =
   | Some _ | None ->
       None
 
-(* The profile id that a read gives a partition, or -1 (unknown) when the read
-   gives a negative one: a row never holds a negative id other than -1 *)
-let profile_id_of (gi : Geometry.gpu_instance) =
-  if gi.profile_id >= 0 then
-    Int64.of_int gi.profile_id
+(* A profile id that a read gives, when it is usable: a stored id is never
+   negative, other than -1 (unknown) *)
+let usable_id id =
+  if id >= 0 then
+    Some (Int64.of_int id)
   else
-    -1L
+    None
+
+(* The profile id that a read gives a partition, or -1 (unknown) *)
+let profile_id_of (gi : Geometry.gpu_instance) =
+  Option.value ~default:(-1L) (usable_id gi.profile_id)
 
 (* A row whose stored profile id differs from the one the read gives its
    partition takes the read's, which is the id that making the partition needs.
    A read that gives no usable id never overwrites one *)
 let identified gpu_instances ((_, r) as row : row) =
   match List.find_opt (same_partition row) gpu_instances with
-  | Some gi ->
-      let id = profile_id_of gi in
-      if
-        (not (Int64.equal id (-1L)))
-        && not (Int64.equal id r.Db_actions.gPU_partition_profile_id)
-      then
+  | Some gi -> (
+    match usable_id gi.profile_id with
+    | Some id when not (Int64.equal id r.Db_actions.gPU_partition_profile_id) ->
         Some (row, id)
-      else
+    | Some _ | None ->
         None
+  )
   | None ->
       None
 
@@ -180,6 +184,44 @@ let restorable ~rows read =
   in
   let blocked, free = List.partition held_by_a_live_partition kept_rows in
   (List.map kept_of free, blocked)
+
+(* The profile id that a read gives a vGPU type, when it is usable: a read
+   that gives none, or a negative one, never overwrites a stored id *)
+let type_profile_id (tp : Geometry.type_profile) =
+  match tp.gi_profile_id with Value id -> usable_id id | Null -> None
+
+(* The type that a read's [type_id] names is the row whose [internal_config]
+   holds it, as the type scan stores it *)
+let type_id_of ((_, r) : type_row) =
+  Option.bind
+    (List.assoc_opt Xapi_globs.vgpu_type_id
+       r.Db_actions.vGPU_type_internal_config
+    )
+    int_of_string_opt
+
+let plan_type_profile_ids ~rows type_profiles =
+  let given_id row =
+    Option.bind (type_id_of row) (fun type_id ->
+        List.find_map
+          (fun (tp : Geometry.type_profile) ->
+            if Int.equal tp.type_id type_id then
+              type_profile_id tp
+            else
+              None
+          )
+          type_profiles
+    )
+  in
+  List.filter_map
+    (fun ((_, r) as row : type_row) ->
+      match given_id row with
+      | Some id
+        when not (Int64.equal id r.Db_actions.vGPU_type_partition_profile_id) ->
+          Some (row, id)
+      | Some _ | None ->
+          None
+    )
+    rows
 
 let string_of_instance (gi : Geometry.gpu_instance) =
   Printf.sprintf "%S at %d:%d" gi.profile_name gi.placement.start
@@ -288,3 +330,30 @@ let restore ~__context ~self read =
         (String.concat "; " (List.map string_of_row blocked))
   ) ;
   kept
+
+let apply_type_profiles ~__context type_profiles =
+  let rows =
+    Db.VGPU_type.get_internal_records_where ~__context
+      ~expr:Xapi_database.Db_filter_types.True
+  in
+  let given = plan_type_profile_ids ~rows type_profiles in
+  List.iter
+    (fun ((self, _), value) ->
+      Db.VGPU_type.set_partition_profile_id ~__context ~self ~value
+    )
+    given ;
+  match given with
+  | [] ->
+      ()
+  | _ :: _ ->
+      D.info "%s: vGPU types given a profile id: [%s]" __FUNCTION__
+        (String.concat "; "
+           (List.map
+              (fun (((_, r) : type_row), id) ->
+                Printf.sprintf "%s (%s), profile id %Ld to %Ld"
+                  r.Db_actions.vGPU_type_uuid r.vGPU_type_model_name
+                  r.vGPU_type_partition_profile_id id
+              )
+              given
+           )
+        )

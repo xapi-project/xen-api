@@ -111,3 +111,24 @@ val restore :
 (** [restorable] for the rows that the database holds for the GPU [self], now:
     call it after [apply_manual] of the same read. It logs one line naming the
     rows left out *)
+
+(** A vGPU type's row, as the database holds it *)
+type type_row = API.ref_VGPU_type * Db_actions.vGPU_type_t
+
+val plan_type_profile_ids :
+     rows:type_row list
+  -> Gpumon_interface.Partition_helper.V1_0.Geometry.type_profile list
+  -> (type_row * int64) list
+(** The rows whose stored [partition_profile_id] differs from the non-negative
+    id that a read gives the type their [internal_config] [type_id] names, and
+    that id. A type that the read does not mention, or gives no id or a
+    negative one, as a time-sliced type is, lists none: its stored id is
+    kept *)
+
+val apply_type_profiles :
+     __context:Context.t
+  -> Gpumon_interface.Partition_helper.V1_0.Geometry.type_profile list
+  -> unit
+(** Writes the ids of [plan_type_profile_ids] to every vGPU type row, and logs
+    one line naming them unless there are none. Only this writes
+    [partition_profile_id]; the type scan never does *)

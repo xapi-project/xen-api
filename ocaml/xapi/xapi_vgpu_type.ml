@@ -206,7 +206,8 @@ let create ~__context ~vendor_name ~model_name ~framebuffer_size ~max_heads
     ~internal_config ~implementation ~identifier ~experimental
     ~compatible_types_in_vm ~compatible_types_on_pgpu
     ~partition_slices:(stored_of_partition_value partition_slices)
-    ~partition_max_vgpus:(stored_of_partition_value partition_max_vgpus) ;
+    ~partition_max_vgpus:(stored_of_partition_value partition_max_vgpus)
+    ~partition_profile_id:(-1L) ;
   debug "VGPU_type ref='%s' created (vendor_name = '%s'; model_name = '%s')"
     (Ref.string_of ref) vendor_name model_name ;
   ref

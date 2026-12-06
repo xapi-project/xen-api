@@ -945,6 +945,30 @@ let test_partition_fields_default () =
   check_partition ~__context ~self ~what:"negative" ~stored:(-1L, -2L)
     ~expected:(None, None)
 
+(* The scan neither gives a type a profile id nor takes one away: a later
+   scan, with a manifest that changed the type's other fields, keeps the id
+   that a read of a GPU gave it *)
+let test_scan_keeps_partition_profile_id () =
+  let __context = make_test_database () in
+  let self = find_or_create ~__context k100 in
+  Alcotest.check Alcotest.int64 "a created type has no profile id" (-1L)
+    (Db.VGPU_type.get_partition_profile_id ~__context ~self) ;
+  Db.VGPU_type.set_partition_profile_id ~__context ~self ~value:47L ;
+  let again =
+    find_or_create ~__context
+      {
+        k100 with
+        partition_slices= Some 4L
+      ; partition_max_vgpus= Some 6L
+      ; internal_config= [("type_id", "1561")]
+      }
+  in
+  Alcotest.check
+    (Alcotest_comparators.ref ())
+    "the scan found the same type" self again ;
+  Alcotest.check Alcotest.int64 "the profile id after a changing scan" 47L
+    (Db.VGPU_type.get_partition_profile_id ~__context ~self)
+
 (*--- A new row's uuid, derived from its pool's uuid and its identifier ---*)
 
 (* The version 5 uuid, in xapi's namespace (Uuidx.Hash), of the string
@@ -1080,6 +1104,10 @@ let test =
   ; ("partition_fields_created", `Quick, test_partition_fields_created)
   ; ("partition_fields_updated", `Quick, test_partition_fields_updated)
   ; ("partition_fields_default", `Quick, test_partition_fields_default)
+  ; ( "scan_keeps_partition_profile_id"
+    , `Quick
+    , test_scan_keeps_partition_profile_id
+    )
   ; ("uuid_from_identifier", `Quick, test_uuid_from_identifier)
   ; ("two_at_once_one_row", `Quick, test_two_at_once_one_row)
   ; ("uuid_held_by_another_type", `Quick, test_uuid_held_by_another_type)
