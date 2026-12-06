@@ -334,16 +334,21 @@ val assert_card_enabled :
 (** Refuses with [card_not_enabled] unless [enabled]; the message names the
     call that sets the GPU's partition mode intent to enabled *)
 
+val assert_profile_supported :
+  card:[`PGPU] Ref.t -> profile:string -> supported:string list -> unit
+(** Refuses with [profile_unsupported] when the profile is not in [supported] *)
+
+val assert_profile_fits :
+  card:[`PGPU] Ref.t -> profile:string -> remaining:string list -> unit
+(** Refuses with [profile_unavailable] when the profile is not in [remaining] *)
+
 val assert_profile_offered :
      card:[`PGPU] Ref.t
   -> profile:string
   -> supported:string list
   -> remaining:string list
   -> unit
-(** Refuses with [profile_unsupported] when the profile is not in [supported],
-    and with [profile_unavailable] when it is not in [remaining]. A caller that
-    has no read of the GPU, and whose stored [supported] is empty, does not
-    ask *)
+(** {!assert_profile_supported}, then {!assert_profile_fits} *)
 
 val assert_placement :
      card:[`PGPU] Ref.t

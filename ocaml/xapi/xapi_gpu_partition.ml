@@ -576,22 +576,31 @@ let assert_card_enabled ~__context ~card ~enabled =
          )
       )
 
-(* The profile against the sets of names that a read of the GPU gave: it must
-   be one the GPU offers, and have room left *)
-let assert_profile_offered ~card ~profile ~supported ~remaining =
-  let listed names = List.exists (String.equal profile) names in
-  if not (listed supported) then
+let listed profile names = List.exists (String.equal profile) names
+
+(* The profile must be one the GPU offers *)
+let assert_profile_supported ~card ~profile ~supported =
+  if not (listed profile supported) then
     raise
       (request_refused ~card Create_reason.profile_unsupported
          (Printf.sprintf "the GPU does not offer the profile %s" profile)
       )
-  else if not (listed remaining) then
+
+(* The profile must have room left on the GPU *)
+let assert_profile_fits ~card ~profile ~remaining =
+  if not (listed profile remaining) then
     raise
       (request_refused ~card Create_reason.profile_unavailable
          (Printf.sprintf "no more partitions of the profile %s fit on the GPU"
             profile
          )
       )
+
+(* The profile against the sets of names that a read of the GPU gave: it must
+   be one the GPU offers, and have room left *)
+let assert_profile_offered ~card ~profile ~supported ~remaining =
+  assert_profile_supported ~card ~profile ~supported ;
+  assert_profile_fits ~card ~profile ~remaining
 
 (* A row that the read does not confirm, or that is being destroyed, is not a
    place that this call can reason about: the message names the calls that

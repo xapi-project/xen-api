@@ -6470,11 +6470,13 @@ functor
                 do_op_on ~local_fn ~__context ~host ~remote_fn
             )
 
-      (* Every refusal that the coordinator's database can give is given here,
-         before the GPU's host is asked, so that a refused call writes nothing
-         and does not reach the host. The host checks the intent and the
-         profile again against its own read: these are advisory, as those of
-         the per-card setter are *)
+      (* Every refusal that the coordinator's database can give reliably is
+         given here, before the GPU's host is asked, so that a refused call
+         writes nothing and does not reach the host. The host checks the intent
+         and the profile again against its own read: these are advisory, as
+         those of the per-card setter are. The room left for a profile is not
+         checked here: the stored room is stale after a destroy or a change
+         made by hand, and the host checks room on its own read *)
       let create ~__context ~pGPU ~profile ~placement_start =
         info
           "GPU_partition.create: pgpu = '%s'; profile = '%s'; placement_start \
@@ -6501,10 +6503,8 @@ functor
         | [] ->
             ()
         | supported ->
-            Xapi_gpu_partition.assert_profile_offered ~card:pGPU ~profile
+            Xapi_gpu_partition.assert_profile_supported ~card:pGPU ~profile
               ~supported
-              ~remaining:
-                (Db.PGPU.get_remaining_partition_profiles ~__context ~self:pGPU)
         ) ;
         let host = Db.PGPU.get_host ~__context ~self:pGPU in
         let local_fn =
