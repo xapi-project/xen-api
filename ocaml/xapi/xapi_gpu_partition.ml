@@ -424,28 +424,52 @@ let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write =
       )
     )
 
+let partitioning_not_active_reason = "partitioning_not_active"
+
+(* The card is read and written only while xapi takes the GPU lock on its
+   host, which it does once the host has entered GPU partitioning; a call
+   before that is refused with what to do, instead of with the read's
+   refusal. It leaves the card as it was *)
+let assert_partitioning_active ~__context ~host =
+  if not (Xapi_pgpu.gpu_lock_engaged ()) then
+    let self = Helpers.get_pool ~__context in
+    let pool = Db.Pool.get_uuid ~__context ~self in
+    refuse Api_errors.gpu_partition_helper_unavailable
+      [
+        Ref.string_of host
+      ; partitioning_not_active_reason
+      ; Printf.sprintf
+          "GPU partitioning is not active on this host; set the pool's GPU \
+           partitioning to enabled with 'xe pool-param-set uuid=%s \
+           gpu-partitioning=enabled', or wait for the host to finish entering \
+           it; a host where it is forced off, or without the GPU helper, does \
+           not enter it"
+          pool
+      ]
+
 let destroy ~__context ~self ~read ~write ~hold =
   Xapi_pgpu.assert_gpu_partitioning_can_be_enabled ~__context ;
   match locate ~__context self with
   | None ->
       Db.GPU_partition.destroy ~__context ~self
   | Some {card; host; _} -> (
-    match
-      hold (fun held ->
-          destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
-      )
-    with
-    | `Ran ->
-        ()
-    | `Busy ->
-        refuse Api_errors.other_operation_in_progress
-          [
-            "host"
-          ; Ref.string_of host
-          ; apply_operation_type
-          ; Ref.string_of Ref.null
-          ]
-  )
+      assert_partitioning_active ~__context ~host ;
+      match
+        hold (fun held ->
+            destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
+        )
+      with
+      | `Ran ->
+          ()
+      | `Busy ->
+          refuse Api_errors.other_operation_in_progress
+            [
+              "host"
+            ; Ref.string_of host
+            ; apply_operation_type
+            ; Ref.string_of Ref.null
+            ]
+    )
 
 let clear_destroyed_refs ~__context =
   let clear self binding =
