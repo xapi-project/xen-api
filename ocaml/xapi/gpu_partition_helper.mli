@@ -118,7 +118,8 @@ val read_cards_at_start :
     the failure is host-wide: then the GPUs not yet read get its reason without
     a read. A GPU whose read waited for the GPU lock in vain is not read:
     nothing is written for it, the other GPUs are still read, and it is
-    returned. The host's other GPUs are set to not_checked. *)
+    returned. The host's other GPUs are set to not_checked. A good read also
+    gives the vGPU types that it names their GPU instance profile id. *)
 
 (** A GPU's state before a sequence of operations on it, with the reply that
     the state was read from *)

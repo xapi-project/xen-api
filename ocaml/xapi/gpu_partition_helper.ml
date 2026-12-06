@@ -396,6 +396,17 @@ let record_reply ~__context ~self (reply : Gpu_partition_probe.reply) =
   record_probe ~__context ~self reply.probe ;
   record_profile_sets ~__context ~self reply
 
+(* The vGPU types' profile ids that a read gives are recorded apart from its
+   partitions, and a failure there costs only them *)
+let record_type_profiles ~__context reply =
+  try
+    Xapi_gpu_partition_reconcile.apply_type_profiles ~__context
+      (Gpu_partition_probe.ask Gpu_partition_probe.Type_profiles reply)
+  with e ->
+    D.log_backtrace e ;
+    D.warn "%s: recording the vGPU types' profile ids failed: %s" __FUNCTION__
+      (Printexc.to_string e)
+
 (* A GPU whose read waited for the GPU lock in vain was not read: nothing is
    written for it, and the other GPUs are still read. After a host-wide
    failure, the GPUs not yet read get its reason without a read; not its mode,
@@ -426,6 +437,7 @@ let read_cards ~__context ~read_card cards =
     | _ ->
         record_probe ~__context ~self answer ;
         Option.iter (record_profile_sets ~__context ~self) reply ;
+        Option.iter (record_type_profiles ~__context) reply ;
         D.info "%s: GPU %s: partition_mode %s%s" __FUNCTION__ bdf
           (API.partition_mode_to_string
              (Db.PGPU.get_partition_mode ~__context ~self)
