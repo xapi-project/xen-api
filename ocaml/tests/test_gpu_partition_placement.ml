@@ -611,6 +611,49 @@ module Failed_start = struct
     Db.GPU_partition.set_state ~__context ~self:partition ~value:`present ;
     check_released ~__context ~partition ~vgpu
 
+  (* Fault: confirm writes whatever it is given. The function's plugged event
+     reads the scheduled PGPU, the start fails and its clearing runs, and
+     then the event's confirm arrives: it recorded the halted VM's vGPU as
+     resident on the card and on the partition, which then held a partition
+     until the VM next started *)
+  let test_a_confirm_after_the_clearing_writes_nothing () =
+    let __context, pgpu, partition, vm, vgpu = setup () in
+    clear ~__context ~vm ;
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu
+    ) ;
+    check_released ~__context ~partition ~vgpu
+
+  (* Fault: only a vGPU on a partition is guarded, so the late confirm still
+     records a whole-GPU vGPU of a halted VM as resident on its PGPU *)
+  let test_a_late_confirm_of_a_whole_gpu_vgpu_writes_nothing () =
+    let __context = Test_common.make_test_database () in
+    let pgpu = Test_common.make_pgpu ~__context () in
+    let vgpu =
+      Test_common.make_vgpu ~__context ~scheduled_to_be_resident_on:pgpu ()
+    in
+    Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self:vgpu
+      ~value:Ref.null ;
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu
+    ) ;
+    Alcotest.(check (ref_t ()))
+      "not resident on the PGPU" Ref.null
+      (Db.VGPU.get_resident_on ~__context ~self:vgpu)
+
+  (* Fault: the guard compares with nothing, or refuses a confirm that is
+     still due, so a vGPU whose reservation stands is never confirmed *)
+  let test_a_confirm_still_due_is_recorded () =
+    let __context, pgpu, partition, _, vgpu = setup () in
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu
+    ) ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "resident on its PGPU and partition" (pgpu, partition)
+      ( Db.VGPU.get_resident_on ~__context ~self:vgpu
+      , Db.VGPU.get_resident_on_partition ~__context ~self:vgpu
+      )
+
   (* Fault: the clearing releases a running VM's partition too, so every
      migration, whose clearing runs while the VM runs, gives up the partition
      the VM runs on *)
@@ -781,6 +824,18 @@ let test =
   ; ( "CONTROL failed start: a running VM keeps its partition"
     , `Quick
     , Failed_start.test_a_running_vm_keeps_its_partition
+    )
+  ; ( "failed start: a confirm after the clearing writes nothing"
+    , `Quick
+    , Failed_start.test_a_confirm_after_the_clearing_writes_nothing
+    )
+  ; ( "failed start: a late confirm of a whole-GPU vGPU writes nothing"
+    , `Quick
+    , Failed_start.test_a_late_confirm_of_a_whole_gpu_vgpu_writes_nothing
+    )
+  ; ( "CONTROL failed start: a confirm still due is recorded"
+    , `Quick
+    , Failed_start.test_a_confirm_still_due_is_recorded
     )
   ; ( "reserved: a starting VM's partition is not destroyed"
     , `Quick

@@ -1282,10 +1282,22 @@ let reserve_nolock ~__context ~self placement =
           No_free_partition
   )
 
+(* The caller read [pgpu] as the VGPU's scheduled PGPU before it called. A
+   start that failed meanwhile has cleared that reservation, and a confirm
+   arriving after the clearing must not record a halted VM as running on the
+   card, nor on a partition *)
 let confirm_nolock ~__context ~self ~pgpu =
-  Db.VGPU.set_resident_on ~__context ~self ~value:pgpu ;
-  Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self ~value:Ref.null ;
-  apply_nolock ~__context ~self ~choose:choose_reserved Lifecycle.Confirm
+  let scheduled = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
+  if pgpu <> Ref.null && scheduled = pgpu then (
+    Db.VGPU.set_resident_on ~__context ~self ~value:pgpu ;
+    Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self ~value:Ref.null ;
+    apply_nolock ~__context ~self ~choose:choose_reserved Lifecycle.Confirm
+  ) else
+    info
+      "%s: VGPU %s is scheduled to PGPU %s, not %s: its reservation was \
+       cleared or moved, so nothing is confirmed"
+      __FUNCTION__ (Ref.string_of self) (Ref.string_of scheduled)
+      (Ref.string_of pgpu)
 
 (* -- a move that fails after the domain has moved --------------------------
 

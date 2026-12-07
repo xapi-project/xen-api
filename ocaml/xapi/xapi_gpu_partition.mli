@@ -542,8 +542,14 @@ val confirm_nolock :
 (** [confirm_nolock ~__context ~self ~pgpu] records that [self] runs on [pgpu]:
     [resident_on] becomes [pgpu], [scheduled_to_be_resident_on] is cleared, and
     [Confirm] promotes the partition reserved, through {!choose_reserved}. The
-    body of [VGPU.atomic_set_resident_on], taking no lock. Running it again
-    changes nothing, as nothing is then scheduled.
+    body of [VGPU.atomic_set_resident_on], taking no lock.
+
+    Only a VGPU still scheduled to [pgpu] is confirmed; otherwise nothing is
+    written. Callers pass the scheduled PGPU they read before calling, so a
+    confirm that arrives after a failed start or resume has cleared the
+    reservation writes nothing, for a whole-GPU vGPU as for one on a
+    partition. Running it again changes nothing, as nothing is then
+    scheduled.
 
     The partition is promoted even if a read has since marked it [pending] or
     [destroying]: the VM already runs on it, and the record must say so. Only
