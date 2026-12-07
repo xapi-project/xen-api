@@ -296,12 +296,36 @@ let test_a_reservation_with_no_free_partition_logs_why () =
     ~names:
       [
         "no free partition"
+      ; "found none"
       ; Ref.string_of vm
       ; Ref.string_of vgpu
       ; Ref.string_of vgpu_type
       ; Ref.string_of pgpu
       ; "partition profile 47"
       ]
+
+(* A pick off the card admission chose is dropped, and is refused the same
+   way. Fault: the line says only that no partition was free, sending support
+   to look for room the card may have *)
+let test_a_dropped_pick_is_logged_as_one () =
+  let __context, host, pgpu, _, _, vm, vgpu = booking () in
+  let elsewhere =
+    row ~__context
+      ~pgpu:(card ~__context [Db.VGPU.get_type ~__context ~self:vgpu])
+      0L
+  in
+  let result, lines =
+    book ~__context
+      ~placement:
+        (Xapi_gpu_partition.Placed_by
+           (fun ~__context:_ ~self:_ -> Some elsewhere)
+        )
+      host vm vgpu
+  in
+  Alcotest.(check (result unit string))
+    "refused as before" (Error Api_errors.vm_requires_vgpu) result ;
+  check_one_line "dropped pick" lines
+    ~names:["no free partition"; Ref.string_of pgpu; "could not be bound"]
 
 (* Control: the same card books when the policy picks its partition, and
    then nothing is logged. Fault: the line is logged on every booking *)
@@ -323,6 +347,10 @@ let test =
     ( "a reservation with no free partition logs why"
     , `Quick
     , test_a_reservation_with_no_free_partition_logs_why
+    )
+  ; ( "a dropped pick is logged as one"
+    , `Quick
+    , test_a_dropped_pick_is_logged_as_one
     )
   ; ("a booking logs nothing", `Quick, test_a_booking_logs_nothing)
   ; ( "no free partition names the cause"
