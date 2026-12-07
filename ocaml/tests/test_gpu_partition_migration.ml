@@ -226,6 +226,29 @@ let test_a_pick_that_cannot_be_booked_refuses () =
     P.No_free_partition
     (reserve ~__context ~self ~dest:b (picks b.partition))
 
+(* Confirm records where the VM already runs. A read may have marked the
+   reserved partition pending since it was booked; Confirm must still promote
+   it, not raise after the card-level references are written. Fault: the
+   presence check applies to Confirm, which then raises with resident_on on
+   the destination card and the partition references unchanged *)
+let test_confirm_promotes_a_partition_marked_pending () =
+  let __context = Test_common.make_test_database () in
+  let a, b, self = make_pool ~__context in
+  Alcotest.check reservation_t "the destination is reserved"
+    (P.Reserved b.partition)
+    (reserve ~__context ~self ~dest:b (picks b.partition)) ;
+  Db.GPU_partition.set_state ~__context ~self:b.partition ~value:`pending ;
+  ( try P.confirm_nolock ~__context ~self ~pgpu:b.pgpu
+    with e -> Alcotest.failf "Confirm raised %s" (Printexc.to_string e)
+  ) ;
+  Alcotest.(check (pair (ref_t ()) (ref_t ())))
+    "resident on the destination partition, nothing scheduled"
+    (b.partition, Ref.null) (refs_of ~__context ~self) ;
+  Alcotest.(check (ref_t ()))
+    "and on the destination card" b.pgpu
+    (Db.VGPU.get_resident_on ~__context ~self) ;
+  check_free ~__context "the source is released" a
+
 (* -- no placement policy: today's behaviour ------------------------------- *)
 
 (* With no policy a move must neither bind anything nor be refused: every
@@ -671,6 +694,10 @@ let test =
   ; ( "a pick that cannot be booked refuses, never raises"
     , `Quick
     , test_a_pick_that_cannot_be_booked_refuses
+    )
+  ; ( "Confirm promotes a reserved partition a read marked pending"
+    , `Quick
+    , test_confirm_promotes_a_partition_marked_pending
     )
   ; ( "a successful move: destination first, source released after"
     , `Quick

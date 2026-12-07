@@ -963,7 +963,12 @@ let admit ~__context ~self transition partition =
           (Ref.string_of partition) ;
         None
     | Some ({card; _} as location) -> (
-        assert_partition_present ~__context ~card partition ;
+        (* A new booking needs a partition the GPU shows. A confirmation
+           records where the VM already runs: its partition was checked when
+           it was booked, and refusing to record it would leave the card-level
+           reference written and the partition one not *)
+        if List.mem_assoc Scheduled (bindings_set eff) then
+          assert_partition_present ~__context ~card partition ;
         let off_card =
           List.filter
             (fun (binding, _) ->

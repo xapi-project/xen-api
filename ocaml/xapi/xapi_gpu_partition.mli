@@ -519,7 +519,11 @@ val confirm_nolock :
     [resident_on] becomes [pgpu], [scheduled_to_be_resident_on] is cleared, and
     [Confirm] promotes the partition reserved, through {!choose_reserved}. The
     body of [VGPU.atomic_set_resident_on], taking no lock. Running it again
-    changes nothing, as nothing is then scheduled. *)
+    changes nothing, as nothing is then scheduled.
+
+    The partition is promoted even if a read has since marked it [pending] or
+    [destroying]: the VM already runs on it, and the record must say so. Only
+    a new booking requires a [present] partition. *)
 
 (** {2 A move that fails after the domain has moved} *)
 
