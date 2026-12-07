@@ -528,8 +528,14 @@ val write_gpu_partitioning_at_start :
 val mark_being_divided :
   (__context:Context.t -> pgpu:API.ref_PGPU -> value:bool -> unit) ref
 (** Sets or clears a GPU's being-divided mark on the pool coordinator, which
-    keeps VMs off the GPU while this host changes its division. Each
-    evaluation's converge of a card toward divided holds it. Tests replace it *)
+    keeps VMs off the GPU while this host changes its division. The converges
+    toward divided (the evaluation's, the setter's and a scan's, and a new
+    partition row's) and the drain toward undivided hold it. Tests replace it *)
+
+val retry_after_a_mark_left : (unit -> unit) ref
+(** Called when a mark could not be cleared: asks for the evaluation a minute
+    later, which clears every mark of this host that no run holds. Tests
+    replace it *)
 
 val sync_gpu_partitioning : __context:Context.t -> unit
 (** Computes this host's GPU partitioning status and reason and writes both;

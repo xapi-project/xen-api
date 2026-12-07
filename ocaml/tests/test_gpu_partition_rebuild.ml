@@ -141,11 +141,10 @@ let read card ~__context ~host ~read_card:_ =
       reply card
   )
 
-(* The evaluation that xapi's start asks for: [rebuild] is the request for
-   every card that [Xapi_host.sync_gpu_partitioning] makes, which Test_host
-   checks *)
-let start ~__context ?(rebuild = true) ?(retry = ignore) ?before ?during card =
-  Atomic.set Xapi_host.every_card_requested rebuild ;
+(* The evaluation that xapi's start asks for, with the request for every card
+   that [Xapi_host.sync_gpu_partitioning] makes, which Test_host checks *)
+let start ~__context ?(retry = ignore) ?before ?during card =
+  Atomic.set Xapi_host.every_card_requested true ;
   Test_host.evaluate_owed ~__context ~retry ~read:(read card)
     ~converge:(converge ~__context ?before ?during card)
     ~turn_off:(Test_host.not_called "turn_off")
@@ -564,8 +563,14 @@ let the_coordinators_mark_waits_for_a_placement_in_progress () =
   let f = setup () in
   let set_while_placing = ref true in
   let marker = ref None in
+  let asking = Atomic.make false in
   Helpers.with_global_lock (fun () ->
-      marker := Some (Thread.create (fun () -> mark f true) ()) ;
+      marker :=
+        Some (Thread.create (fun () -> Atomic.set asking true ; mark f true) ()) ;
+      (* the marker has started and asks for the lock *)
+      while not (Atomic.get asking) do
+        Thread.yield ()
+      done ;
       Thread.delay 0.2 ;
       set_while_placing := marked f
   ) ;
@@ -610,26 +615,160 @@ let a_vm_placed_before_the_mark_keeps_the_gpu_from_being_divided () =
   Alcotest.check strings "rows pending" ["pending"; "pending"] (states f) ;
   Alcotest.(check bool) "not marked afterwards" false (marked f)
 
-(* Faults: a mark that cannot be cleared fails the converge that ran, or is
-   never cleared: the GPU would take no VM until the coordinator restarts *)
-let a_mark_left_behind_is_cleared_at_the_hosts_next_start () =
+let with_retry_after_a_mark_left retry f =
+  let configured = !Xapi_host.retry_after_a_mark_left in
+  Xapi_host.retry_after_a_mark_left := retry ;
+  Fun.protect
+    ~finally:(fun () -> Xapi_host.retry_after_a_mark_left := configured)
+    f
+
+(* Faults: a mark that cannot be cleared fails the converge that ran, or asks
+   no retry, or is not cleared by the next evaluation: the GPU would take no
+   VM until a restart *)
+let a_mark_left_behind_is_cleared_by_the_next_evaluation () =
   let f = setup () in
   reboot f ;
-  with_mark_call
-    (fun ~__context ~pgpu ~value ->
-      if value then
-        Xapi_pgpu.mark_being_divided ~__context ~self:pgpu ~value
-      else
-        failwith "the coordinator is away"
-    )
-    (fun () -> start ~__context:f.context f.card) ;
+  let retries = ref 0 in
+  with_retry_after_a_mark_left
+    (fun () -> incr retries)
+    (fun () ->
+      with_mark_call
+        (fun ~__context ~pgpu ~value ->
+          if value then
+            Xapi_pgpu.mark_being_divided ~__context ~self:pgpu ~value
+          else
+            failwith "the coordinator is away"
+        )
+        (fun () -> start ~__context:f.context f.card)
+    ) ;
   Alcotest.check strings "rows present" ["present"; "present"] (states f) ;
   Alcotest.(check int64) "the request is applied" (requested f) (applied f) ;
   Alcotest.(check bool) "still marked" true (marked f) ;
+  Alcotest.(check int) "a retry is asked" 1 !retries ;
   Alcotest.(check string) "admission while marked" "refused" (admission f) ;
+  (* the retried evaluation, with nothing owed *)
+  Atomic.set Xapi_host.every_card_requested false ;
+  Test_host.evaluate_owed ~__context:f.context ~read:(read f.card)
+    ~converge:(Test_host.not_called "converge")
+    ~turn_off:(Test_host.not_called "turn_off")
+    () ;
+  Alcotest.(check bool) "cleared by the next evaluation" false (marked f) ;
+  Alcotest.(check string) "admission" "room for 2" (admission f)
+
+(* Fault: a mark left before xapi's end is kept by its next start *)
+let a_mark_left_behind_is_cleared_at_the_hosts_next_start () =
+  let f = setup () in
+  mark f true ;
   restart f ;
   Alcotest.(check bool) "cleared at the next start" false (marked f) ;
   Alcotest.(check string) "admission" "room for 2" (admission f)
+
+(* Fault: a host newer than its coordinator, which does not know the call,
+   never rebuilds: it cannot set the mark, and every pass fails *)
+let a_coordinator_without_the_mark_does_not_stop_the_rebuild () =
+  let f = setup () in
+  reboot f ;
+  with_mark_call
+    (fun ~__context:_ ~pgpu:_ ~value:_ ->
+      raise
+        Api_errors.(
+          Server_error (message_method_unknown, ["PGPU.mark_being_divided"])
+        )
+    )
+    (fun () -> start ~__context:f.context f.card) ;
+  Alcotest.check strings "the steps"
+    ["vf enable"; "mode on"; "create 47:0,47:1"]
+    f.card.steps ;
+  Alcotest.check strings "rows present" ["present"; "present"] (states f) ;
+  Alcotest.(check string) "admission" "room for 2" (admission f)
+
+(* The marks that the host asks the coordinator for while [f] runs, in order,
+   each also set or cleared on the coordinator *)
+let marks_asked f =
+  let asked = ref [] in
+  with_mark_call
+    (fun ~__context ~pgpu ~value ->
+      asked := value :: !asked ;
+      Xapi_pgpu.mark_being_divided ~__context ~self:pgpu ~value
+    )
+    f ;
+  List.rev !asked
+
+(* A GPU bound to the nvidia driver on this host, asked to be divided *)
+let nvidia_gpu ~__context =
+  let host = Helpers.get_localhost ~__context in
+  let pCI =
+    Test_common.make_pci ~__context ~host ~vendor_id:"10de"
+      ~driver_name:"nvidia" ~pci_id:H.card ()
+  in
+  let pgpu =
+    Test_common.make_pgpu ~__context ~pCI ~host ~partition_mode:`disabled ()
+  in
+  (host, pgpu)
+
+let set_and_cleared = Alcotest.(list bool)
+
+(* Fault: the setter's own converge, which can divide the GPU, takes no
+   mark *)
+let the_setters_converge_holds_the_mark () =
+  let __context = Test_common.make_test_database () in
+  let host, pgpu = nvidia_gpu ~__context in
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
+  let asked =
+    marks_asked (fun () ->
+        Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu
+          ~value:`enabled ~fence:"this"
+    )
+  in
+  Alcotest.check set_and_cleared "set, then cleared" [true; false] asked ;
+  Alcotest.(check bool)
+    "not marked afterwards" false
+    (Db.PGPU.get_being_divided ~__context ~self:pgpu)
+
+(* Fault: the run for a new partition row, which can divide the GPU and make
+   partitions, takes no mark *)
+let the_run_for_a_new_row_holds_the_mark () =
+  let __context = Test_common.make_test_database () in
+  let host, pgpu = nvidia_gpu ~__context in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`enabled ;
+  let asked =
+    marks_asked (fun () ->
+        Xapi_host.with_gpu_partitioning_hold (fun held ->
+            ignore (Xapi_host.run_for_new_row ~held ~__context ~host ~pgpu)
+        )
+        |> function
+        | `Ran ->
+            ()
+        | `Busy ->
+            Alcotest.fail "the hold was not taken"
+    )
+  in
+  Alcotest.check set_and_cleared "set, then cleared" [true; false] asked ;
+  Alcotest.(check bool)
+    "not marked afterwards" false
+    (Db.PGPU.get_being_divided ~__context ~self:pgpu)
+
+(* Fault: the drain toward undivided takes no mark, so a VM can be placed on
+   a GPU whose partitions are being destroyed *)
+let the_drain_holds_the_mark () =
+  let __context = Test_host.owed_setup () in
+  let pgpu =
+    Test_host.owed_card ~__context ~pci_id:H.card ~intent:`disabled ()
+  in
+  Db.PGPU.set_partition_mode ~__context ~self:pgpu ~value:`enabled ;
+  let asked =
+    marks_asked (fun () ->
+        Atomic.set Xapi_host.every_card_requested false ;
+        (* the host's own turn-off, which drains the GPU *)
+        Test_host.evaluate_owed ~__context
+          ~converge:(Test_host.not_called "converge")
+          ()
+    )
+  in
+  Alcotest.check set_and_cleared "set, then cleared" [true; false] asked ;
+  Alcotest.(check bool)
+    "not marked afterwards" false
+    (Db.PGPU.get_being_divided ~__context ~self:pgpu)
 
 let test =
   [
@@ -692,8 +831,25 @@ let test =
     , `Quick
     , a_vm_placed_before_the_mark_keeps_the_gpu_from_being_divided
     )
+  ; ( "a mark left behind is cleared by the next evaluation"
+    , `Quick
+    , a_mark_left_behind_is_cleared_by_the_next_evaluation
+    )
   ; ( "a mark left behind is cleared at the host's next start"
     , `Quick
     , a_mark_left_behind_is_cleared_at_the_hosts_next_start
     )
+  ; ( "a coordinator without the mark does not stop the rebuild"
+    , `Quick
+    , a_coordinator_without_the_mark_does_not_stop_the_rebuild
+    )
+  ; ( "the setter's converge holds the mark"
+    , `Quick
+    , the_setters_converge_holds_the_mark
+    )
+  ; ( "the run for a new row holds the mark"
+    , `Quick
+    , the_run_for_a_new_row_holds_the_mark
+    )
+  ; ("the drain holds the mark", `Quick, the_drain_holds_the_mark)
   ]
