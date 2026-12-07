@@ -1,0 +1,343 @@
+(*
+ * Copyright (C) Cloud Software Group
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; version 2.1 only. with the special
+ * exception on linking described in file LICENSE.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ *)
+
+(* The placement policy: which partition of its GPU a vGPU is booked on.
+
+   The comment above a case names a fault that compiles and turns the case
+   red. *)
+
+module Placement = Xapi_gpu_partition_placement
+module O = Xapi_gpu_partition_occupancy
+module C = Gpu.Gpu_capacity
+module P = Xapi_gpu_partition
+module T = Test_common
+
+let p1 = 47L
+
+let p2 = 35L
+
+let partition_type ~__context ?(profile_id = p1) ?(max_vgpus = 1L) () =
+  T.make_vgpu_type ~__context ~implementation:`nvidia ~partition_slices:1L
+    ~partition_max_vgpus:max_vgpus ~partition_profile_id:profile_id ()
+
+let card ~__context ?(mode = `enabled) () =
+  let host = T.make_host ~__context () in
+  T.make_pgpu ~__context ~host ~partition_mode:mode ()
+
+let row ~__context ~pgpu ?(state = `present) ?(profile_id = p1) slot =
+  T.make_gpu_partition ~__context ~pGPU:pgpu ~profile:"1g" ~state
+    ~vendor_slot_id:slot ~profile_id ()
+
+(* A vGPU being started: scheduled to [pgpu] at the card level, as admission
+   left it, with no partition yet *)
+let starting ~__context ~pgpu vgpu_type =
+  T.make_vgpu ~__context ~_type:vgpu_type ~scheduled_to_be_resident_on:pgpu ()
+
+let slot_of ~__context partition =
+  Db.GPU_partition.get_vendor_slot_id ~__context ~self:partition
+
+(* The vendor slot of the partition chosen, or "none" *)
+let chosen ~__context self =
+  match Placement.choice ~__context ~self with
+  | Ok partition ->
+      Int64.to_string (slot_of ~__context partition)
+  | Error _ ->
+      "none"
+
+let check_chosen ~__context msg expected self =
+  Alcotest.(check string) msg expected (chosen ~__context self)
+
+(* Fault: the vGPU being booked counts as a holder of its own GPU, so the
+   GPU's only free partition is never offered to it *)
+let test_a_start_takes_the_only_free_partition () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context () in
+  let _ = row ~__context ~pgpu 3L in
+  check_chosen ~__context "the only free partition" "3"
+    (starting ~__context ~pgpu t)
+
+(* Fault: first fit or worst fit instead of best fit, or ties not broken by
+   the GPU's order *)
+let test_best_fit () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context ~max_vgpus:2L () in
+  let pgpu = card ~__context () in
+  let _ = row ~__context ~pgpu 0L in
+  let half = row ~__context ~pgpu 1L in
+  let _ = row ~__context ~pgpu 2L in
+  let _ =
+    T.make_vgpu ~__context ~_type:t ~resident_on:pgpu
+      ~resident_on_partition:half ()
+  in
+  check_chosen ~__context "the partition already bound to the type" "1"
+    (starting ~__context ~pgpu t) ;
+  let pgpu = card ~__context () in
+  let _ = row ~__context ~pgpu 5L in
+  let _ = row ~__context ~pgpu 4L in
+  check_chosen ~__context "of two empty ones, the first in the GPU's order" "4"
+    (starting ~__context ~pgpu t)
+
+(* Fault: a row of another profile, or of an unknown one, is a candidate *)
+let test_only_partitions_of_the_profile () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context () in
+  let _ = row ~__context ~pgpu ~profile_id:p2 0L in
+  let _ = row ~__context ~pgpu ~profile_id:(-1L) 1L in
+  let self = starting ~__context ~pgpu t in
+  check_chosen ~__context "no partition of the type's profile" "none" self ;
+  let _ = row ~__context ~pgpu 2L in
+  check_chosen ~__context "the one partition of the profile" "2" self
+
+(* Fault: a type whose profile id is not known falls back to any row, as the
+   lab's prototype chooser did *)
+let test_unknown_profile_chooses_nothing () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context ~profile_id:(-1L) () in
+  let pgpu = card ~__context () in
+  let _ = row ~__context ~pgpu 0L in
+  let _ = row ~__context ~pgpu ~profile_id:(-1L) 1L in
+  check_chosen ~__context "never a guess" "none" (starting ~__context ~pgpu t)
+
+(* Fault: rows are offered on a GPU whose stored mode says it is not divided,
+   or cannot be judged *)
+let test_only_a_divided_gpu () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context () in
+  List.iter
+    (fun (mode, name) ->
+      let pgpu = card ~__context ~mode () in
+      let _ = row ~__context ~pgpu 0L in
+      check_chosen ~__context name "none" (starting ~__context ~pgpu t)
+    )
+    [
+      (`unknown, "unknown")
+    ; (`possibly_enabled, "possibly_enabled")
+    ; (`disabled, "disabled")
+    ; (`disable_on_reboot, "disable_on_reboot")
+    ; (`not_in_use, "not_in_use")
+    ] ;
+  let pgpu = card ~__context () in
+  let _ = row ~__context ~pgpu 0L in
+  check_chosen ~__context "CONTROL: enabled" "0" (starting ~__context ~pgpu t)
+
+(* Fault: a pending or destroying row, which names no GPU instance, is
+   chosen *)
+let test_only_present_partitions () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context () in
+  let _ = row ~__context ~pgpu ~state:`pending 0L in
+  let _ = row ~__context ~pgpu ~state:`destroying 1L in
+  check_chosen ~__context "no present row" "none" (starting ~__context ~pgpu t)
+
+(* Fault: a vGPU not scheduled to a GPU is placed on some GPU anyway *)
+let test_not_scheduled_chooses_nothing () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context () in
+  let _ = row ~__context ~pgpu 0L in
+  check_chosen ~__context "no card-level reservation" "none"
+    (T.make_vgpu ~__context ~_type:t ())
+
+(* Fault: the moving vGPU is left out of the partition it still runs on
+   (the lab's "max vgpu count is 1" failure), or counted twice so that a free
+   second partition is not offered *)
+let test_a_move_within_one_gpu_needs_a_second_partition () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context () in
+  let a = row ~__context ~pgpu 0L in
+  let self =
+    T.make_vgpu ~__context ~_type:t ~resident_on:pgpu ~resident_on_partition:a
+      ~scheduled_to_be_resident_on:pgpu ()
+  in
+  check_chosen ~__context "with one partition: none" "none" self ;
+  let _ = row ~__context ~pgpu 1L in
+  check_chosen ~__context "with two: the other one" "1" self
+
+(* Fault: a full partition bound to the type, or one bound to another type, is
+   chosen *)
+let test_full_and_locked_partitions_are_skipped () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context ~max_vgpus:2L () in
+  let other = partition_type ~__context ~max_vgpus:2L () in
+  let pgpu = card ~__context () in
+  let full = row ~__context ~pgpu 0L in
+  let locked = row ~__context ~pgpu 1L in
+  List.iter
+    (fun (vgpu_type, partition) ->
+      ignore
+        ( T.make_vgpu ~__context ~_type:vgpu_type ~resident_on:pgpu
+            ~resident_on_partition:partition ()
+          : API.ref_VGPU
+          )
+    )
+    [(t, full); (t, full); (other, locked)] ;
+  let self = starting ~__context ~pgpu t in
+  check_chosen ~__context "a full one and one bound to another type" "none" self ;
+  let _ = row ~__context ~pgpu 2L in
+  check_chosen ~__context "an empty one is taken" "2" self
+
+(* Fault: admission and the policy disagree, so a GPU admitted for a vGPU has
+   no partition for it (or the other way round). Admission counts before the
+   card-level reservation is written, the policy after it *)
+let test_admission_and_the_policy_agree () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context () in
+  let other = partition_type ~__context () in
+  List.iter
+    (fun self ->
+      Db.VGPU_type.set_compatible_types_on_pgpu ~__context ~self ~value:[self]
+    )
+    [t; other] ;
+  let agree msg pgpu =
+    let admitted =
+      match
+        Xapi_pgpu_helpers.get_remaining_capacity_internal ~__context ~self:pgpu
+          ~vgpu_type:t ~pre_allocate_list:[]
+      with
+      | Ok n ->
+          n > 0L
+      | Error _ ->
+          false
+    in
+    let self = starting ~__context ~pgpu t in
+    Alcotest.(check bool)
+      msg admitted
+      (Result.is_ok (Placement.choice ~__context ~self)) ;
+    Db.VGPU.destroy ~__context ~self
+  in
+  let pgpu =
+    T.make_pgpu ~__context
+      ~host:(T.make_host ~__context ())
+      ~partition_mode:`enabled ~supported_VGPU_types:[t; other]
+      ~enabled_VGPU_types:[t; other] ()
+  in
+  agree "no rows" pgpu ;
+  let a = row ~__context ~pgpu 0L in
+  agree "one free row" pgpu ;
+  let _ =
+    T.make_vgpu ~__context ~_type:other ~resident_on:pgpu
+      ~resident_on_partition:a ()
+  in
+  agree "the only row bound to another type" pgpu ;
+  let _ = row ~__context ~pgpu 1L in
+  agree "a second, free row" pgpu
+
+(* Fault: a dry run's placements differ from what the commits book, so a VM
+   passes the dry run and is refused at the start, or the other way round *)
+let test_the_dry_run_places_as_the_policy_books () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context ~max_vgpus:2L () in
+  let pgpu = card ~__context () in
+  let _ = row ~__context ~pgpu 0L in
+  let _ = row ~__context ~pgpu 1L in
+  let first = T.make_vgpu ~__context ~_type:t () in
+  let second = T.make_vgpu ~__context ~_type:t () in
+  let request =
+    match O.request_of ~__context ~vgpu_type:t with
+    | Ok r ->
+        r
+    | Error why ->
+        Alcotest.fail why
+  in
+  let occupancy instances =
+    List.map
+      (fun ((i : O.instance), partition) ->
+        match i.occupancy with
+        | C.Empty ->
+            Printf.sprintf "%Ld:0" (slot_of ~__context partition)
+        | C.Bound {occupants; _} ->
+            Printf.sprintf "%Ld:%d" (slot_of ~__context partition) occupants
+      )
+      instances
+  in
+  let dry =
+    O.instances ~__context ~pgpu ~pre_allocated:[first; second] request
+    |> occupancy
+  in
+  List.iter
+    (fun self ->
+      Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self ~value:pgpu ;
+      match P.reserve_nolock ~__context ~self Placement.placement with
+      | P.Reserved _ ->
+          ()
+      | r ->
+          Alcotest.failf "not booked: %s" (P.string_of_reservation r)
+    )
+    [first; second] ;
+  let booked = O.instances ~__context ~pgpu request |> occupancy in
+  Alcotest.(check (list string)) "the same partitions" dry booked ;
+  Alcotest.(check (list string)) "both on the first" ["0:2"; "1:0"] booked
+
+(* Fault: the policy answers None where it has a pick, or a pick where it has
+   none *)
+let test_choose_by_policy_is_the_choice () =
+  let __context = T.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context () in
+  let self = starting ~__context ~pgpu t in
+  Alcotest.(check bool)
+    "no partition: None" true
+    (Option.is_none (Placement.choose_by_policy ~__context ~self)) ;
+  let partition = row ~__context ~pgpu 0L in
+  Alcotest.(check bool)
+    "a partition: that one" true
+    (Placement.choose_by_policy ~__context ~self = Some partition)
+
+let test =
+  [
+    ( "a start takes the only free partition"
+    , `Quick
+    , test_a_start_takes_the_only_free_partition
+    )
+  ; ("best fit", `Quick, test_best_fit)
+  ; ( "only partitions of the type's profile"
+    , `Quick
+    , test_only_partitions_of_the_profile
+    )
+  ; ( "a type whose profile is not known chooses nothing"
+    , `Quick
+    , test_unknown_profile_chooses_nothing
+    )
+  ; ("only a divided GPU", `Quick, test_only_a_divided_gpu)
+  ; ("only present partitions", `Quick, test_only_present_partitions)
+  ; ( "a vGPU not scheduled to a GPU chooses nothing"
+    , `Quick
+    , test_not_scheduled_chooses_nothing
+    )
+  ; ( "a move within one GPU needs a second partition"
+    , `Quick
+    , test_a_move_within_one_gpu_needs_a_second_partition
+    )
+  ; ( "full and locked partitions are skipped"
+    , `Quick
+    , test_full_and_locked_partitions_are_skipped
+    )
+  ; ( "admission and the policy agree"
+    , `Quick
+    , test_admission_and_the_policy_agree
+    )
+  ; ( "the dry run places as the policy books"
+    , `Quick
+    , test_the_dry_run_places_as_the_policy_books
+    )
+  ; ( "choose_by_policy is the choice"
+    , `Quick
+    , test_choose_by_policy_is_the_choice
+    )
+  ]
