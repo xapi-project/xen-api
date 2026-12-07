@@ -1,0 +1,532 @@
+(*
+ * Copyright (C) 2026 Cloud Software Group
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; version 2.1 only. with the special
+ * exception on linking described in file LICENSE.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *)
+
+(* A GPU's kept partitions across a reboot and a restart, through the
+   evaluation that xapi's start asks for: the start's read of the GPU, the
+   converge with the database's own restore, record and occupancy, and the
+   admission of a partition-backed vGPU type. Only the card stands in: it
+   answers the reads and carries out the steps, and notes each step.
+
+   The comment above a case names a fault that compiles and turns the case
+   red. *)
+
+module C = Xapi_gpu_converge
+module H = Test_gpu_partition_helper
+module Wire = Gpumon_interface.Partition_helper.V1_0
+
+(* The card that the helper reads, after the steps that ran on it *)
+type card = {
+    mutable vfs: int
+  ; mutable mig: bool
+  ; mutable instances: Wire.Geometry.gpu_instance list
+  ; mutable next_gi_id: int
+  ; mutable steps: string list  (** the steps that ran, in order *)
+  ; mutable create: (int * int) list -> Gpu_partition_probe.create_outcome
+}
+
+let instance ?(profile_id = 47) ?(profile_name = "MIG 1g.24gb") ?(size = 1)
+    gi_id start : Wire.Geometry.gpu_instance =
+  {
+    H.gpu_instance with
+    gi_id
+  ; profile_id
+  ; profile_name
+  ; placement= {start; size}
+  }
+
+(* A divided card with its VFs up and two partitions of profile 47, the GPU
+   instances 1 and 2, at the placement starts 0 and 1 *)
+let divided_card () =
+  {
+    vfs= 16
+  ; mig= true
+  ; instances= [instance 1 0; instance 2 1]
+  ; next_gi_id= 5
+  ; steps= []
+  ; create= (fun _ -> Gpu_partition_probe.Create_done)
+  }
+
+(* A reboot turns MIG off, leaves no VF and no partition *)
+let reboot_card card =
+  card.vfs <- 0 ;
+  card.mig <- false ;
+  card.instances <- []
+
+let wire_reply card =
+  match (card.mig, card.instances) with
+  | false, _ ->
+      H.none_carved
+  | true, [] ->
+      H.mig_on_none_carved
+  | true, instances ->
+      H.with_instances instances
+
+let observe card = H.observed ~vfs:(Some card.vfs) [wire_reply card]
+
+let reply card = (observe card).Gpu_partition_helper.reply
+
+let note card step = card.steps <- card.steps @ [step]
+
+(* Each new partition gets a GPU instance id that the card had not used: the
+   card's own identifiers differ after a rebuild *)
+let create_on card pairs =
+  note card
+    ("create "
+    ^ String.concat ","
+        (List.map (fun (id, start) -> Printf.sprintf "%d:%d" id start) pairs)
+    ) ;
+  let outcome = card.create pairs in
+  ( match outcome with
+  | Gpu_partition_probe.Create_done ->
+      List.iter
+        (fun (profile_id, start) ->
+          card.instances <-
+            card.instances @ [instance ~profile_id card.next_gi_id start] ;
+          card.next_gi_id <- card.next_gi_id + 1
+        )
+        pairs
+  | Create_refused _ | Create_partly _ | Create_unknown _ ->
+      ()
+  ) ;
+  outcome
+
+let open_gate () =
+  C.Gate.make ~wanted:(Ok ()) ~status:`active ~bound_to_nvidia:true
+
+(* The host's converge of one GPU, with the card standing in for the helper
+   and the VF set-up; [before] runs first, when the start's read is done *)
+let converge ~__context ?(before = ignore) card ~held:_ ~pgpu =
+  before pgpu ;
+  C.converge_card ~gate:open_gate
+    ~occupied:(fun () ->
+      Xapi_gpu_drain.card_occupied_by_shown_rows ~__context ~card:pgpu
+    )
+    ~restore:(Xapi_gpu_partition_reconcile.restore ~__context ~self:pgpu)
+    ~observe:(fun () -> Ok (observe card))
+    ~create_offered:(fun () -> Ok ())
+    ~mode_on:(fun () ->
+      note card "mode on" ;
+      card.mig <- true ;
+      Gpu_partition_probe.Mode_set None
+    )
+    ~create_instances:(create_on card)
+    ~vf_enable:(fun () ->
+      note card "vf enable" ;
+      card.vfs <- 16 ;
+      Ok ()
+    )
+    ~record:(Xapi_gpu_drain.record ~__context ~card:pgpu)
+
+(* The start's read of the host's GPUs, from the card *)
+let read card ~__context ~host ~read_card:_ =
+  Gpu_partition_helper.read_cards_at_start ~__context ~host ~read_card:(fun _ ->
+      reply card
+  )
+
+(* The evaluation that xapi's start asks for: [rebuild] is what
+   [Xapi_host.sync_gpu_partitioning] makes of its switch, which Test_host
+   checks *)
+let start ~__context ?(rebuild = true) ?(retry = ignore) ?before card =
+  Atomic.set Xapi_host.every_card_requested rebuild ;
+  Test_host.evaluate_owed ~__context ~retry ~read:(read card)
+    ~converge:(converge ~__context ?before card)
+    ~turn_off:(Test_host.not_called "turn_off")
+    ()
+
+type fixture = {
+    context: Context.t
+  ; pgpu: API.ref_PGPU
+  ; vgpu_type: API.ref_VGPU_type
+  ; first_row: API.ref_GPU_partition  (** at placement start 0 *)
+  ; second_row: API.ref_GPU_partition  (** at placement start 1 *)
+  ; card: card
+}
+
+(* A host whose GPU is asked to be divided, is divided, and has recorded its
+   two partitions as present rows; a partition-backed type of profile 47 takes
+   one partition *)
+let setup () =
+  let __context = Test_host.owed_setup () in
+  let host = Helpers.get_localhost ~__context in
+  let pCI =
+    Test_common.make_pci ~__context ~host ~vendor_id:"10de"
+      ~driver_name:"nvidia" ~pci_id:H.card ()
+  in
+  let vgpu_type =
+    Test_common.make_vgpu_type ~__context ~implementation:`nvidia
+      ~partition_slices:1L ~partition_max_vgpus:1L ~partition_profile_id:47L ()
+  in
+  Db.VGPU_type.set_compatible_types_on_pgpu ~__context ~self:vgpu_type
+    ~value:[vgpu_type] ;
+  let pgpu =
+    Test_common.make_pgpu ~__context ~pCI ~host ~partition_mode:`enabled
+      ~supported_VGPU_types:[vgpu_type] ~enabled_VGPU_types:[vgpu_type] ()
+  in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`enabled ;
+  Db.PGPU.set_partition_requested ~__context ~self:pgpu ~value:1L ;
+  Db.PGPU.set_partition_applied ~__context ~self:pgpu ~value:1L ;
+  let row gi_id start =
+    Test_common.make_gpu_partition ~__context ~pGPU:pgpu ~profile:"MIG 1g.24gb"
+      ~vendor_slot_id:gi_id ~placement_start:start ~placement_size:1L
+      ~profile_id:47L ()
+  in
+  let first_row = row 1L 0L in
+  let second_row = row 2L 1L in
+  {
+    context= __context
+  ; pgpu
+  ; vgpu_type
+  ; first_row
+  ; second_row
+  ; card= divided_card ()
+  }
+
+let reboot f =
+  reboot_card f.card ;
+  Xapi_host.write_gpu_partitioning_at_start ~__context:f.context
+    ~after_boot:true
+
+let restart f =
+  Xapi_host.write_gpu_partitioning_at_start ~__context:f.context
+    ~after_boot:false
+
+let admission f =
+  match
+    Xapi_pgpu_helpers.get_remaining_capacity_internal ~__context:f.context
+      ~self:f.pgpu ~vgpu_type:f.vgpu_type ~pre_allocate_list:[]
+  with
+  | Ok n ->
+      Printf.sprintf "room for %Ld" n
+  | Error _ ->
+      "refused"
+
+let mode f =
+  API.partition_mode_to_string
+    (Db.PGPU.get_partition_mode ~__context:f.context ~self:f.pgpu)
+
+(* The GPU's rows by placement start: uuid, state, profile id, placement and
+   the card's GPU instance id *)
+let rows f =
+  Db.GPU_partition.get_refs_where ~__context:f.context
+    ~expr:
+      Xapi_database.Db_filter_types.(
+        Eq (Field "PGPU", Literal (Ref.string_of f.pgpu))
+      )
+  |> List.map (fun self ->
+      Db.GPU_partition.get_record_internal ~__context:f.context ~self
+  )
+  |> List.sort (fun a b ->
+      Int64.compare a.Db_actions.gPU_partition_placement_start
+        b.Db_actions.gPU_partition_placement_start
+  )
+
+let states f =
+  List.map
+    (fun r ->
+      match r.Db_actions.gPU_partition_state with
+      | `present ->
+          "present"
+      | `pending ->
+          "pending"
+      | `destroying ->
+          "destroying"
+    )
+    (rows f)
+
+let uuids f = List.map (fun r -> r.Db_actions.gPU_partition_uuid) (rows f)
+
+let vendor_ids f =
+  List.map (fun r -> r.Db_actions.gPU_partition_vendor_slot_id) (rows f)
+
+let kept f =
+  List.map
+    (fun r ->
+      Printf.sprintf "%s %Ld@%Ld+%Ld" r.Db_actions.gPU_partition_profile
+        r.Db_actions.gPU_partition_profile_id
+        r.Db_actions.gPU_partition_placement_start
+        r.Db_actions.gPU_partition_placement_size
+    )
+    (rows f)
+
+let applied f = Db.PGPU.get_partition_applied ~__context:f.context ~self:f.pgpu
+
+let requested f =
+  Db.PGPU.get_partition_requested ~__context:f.context ~self:f.pgpu
+
+let strings = Alcotest.(list string)
+
+let both_kept = ["MIG 1g.24gb 47@0+1"; "MIG 1g.24gb 47@1+1"]
+
+(* What the database shows once the start's read is done, before the GPU's
+   converge: its mode, its rows' states and the admission of the type *)
+let seen_before_the_converge f =
+  let seen = ref None in
+  let before (_ : API.ref_PGPU) =
+    seen := Some (mode f, states f, admission f)
+  in
+  (seen, before)
+
+let check_seen msg expected seen =
+  Alcotest.(check (option (triple string strings string))) msg expected !seen
+
+(* Faults: the start's read deletes the rows a reboot left without partitions,
+   or the converge does not make them again, or makes them in the order
+   "divide, then enable the VFs", or the read after the create does not bring
+   the rows back to present, or the mode is left other than enabled, or the
+   type's profile id is lost: the admission then refuses after a reboot *)
+let a_reboot_rebuilds_the_kept_partitions_and_admission_admits_again () =
+  let f = setup () in
+  Alcotest.(check string)
+    "admission before the reboot" "room for 2" (admission f) ;
+  let uuids_before = uuids f in
+  reboot f ;
+  let seen, before = seen_before_the_converge f in
+  start ~__context:f.context ~before f.card ;
+  check_seen "after the start's read: undivided, rows pending, no room"
+    (Some ("disabled", ["pending"; "pending"], "refused"))
+    seen ;
+  Alcotest.check strings "the steps, in order"
+    ["vf enable"; "mode on"; "create 47:0,47:1"]
+    f.card.steps ;
+  Alcotest.check strings "rows present" ["present"; "present"] (states f) ;
+  Alcotest.check strings "the same rows" uuids_before (uuids f) ;
+  Alcotest.check strings "the same profiles, ids and placements" both_kept
+    (kept f) ;
+  Alcotest.(check (list int64))
+    "the card's own ids may differ: the rows take the new ones" [5L; 6L]
+    (vendor_ids f) ;
+  Alcotest.(check string) "the mode" "enabled" (mode f) ;
+  Alcotest.(check int64) "the request is applied" (requested f) (applied f) ;
+  Alcotest.(check int64)
+    "the type's profile id" 47L
+    (Db.VGPU_type.get_partition_profile_id ~__context:f.context
+       ~self:f.vgpu_type
+    ) ;
+  Alcotest.(check string)
+    "admission after the rebuild" "room for 2" (admission f)
+
+(* Fault: a converge of a card that is divided as its rows say runs a step,
+   such as a create or a mode step: a restart would change a card that VMs
+   use *)
+let a_second_start_after_the_rebuild_runs_no_step () =
+  let f = setup () in
+  reboot f ;
+  start ~__context:f.context f.card ;
+  let after_rebuild = (states f, vendor_ids f, kept f) in
+  f.card.steps <- [] ;
+  restart f ;
+  start ~__context:f.context f.card ;
+  Alcotest.check strings "no step" [] f.card.steps ;
+  Alcotest.(check (triple strings (list int64) strings))
+    "the rows as the rebuild left them" after_rebuild
+    (states f, vendor_ids f, kept f) ;
+  Alcotest.(check int64) "the request is applied" (requested f) (applied f) ;
+  Alcotest.(check string) "admission" "room for 2" (admission f)
+
+(* A VM runs on the first partition, through a vGPU resident on the GPU and
+   bound to the partition's row *)
+let vm_on_first_row f =
+  Test_common.make_vgpu ~__context:f.context ~_type:f.vgpu_type
+    ~resident_on:f.pgpu ~resident_on_partition:f.first_row ()
+
+(* Fault: the restart arm tears down or remakes a partition, or changes the
+   mode or the VFs, of a card that a VM uses *)
+let a_restart_with_a_vm_running_tears_nothing_down () =
+  let f = setup () in
+  let vgpu = vm_on_first_row f in
+  let ids_before = vendor_ids f in
+  restart f ;
+  start ~__context:f.context f.card ;
+  Alcotest.check strings "no step" [] f.card.steps ;
+  Alcotest.(check int)
+    "both partitions on the card" 2
+    (List.length f.card.instances) ;
+  Alcotest.check strings "rows present" ["present"; "present"] (states f) ;
+  Alcotest.(check (list int64))
+    "the card's ids as before" ids_before (vendor_ids f) ;
+  Alcotest.(check bool)
+    "the vGPU still on its partition" true
+    (Db.VGPU.get_resident_on_partition ~__context:f.context ~self:vgpu
+    = f.first_row
+    ) ;
+  Alcotest.(check string) "the mode" "enabled" (mode f)
+
+(* Fault: the resident guard is left out of the restore of a divided card, so
+   the converge makes a lost partition while a VM runs on the card *)
+let a_card_with_a_vm_running_is_not_restored_but_owed () =
+  let f = setup () in
+  let (_ : API.ref_VGPU) = vm_on_first_row f in
+  (* the second partition was lost, as a destroy by hand would lose it *)
+  f.card.instances <- [instance 1 0] ;
+  restart f ;
+  start ~__context:f.context f.card ;
+  Alcotest.check strings "no step" [] f.card.steps ;
+  Alcotest.check strings "the lost row is pending" ["present"; "pending"]
+    (states f) ;
+  Alcotest.(check bool)
+    "the request is still owed" true
+    (Int64.compare (applied f) (requested f) < 0)
+
+(* Fault: the switch is ignored, or the start's read writes the request as
+   applied: the rows are made again although the rebuild is off *)
+let with_the_rebuild_off_a_reboot_leaves_the_rows_pending () =
+  let f = setup () in
+  reboot f ;
+  start ~__context:f.context ~rebuild:false f.card ;
+  Alcotest.check strings "no step" [] f.card.steps ;
+  Alcotest.check strings "rows pending" ["pending"; "pending"] (states f) ;
+  Alcotest.check strings "the rows kept" both_kept (kept f) ;
+  Alcotest.(check string) "the mode" "disabled" (mode f) ;
+  Alcotest.(check string) "admission" "refused" (admission f)
+
+(* Faults: a failed rebuild writes the request as applied, or the read after
+   it shows the rows present, or the admission counts the GPU's partitions by
+   its rows whatever their state: the host would claim room that it does not
+   have, and a VM restarted onto it would fail there. A create that the helper
+   refused changed nothing and asks no retry; one whose outcome is unknown
+   asks for the GPUs to be read again *)
+let a_failed_rebuild_leaves_the_gpu_without_room outcome ~retried () =
+  let f = setup () in
+  reboot f ;
+  f.card.create <- (fun _ -> outcome) ;
+  let retries = ref 0 in
+  start ~__context:f.context ~retry:(fun () -> incr retries) f.card ;
+  Alcotest.check strings "the steps, up to the failed create"
+    ["vf enable"; "mode on"; "create 47:0,47:1"]
+    f.card.steps ;
+  Alcotest.check strings "rows pending" ["pending"; "pending"] (states f) ;
+  Alcotest.check strings "the rows kept" both_kept (kept f) ;
+  Alcotest.(check bool)
+    "the request is still owed" true
+    (Int64.compare (applied f) (requested f) < 0) ;
+  Alcotest.(check int) "retries asked" retried !retries ;
+  Alcotest.(check string) "admission" "refused" (admission f)
+
+(* Fault: kept rows that the card cannot hold are made in part, or the card is
+   divided before the rows are judged *)
+let a_rebuild_that_cannot_be_satisfied_runs_no_step () =
+  let f = setup () in
+  reboot f ;
+  (* a partition made by hand after the reboot covers both kept places *)
+  f.card.vfs <- 16 ;
+  f.card.mig <- true ;
+  f.card.instances <-
+    [instance ~profile_id:35 ~profile_name:"MIG 2g.48gb" ~size:2 9 0] ;
+  let retries = ref 0 in
+  start ~__context:f.context ~retry:(fun () -> incr retries) f.card ;
+  Alcotest.check strings "no step" [] f.card.steps ;
+  Alcotest.check strings "rows pending" ["pending"; "pending"] (states f) ;
+  Alcotest.check strings "the rows kept" both_kept (kept f) ;
+  Alcotest.(check bool)
+    "the request is still owed" true
+    (Int64.compare (applied f) (requested f) < 0) ;
+  Alcotest.(check int) "no retry: a person must act" 0 !retries ;
+  Alcotest.(check string) "admission" "refused" (admission f)
+
+(* Fault: the rebuild plans from the rows as they stood before the reboot, so
+   a row that an administrator destroyed is made again *)
+let a_row_destroyed_after_the_reboot_is_not_made_again () =
+  let f = setup () in
+  reboot f ;
+  Db.GPU_partition.destroy ~__context:f.context ~self:f.second_row ;
+  start ~__context:f.context f.card ;
+  Alcotest.check strings "the steps"
+    ["vf enable"; "mode on"; "create 47:0"]
+    f.card.steps ;
+  Alcotest.check strings "the one row present" ["present"] (states f) ;
+  Alcotest.(check string) "admission" "room for 1" (admission f)
+
+(* HA plans a protected VM with a vGPU, which is never agile (agility.ml),
+   onto a host only where [Xapi_vm_helpers.assert_can_boot_here] passes
+   ([Xapi_ha_vm_failover.host_of_non_agile_vm]), and the vGPU part of that is
+   this dry run; a restart that HA or a person asks for is a VM.start through
+   the same check *)
+let vm_placement f =
+  let __context = f.context in
+  let group = Test_common.make_gpu_group ~__context () in
+  Db.PGPU.set_GPU_group ~__context ~self:f.pgpu ~value:group ;
+  let vm = Test_common.make_vm ~__context () in
+  let (_ : API.ref_VGPU) =
+    Test_common.make_vgpu ~__context ~vM:vm ~gPU_group:group ~_type:f.vgpu_type
+      ()
+  in
+  fun () ->
+    match
+      Xapi_vm_helpers.assert_gpus_available ~__context ~self:vm
+        ~host:(Helpers.get_localhost ~__context)
+    with
+    | () ->
+        "placed"
+    | exception Api_errors.Server_error (code, _) ->
+        code
+
+(* Fault: the dry run counts the GPU's rows whatever their state: HA would pin
+   a VM to a host whose partitions a reboot lost, and its restart there would
+   fail *)
+let a_vgpu_vm_is_placed_on_the_host_only_once_its_partitions_are_rebuilt () =
+  let f = setup () in
+  let placed = vm_placement f in
+  Alcotest.(check string) "before the reboot" "placed" (placed ()) ;
+  reboot f ;
+  let seen = ref "" in
+  start ~__context:f.context ~before:(fun _ -> seen := placed ()) f.card ;
+  Alcotest.(check string)
+    "after the start's read" Api_errors.vm_requires_vgpu !seen ;
+  Alcotest.(check string) "after the rebuild" "placed" (placed ())
+
+let test =
+  [
+    ( "a reboot rebuilds the kept partitions and admission admits again"
+    , `Quick
+    , a_reboot_rebuilds_the_kept_partitions_and_admission_admits_again
+    )
+  ; ( "a second start after the rebuild runs no step"
+    , `Quick
+    , a_second_start_after_the_rebuild_runs_no_step
+    )
+  ; ( "a restart with a VM running tears nothing down"
+    , `Quick
+    , a_restart_with_a_vm_running_tears_nothing_down
+    )
+  ; ( "a card with a VM running is not restored, but owed"
+    , `Quick
+    , a_card_with_a_vm_running_is_not_restored_but_owed
+    )
+  ; ( "with the rebuild off, a reboot leaves the rows pending"
+    , `Quick
+    , with_the_rebuild_off_a_reboot_leaves_the_rows_pending
+    )
+  ; ( "a refused rebuild leaves the GPU without room"
+    , `Quick
+    , a_failed_rebuild_leaves_the_gpu_without_room ~retried:0
+        (Gpu_partition_probe.Create_refused (Helper_refused "refused"))
+    )
+  ; ( "a rebuild of unknown outcome leaves the GPU without room"
+    , `Quick
+    , a_failed_rebuild_leaves_the_gpu_without_room ~retried:1
+        (Gpu_partition_probe.Create_unknown "the helper was killed")
+    )
+  ; ( "a rebuild that cannot be satisfied runs no step"
+    , `Quick
+    , a_rebuild_that_cannot_be_satisfied_runs_no_step
+    )
+  ; ( "a row destroyed after the reboot is not made again"
+    , `Quick
+    , a_row_destroyed_after_the_reboot_is_not_made_again
+    )
+  ; ( "a vGPU VM is placed on the host only once its partitions are rebuilt"
+    , `Quick
+    , a_vgpu_vm_is_placed_on_the_host_only_once_its_partitions_are_rebuilt
+    )
+  ]
