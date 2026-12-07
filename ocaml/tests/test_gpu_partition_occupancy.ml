@@ -361,6 +361,24 @@ let test_unbooked_holders_with_no_empty_row_left_are_not_guessed () =
     "no partition is offered" 0
     (List.length (O.instances ~__context ~pgpu r))
 
+(* Fault: a vGPU destroyed while the GPU is read is looked up again and its
+   absence escapes as an exception, so the GPU is refused for a database race
+   instead of being counted without it *)
+let test_a_vgpu_destroyed_while_reading_holds_nothing () =
+  let __context = Test_common.make_test_database () in
+  let pgpu = card ~__context () in
+  let t = partition_type ~__context () in
+  let _ = row ~__context ~pgpu 0L in
+  let gone = Ref.make () in
+  check_occupancy ~__context ~pgpu ~pre_allocated:[gone] t ["0:0"]
+    "it takes no slot" ;
+  Alcotest.(check (option int))
+    "the GPU is judged without it" (Some 1)
+    (C.free_slots
+       (O.geometry ~__context ~pgpu ~pre_allocated:[gone] (request ~__context t))
+       (request ~__context t)
+    )
+
 let test =
   [
     ( "serves needs both ids known and equal"
@@ -407,5 +425,9 @@ let test =
   ; ( "unbooked holders with no empty row left are not guessed"
     , `Quick
     , test_unbooked_holders_with_no_empty_row_left_are_not_guessed
+    )
+  ; ( "a vGPU destroyed while reading holds nothing"
+    , `Quick
+    , test_a_vgpu_destroyed_while_reading_holds_nothing
     )
   ]
