@@ -461,6 +461,43 @@ module Resume = struct
       (List.nth rows 1, List.nth rows 1)
       second
 
+  (* Fault: the first vGPU booked again counts twice on the partition it
+     kept, once resident and once scheduled, so the second vGPU of the VM,
+     which kept the same partition, finds it full: the dry run admits the
+     host and the booking refuses *)
+  let test_two_vgpus_that_kept_one_partition () =
+    let __context, group, _, host = Placed.setup () in
+    let vgpu_type =
+      T.make_vgpu_type ~__context ~implementation:`mxgpu ~size:1L
+        ~partition_slices:1L ~partition_max_vgpus:2L ~partition_profile_id:p1 ()
+    in
+    let pgpu, rows = Placed.gpu ~__context ~host ~group ~vgpu_type [0L] in
+    ignore
+      ( T.make_pci ~__context ~host
+          ~physical_function:(Db.PGPU.get_PCI ~__context ~self:pgpu)
+          ~pci_id:"0000:0b:00.2" ()
+        : API.ref_PCI
+        ) ;
+    let kept = first_row rows in
+    let vm = T.make_vm ~__context () in
+    Db.VM.set_power_state ~__context ~self:vm ~value:`Running ;
+    let vgpu () =
+      T.make_vgpu ~__context ~vM:vm ~gPU_group:group ~_type:vgpu_type
+        ~resident_on:pgpu ~resident_on_partition:kept ()
+    in
+    let first = vgpu () in
+    let second = vgpu () in
+    suspend ~__context vm ;
+    Xapi_vm_helpers.assert_gpus_available ~__context ~self:vm ~host ;
+    resume ~__context ~host vm () ;
+    List.iter
+      (fun (name, self) -> check_refs ~__context name (kept, kept) self)
+      [("the first", first); ("the second", second)] ;
+    let other, _ = Placed.vm_with_vgpu ~__context ~group ~vgpu_type () in
+    Alcotest.(check (option string))
+      "the partition is full for another VM" (Some Api_errors.vm_requires_vgpu)
+      (refused_code (resume ~__context ~host other))
+
   (* Fault: the resume is not booked (no pin) or booked on another
      partition *)
   let test_a_resume_books_and_pins_it () =
@@ -642,6 +679,10 @@ let test =
   ; ( "resume: a VM with two kept partitions"
     , `Quick
     , Resume.test_a_vm_with_two_kept_partitions
+    )
+  ; ( "resume: two vGPUs that kept one partition"
+    , `Quick
+    , Resume.test_two_vgpus_that_kept_one_partition
     )
   ; ("resume: books and pins it", `Quick, Resume.test_a_resume_books_and_pins_it)
   ; ( "resume: refused before anything runs"

@@ -21,7 +21,10 @@
     never counted. Each row's occupants are its resident and its scheduled
     vGPUs, every binding counted: a vGPU moving from one partition of a GPU to
     another holds both until the move ends, as the driver does. No vGPU is
-    left out, the one being placed included. *)
+    left out, the one being placed included. The one binding not counted is
+    the booking of a vGPU that runs nowhere (its VM was suspended) on the
+    partition it is still resident on: it is one vGPU on the card, which its
+    resident binding counts already. *)
 
 (** A vGPU type's needs: the profile id of its partition, the type, and how
     many vGPUs of it share one partition *)

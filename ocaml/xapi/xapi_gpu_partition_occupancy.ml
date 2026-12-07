@@ -58,12 +58,15 @@ let vgpu_read f ~__context ~self =
   try Some (f ~__context ~self) with Db_exn.DBCache_NotFound _ -> None
 
 (* Every binding counts: a vGPU both resident on and scheduled to a partition
-   takes two of its slots, as it does on the card while it moves. The one
-   exception is [returning]: a vGPU coming back to the partition it kept while
-   its VM was suspended. That binding is what the choice is for, so it takes
-   no slot of it. *)
+   takes two of its slots, as it does on the card while it moves. Two
+   exceptions are for a VM that was suspended, whose vGPU runs nowhere. A
+   vGPU booked again on the partition it kept, before it runs, is one vGPU on
+   the card, and takes one slot. And [returning], a vGPU coming back to the
+   partition it kept: that binding is what the choice is for, so it takes no
+   slot of it. *)
 let occupancy_of ~__context ?returning partition
     (record : Db_actions.gPU_partition_t) =
+  let mem self = List.exists (fun v -> Ref.compare v self = 0) in
   let resident =
     match returning with
     | Some (vgpu, kept) when Ref.compare kept partition = 0 ->
@@ -73,8 +76,22 @@ let occupancy_of ~__context ?returning partition
     | Some _ | None ->
         record.gPU_partition_resident_VGPUs
   in
+  let runs_nowhere self =
+    Option.is_none
+      (Option.bind
+         (vgpu_read Db.VGPU.get_resident_on ~__context ~self)
+         Ref.to_option
+      )
+  in
+  let scheduled =
+    List.filter
+      (fun self ->
+        not (mem self record.gPU_partition_resident_VGPUs && runs_nowhere self)
+      )
+      record.gPU_partition_scheduled_VGPUs
+  in
   let types =
-    resident @ record.gPU_partition_scheduled_VGPUs
+    resident @ scheduled
     |> List.filter_map (fun self -> vgpu_read Db.VGPU.get_type ~__context ~self)
   in
   match List.sort_uniq Ref.compare types with
