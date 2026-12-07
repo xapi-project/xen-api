@@ -143,7 +143,9 @@ val fit :
     profile may start at the row's placement start, and the read's partitions of the profile and the fitting
     kept rows of it before the row are fewer than its instance count. A row
     that stores no profile id, a profile that lists no placement, or an
-    instance count below 1, is not judged by the catalogue: the helper's
+    instance count below 1, is not judged by the catalogue, and nor is any row
+    when the catalogue is empty, which the helper's contract never answers for
+    a catalogue it read, whatever the card's MIG mode: the helper's
     create, which makes all or nothing, is then the check. Pure: the same rows
     and read give the same answer *)
 

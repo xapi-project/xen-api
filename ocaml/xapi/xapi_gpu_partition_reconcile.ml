@@ -262,6 +262,13 @@ let unfit_of ~present ~earlier ~catalogue row =
   )
 
 let fit ~rows ~catalogue read =
+  (* The helper's contract never lists an empty catalogue for one it read: a
+     card with MIG off answers its profiles or none, and one with MIG on that
+     finds no profile is unreadable. An empty list is a catalogue not read,
+     and judges nothing, so that it never refuses every row *)
+  let catalogue =
+    match catalogue with Some [] -> None | Some (_ :: _) | None -> catalogue
+  in
   let present =
     match read with
     | Gpu_partition_probe.Partitions {gpu_instances; _} ->

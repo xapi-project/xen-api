@@ -729,6 +729,24 @@ let fitting =
         ]
       mig_off
       ~kept:[(1, Some 47); (4, Some 47)]
+    (* Planted fault: judging rows against an empty catalogue makes each of
+       them a profile not offered, so a card with MIG off is never rebuilt
+       after a reboot *)
+  ; fits "an empty catalogue with MIG off judges no row"
+      ~rows:
+        [card_row (bw "MIG 1g.24gb+gfx") 0; card_row (bw "MIG 1g.24gb+gfx") 3]
+      ~catalogue:[] mig_off
+      ~kept:[(0, Some 47); (3, Some 47)]
+  ; fits "an empty catalogue with MIG on judges no row"
+      ~rows:[card_row (a "MIG 1g.6gb") 1]
+      ~catalogue:[]
+      (divided [card_instance (a "MIG 1g.6gb") 0])
+      ~kept:[(1, Some 14)]
+  ; refuses "an empty catalogue still lets the places judge the rows"
+      ~rows:[card_row (a "MIG 1g.6gb") 0]
+      ~catalogue:[]
+      (divided [instance ~gi_id:2 ~profile_id:99 ~profile_name:"other" 0])
+      ~unfit:[(0, {|place taken by "other" at 0:1|})]
   ; fits "without a catalogue only the places judge the rows"
       ~rows:[card_row (a "MIG 1g.6gb+me") 0; card_row (a "MIG 1g.6gb+me") 1]
       mig_off
