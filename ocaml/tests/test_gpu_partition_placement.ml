@@ -603,6 +603,70 @@ module Failed_start = struct
       )
 end
 
+(* -- a reserved partition and the GPU's layout ------------------------------
+
+   Between the booking and the VM's arrival only the reservation holds the
+   partition. Nothing that changes the GPU's layout may take it away then, or
+   the VM arrives on an instance that is gone. *)
+
+module Reserved = struct
+  let in_use ~__context ~partition ~vm =
+    match P.mark_destroying ~__context ~self:partition with
+    | _ ->
+        Alcotest.fail "the reserved partition was marked for destroying"
+    | exception Api_errors.Server_error (code, args) ->
+        Alcotest.(check (pair string (list string)))
+          "refused as in use by the VM"
+          ( Api_errors.gpu_partition_in_use_by_vm
+          , [Ref.string_of partition; Ref.string_of vm]
+          )
+          (code, args) ;
+        Alcotest.(check bool)
+          "the partition is still present" true
+          (Db.GPU_partition.get_state ~__context ~self:partition = `present)
+
+  (* Fault: a destroy counts only the VMs that run on the partition, and
+     takes one booked by a VM that is starting *)
+  let test_a_starting_vms_partition_is_not_destroyed () =
+    let __context, pgpu, partition, vm, _ = Failed_start.setup () in
+    in_use ~__context ~partition ~vm ;
+    Alcotest.(check bool)
+      "and the drain waits for it" true
+      (Xapi_gpu_drain.card_occupied ~__context ~card:pgpu)
+
+  (* Fault: as above, for a partition booked as the destination of a move,
+     whose VM still runs on its source *)
+  let test_a_destination_partition_is_not_destroyed () =
+    let __context, group, vgpu_type, host = Placed.setup () in
+    let pgpu, rows = Placed.gpu ~__context ~host ~group ~vgpu_type [0L] in
+    let source = T.make_gpu_partition ~__context ~profile_id:p1 () in
+    let vm, _ =
+      Placed.vm_with_vgpu ~__context ~group ~vgpu_type
+        ~resident_on_partition:source ()
+    in
+    Api_server_common.Forwarder.VM.allocate_vm_to_host_locked
+      ~placement:Api_server_common.Forwarder.VM.migration_placement ~__context
+      ~vm ~host
+      ~snapshot:(Db.VM.get_record ~__context ~self:vm)
+      () ;
+    in_use ~__context ~partition:(List.hd rows) ~vm ;
+    Alcotest.(check bool)
+      "and the drain waits for it" true
+      (Xapi_gpu_drain.card_occupied ~__context ~card:pgpu)
+
+  (* Positive control: once the reservation is cleared, the partition can be
+     destroyed and the GPU drained *)
+  let test_a_cleared_reservation_frees_the_partition () =
+    let __context, pgpu, partition, vm, _ = Failed_start.setup () in
+    Failed_start.clear ~__context ~vm ;
+    Alcotest.(check bool)
+      "the drain does not wait" false
+      (Xapi_gpu_drain.card_occupied ~__context ~card:pgpu) ;
+    Alcotest.(check bool)
+      "the partition is marked" true
+      (P.mark_destroying ~__context ~self:partition = `present)
+end
+
 let test =
   [
     ( "a start takes the only free partition"
@@ -676,5 +740,17 @@ let test =
   ; ( "CONTROL failed start: a running VM keeps its partition"
     , `Quick
     , Failed_start.test_a_running_vm_keeps_its_partition
+    )
+  ; ( "reserved: a starting VM's partition is not destroyed"
+    , `Quick
+    , Reserved.test_a_starting_vms_partition_is_not_destroyed
+    )
+  ; ( "reserved: a destination partition is not destroyed"
+    , `Quick
+    , Reserved.test_a_destination_partition_is_not_destroyed
+    )
+  ; ( "CONTROL reserved: a cleared reservation frees the partition"
+    , `Quick
+    , Reserved.test_a_cleared_reservation_frees_the_partition
     )
   ]
