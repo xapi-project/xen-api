@@ -449,6 +449,62 @@ let test_a_long_value_stays_utf8 () =
   | None ->
       Alcotest.fail "the profile was not recorded"
 
+(* -- the caller ------------------------------------------------------- *)
+
+let make_task ~__context ~session label =
+  let self = Ref.make () in
+  Db.Task.create ~__context ~ref:self ~uuid:(Test_common.make_uuid ())
+    ~name_label:label ~name_description:"" ~created:API.Date.epoch
+    ~finished:API.Date.epoch ~status:`pending ~session
+    ~resident_on:!Xapi_globs.localhost_ref ~progress:0. ~_type:"<none/>"
+    ~result:"" ~error_info:[] ~allowed_operations:[] ~current_operations:[]
+    ~subtask_of:Ref.null ~other_config:[] ~stunnelpid:(-1L) ~forwarded:true
+    ~forwarded_to:Ref.null ~externalpid:(-1L) ~backtrace:"" ;
+  self
+
+(* A forwarded call runs on the host in a pool session, under the caller's
+   task. Fault: the user is read from the context's session, which is the
+   pool's *)
+let test_the_caller_of_a_forwarded_call () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let caller =
+    Test_common.make_session ~__context ~auth_user_name:"alice"
+      ~auth_user_sid:"S-1-5-21-1" ()
+  in
+  let task = make_task ~__context ~session:caller "GPU_partition.destroy" in
+  let pool = Test_common.make_session ~__context ~pool:true () in
+  let forwarded = Context.from_forwarded_task ~session_id:pool task in
+  let (), records =
+    capture (fun () ->
+        A.with_span ~__context:forwarded A.Partition_destroy
+          (empty_subject ~__context) ignore
+    )
+  in
+  let record = one records in
+  check_value "the caller" "xs.xapi.session.user" (Some "alice") record ;
+  check_value "the caller's sid" "xs.xapi.session.user_sid" (Some "S-1-5-21-1")
+    record ;
+  check_value "not a pool session" "xs.xapi.session.pool" (Some "false") record ;
+  check_value "the task" "xs.xapi.task.uuid"
+    (Some (Db.Task.get_uuid ~__context ~self:task))
+    record
+
+(* A task with no session: the context's session, said to be the pool's *)
+let test_the_caller_of_a_task_without_a_session () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let task = make_task ~__context ~session:Ref.null "internal" in
+  let pool = Test_common.make_session ~__context ~pool:true () in
+  let forwarded = Context.from_forwarded_task ~session_id:pool task in
+  let (), records =
+    capture (fun () ->
+        A.with_span ~__context:forwarded A.Partition_destroy
+          (empty_subject ~__context) ignore
+    )
+  in
+  check_value "a pool session" "xs.xapi.session.pool" (Some "true") (one records)
+
 let test =
   [
     ("no observer: no span", `Quick, test_no_observer_no_span)
@@ -478,5 +534,13 @@ let test =
   ; ( "the subject is not read with the label off"
     , `Quick
     , test_subject_not_read_when_off
+    )
+  ; ( "the caller of a forwarded call"
+    , `Quick
+    , test_the_caller_of_a_forwarded_call
+    )
+  ; ( "the caller of a task without a session"
+    , `Quick
+    , test_the_caller_of_a_task_without_a_session
     )
   ]

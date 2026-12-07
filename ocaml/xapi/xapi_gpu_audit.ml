@@ -130,21 +130,32 @@ let of_mode_change ~__context ~card ~requested =
        ]
     )
 
-(* Who asked: the task, and the session's user. On a host, a call forwarded by
-   the coordinator often runs in a pool session, which is said, so that the
-   user is read from the coordinator's span in the same trace *)
+(* Who asked: the task, and the user of the session that created it. A call
+   that the coordinator forwards runs on the host in a pool session, but under
+   the caller's task, whose session is the caller's. A task with no session
+   falls back to the context's session, which is said to be a pool session
+   when it is one *)
 let caller_attributes ~__context =
-  let session () = Context.get_session_id __context in
+  let task () = Context.get_task_id __context in
+  let session =
+    lazy
+      ( match Db.Task.get_session ~__context ~self:(task ()) with
+      | session when Db.is_valid_ref __context session ->
+          session
+      | _ | (exception _) ->
+          Context.get_session_id __context
+      )
+  in
+  let of_session f () = f ~__context ~self:(Lazy.force session) in
   List.concat
     [
       read "xs.xapi.task.uuid" (fun () ->
-          Db.Task.get_uuid ~__context ~self:(Context.get_task_id __context)
+          Db.Task.get_uuid ~__context ~self:(task ())
       )
-    ; read "xs.xapi.session.user" (fun () ->
-          Db.Session.get_auth_user_name ~__context ~self:(session ())
-      )
+    ; read "xs.xapi.session.user" (of_session Db.Session.get_auth_user_name)
+    ; read "xs.xapi.session.user_sid" (of_session Db.Session.get_auth_user_sid)
     ; read "xs.xapi.session.pool" (fun () ->
-          string_of_bool (Db.Session.get_pool ~__context ~self:(session ()))
+          string_of_bool (of_session Db.Session.get_pool ())
       )
     ]
 
