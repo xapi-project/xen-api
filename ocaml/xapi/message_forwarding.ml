@@ -1653,8 +1653,8 @@ functor
 
       (* Used by VM.start and VM.resume to choose a host with enough resource and to
          'allocate_vm_to_host' (ie set the 'scheduled_to_be_resident_on' field) *)
-      let forward_to_suitable_host ~local_fn ~__context ~vm ~snapshot ~remote_fn
-          ?host_op () =
+      let forward_to_suitable_host ?(placement = start_placement) ~local_fn
+          ~__context ~vm ~snapshot ~remote_fn ?host_op () =
         let suitable_host =
           Helpers.with_global_lock (fun () ->
               let host =
@@ -1669,10 +1669,8 @@ functor
                 (* HA overcommit protection: we can either perform 'n' HA plans by including this in
                    the 'choose_host_for_vm' function or we can be cheapskates by doing it here: *)
                 check_vm_preserves_ha_plan ~__context ~vm ~snapshot ~host ;
-                (* VM.start, VM.resume and a migration of a halted VM: each
-                   starts the VM from nothing on the chosen host *)
-                allocate_vm_to_host ~placement:start_placement ~__context ~vm
-                  ~host ~snapshot ?host_op () ;
+                allocate_vm_to_host ~placement ~__context ~vm ~host ~snapshot
+                  ?host_op () ;
                 host
           )
         in
@@ -2776,9 +2774,12 @@ functor
           | `Non_live -> (
               let snapshot = Db.VM.get_record ~__context ~self:vm in
               try
+                (* The VM is not running and is not started, so no partition
+                   is booked for it *)
                 fst
-                  (forward_to_suitable_host ~local_fn ~__context ~vm ~snapshot
-                     ~host_op:`vm_migrate ~remote_fn ()
+                  (forward_to_suitable_host
+                     ~placement:Xapi_gpu_partition.Unplaced ~local_fn ~__context
+                     ~vm ~snapshot ~host_op:`vm_migrate ~remote_fn ()
                   )
               with
               | Api_errors.Server_error (code, _)
