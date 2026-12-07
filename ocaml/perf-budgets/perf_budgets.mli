@@ -60,7 +60,7 @@ module Budget : sig
     ; baseline_arm: string
     ; limit: float
           (** seconds by which the subject's median may exceed the baseline's *)
-    ; min_n: int  (** in each arm *)
+    ; min_n: int  (** in each arm; a span that failed is in neither *)
     ; boundary: string  (** where the measurement starts and ends, in words *)
   }
 

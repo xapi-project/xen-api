@@ -799,7 +799,9 @@ let absolute (b : Budget.absolute) spans =
   report ~excluded ~lines reasons
 
 let differential (b : Budget.differential) spans =
-  let usable, unfinished, negative = finished_spans ~name:b.span spans in
+  let finished, unfinished, negative = finished_spans ~name:b.span spans in
+  (* A start that failed is not a start of either arm *)
+  let failed, usable = List.partition Span.failed finished in
   let arm name =
     List.filter (fun s -> Span.tag s b.arm_tag = Some name) usable
     |> List.map seconds_of
@@ -810,6 +812,7 @@ let differential (b : Budget.differential) spans =
     [
       ("unfinished", unfinished)
     ; ("negative duration", negative)
+    ; ("failed", List.length failed)
     ; ("in no arm of the two", other)
     ]
   in

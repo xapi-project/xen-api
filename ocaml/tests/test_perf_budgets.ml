@@ -434,6 +434,23 @@ let test_differential () =
       )
   in
   check_verdict "two of three" P.Not_measured r ;
+  let failing (s : P.Span.t) = {s with tags= ("error", "true") :: s.tags} in
+  let r =
+    P.differential (arms ())
+      (List.map failing (starts [("mig", 0.5); ("mig", 0.5); ("mig", 0.5)])
+      @ starts
+          [
+            ("mig", 40.)
+          ; ("mig", 40.)
+          ; ("mig", 40.)
+          ; ("vgpu", 30.)
+          ; ("vgpu", 30.)
+          ; ("vgpu", 30.)
+          ]
+      )
+  in
+  check_verdict "fast failed starts do not hide 10 s" P.Breach r ;
+  Alcotest.(check int) "counted" 3 (excluded r "failed") ;
   check_verdict "nothing" P.Not_measured (P.differential (arms ()) [])
 
 (* The cadence budget *)
