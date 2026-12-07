@@ -109,7 +109,7 @@ let planning =
       Not_applicable
       ~unseen:[("MIG 1g.24gb", 0)]
   ; plans "another profile at a row's start is withheld and renumbers nothing"
-      ~rows:[row ~profile:"MIG 2g.48gb" ~size:2 0]
+      ~rows:[row ~profile:"MIG 2g.48gb" ~size:2 ~profile_id:35L 0]
       (divided [instance ~gi_id:2 0])
       ~withheld:[("MIG 1g.24gb", 0)]
       ~unseen:[("MIG 2g.48gb", 0)]
@@ -837,10 +837,96 @@ let a_type_without_a_type_id_is_left_alone () =
   Alcotest.check Alcotest.int64 "the type's profile id after the read" (-1L)
     (stored_type_profile_id ~__context self)
 
+(* The profile names that a read of a renamed profile leaves on the rows,
+   and how many rows the GPU holds *)
+let a_row_of_a_renamed_profile_takes_the_new_name () =
+  let __context, self = gpu_with_profile_id 47L in
+  let renamed_two_g =
+    instance ~gi_id:7 ~profile_id:47 ~profile_name:"MIG 2g.48gb+gfx" ~size:2 0
+  in
+  R.apply_manual ~new_rows:`Record ~__context ~self (divided [renamed_two_g]) ;
+  Alcotest.(check (list (pair string string)))
+    "the GPU's rows, by profile name and state"
+    [("MIG 2g.48gb+gfx", "present")]
+    (Db.PGPU.get_partitions ~__context ~self
+    |> List.map (fun self ->
+        ( Db.GPU_partition.get_profile ~__context ~self
+        , match Db.GPU_partition.get_state ~__context ~self with
+          | `present ->
+              "present"
+          | `pending ->
+              "pending"
+          | `destroying ->
+              "destroying"
+        )
+    )
+    )
+
+(* The row of a renamed profile and its partition, as [plan_manual] sees
+   them: shown, renamed and nothing to create *)
+let renames name ~rows ?(shown = []) ?(renamed = []) ?(withheld = []) read =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let plan = R.plan_manual ~rows read in
+  let keys = Alcotest.(list (pair string int)) in
+  Alcotest.(check (triple keys keys (list (pair (pair string int) string))))
+    "rows shown, partitions withheld, and rows renamed with their new names"
+    (shown, withheld, renamed)
+    ( List.map row_key plan.shown
+    , List.map key plan.withheld
+    , List.map (fun (row, name) -> (row_key row, name)) plan.renamed
+    )
+
+let renaming =
+  [
+    (* Planted fault: matching by name alone leaves the row unseen and its
+       partition withheld, and the card is refused at its next read *)
+    renames
+      "a partition of a renamed profile is the row's, which takes the name"
+      ~rows:[row ~profile:"MIG 1g.24gb" ~size:3 ~profile_id:47L 0]
+      (divided
+         [instance ~profile_id:47 ~profile_name:"MIG 1g.24gb+gfx" ~size:3 0]
+      )
+      ~shown:[("MIG 1g.24gb", 0)]
+      ~renamed:[(("MIG 1g.24gb", 0), "MIG 1g.24gb+gfx")]
+  ; renames "a row with no profile id is matched by its name alone"
+      ~rows:[row ~profile:"MIG 1g.24gb" ~size:3 ~profile_id:(-1L) 0]
+      (divided
+         [instance ~profile_id:47 ~profile_name:"MIG 1g.24gb+gfx" ~size:3 0]
+      )
+      ~withheld:[("MIG 1g.24gb+gfx", 0)]
+  ; renames "a partition with no profile id is matched by its name alone"
+      ~rows:[row ~profile:"MIG 1g.24gb" ~size:3 ~profile_id:47L 0]
+      (divided
+         [instance ~profile_id:(-1) ~profile_name:"MIG 1g.24gb+gfx" ~size:3 0]
+      )
+      ~withheld:[("MIG 1g.24gb+gfx", 0)]
+  ; renames "another profile at the row's place is not the row's partition"
+      ~rows:[row ~profile:"MIG 1g.24gb" ~size:3 ~profile_id:14L 0]
+      (divided
+         [instance ~profile_id:47 ~profile_name:"MIG 1g.24gb+gfx" ~size:3 0]
+      )
+      ~withheld:[("MIG 1g.24gb+gfx", 0)]
+  ; renames "a row whose name the read gives needs no new name"
+      ~rows:[row ~profile:"MIG 1g.24gb+gfx" ~size:3 ~profile_id:47L 0]
+      (divided
+         [instance ~profile_id:47 ~profile_name:"MIG 1g.24gb+gfx" ~size:3 0]
+      )
+      ~shown:[("MIG 1g.24gb+gfx", 0)]
+    (* the row made again under the new name is the card as it should be *)
+  ; fits "a row made again under its profile's new name needs nothing"
+      ~rows:[row ~profile:"MIG 1g.24gb" ~size:3 ~profile_id:47L 0]
+      ~catalogue:blackwell
+      (divided
+         [instance ~profile_id:47 ~profile_name:"MIG 1g.24gb+gfx" ~size:3 0]
+      )
+  ]
+
 let applying =
   Alcotest.
     [
-      test_case "the rows name each GPU instance" `Quick
+      test_case "a row of a renamed profile takes the new name" `Quick
+        a_row_of_a_renamed_profile_takes_the_new_name
+    ; test_case "the rows name each GPU instance" `Quick
         the_rows_name_each_gpu_instance
     ; test_case "reading the same division again keeps the rows" `Quick
         reading_the_same_division_again_keeps_the_rows
@@ -900,4 +986,4 @@ let applying =
         a_type_without_a_type_id_is_left_alone
     ]
 
-let test = planning @ restoring @ fitting @ applying
+let test = planning @ restoring @ fitting @ renaming @ applying

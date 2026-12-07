@@ -43,11 +43,16 @@ type manual_plan = {
         (** rows whose stored profile id (-1, unknown, included) differs from the
             non-negative id the read gives their partition, and that id; a
             negative id in a read lists none *)
+  ; renamed: (row * string) list
+        (** rows whose partition the read shows under another profile name,
+            for the same profile id, and that name *)
 }
 
 val plan_manual : rows:row list -> Gpu_partition_probe.t -> manual_plan
-(** A row and a partition are the same partition when their profiles and
-    placement starts are equal. Only a read that shows partitions creates
+(** A row and a partition are the same partition when their placement starts
+    are equal and so are their profile names or, when the row stores one and
+    the read gives one, their profile ids: a profile that the driver renamed
+    keeps its id. Only a read that shows partitions creates
     rows; the rows of a GPU that could not be read are not listed *)
 
 val shown_as :
@@ -88,9 +93,10 @@ val apply_manual :
     managed_by [manual] and the read's profile id (none of them under
     [~new_rows:`Withhold]), writes the new
     vendor ids of the [renumbered] rows, the profile ids of the [identified]
-    rows and, unless the plan is empty, logs one line naming what it created,
-    withheld, did not see, shows again (a state change to [present]),
-    renumbered and gave a profile id. The rows of a good read take the state
+    rows, the profile names of the [renamed] rows and, unless the plan is
+    empty, logs one line naming what it created, withheld, did not see, shows
+    again (a state change to [present]), renumbered, gave a profile id and
+    renamed. The rows of a good read take the state
     [present] if it shows them and [pending] if it does not, and a write
     happens only when the state changes; a row that is [destroying] keeps that
     state, and a GPU that could not be read keeps its rows' states *)

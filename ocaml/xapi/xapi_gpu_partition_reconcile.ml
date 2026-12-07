@@ -31,6 +31,7 @@ type manual_plan = {
   ; shown: row list
   ; renumbered: (row * int64) list
   ; identified: (row * int64) list
+  ; renamed: (row * string) list
 }
 
 let placement_of ((_, r) : row) : Geometry.placement =
@@ -45,9 +46,17 @@ let placement_of ((_, r) : row) : Geometry.placement =
 let overlap (a : Geometry.placement) (b : Geometry.placement) =
   a.start < b.start + b.size && b.start < a.start + a.size
 
-(* Not by the vendor's id, which making the partition again can change *)
+(* Not by the vendor's id, which making the partition again can change. By
+   the profile's name, or by its id when both the row and the read give one:
+   the create command takes the id, so a profile that the driver renamed is
+   made again under its new name, and that is still the row's partition *)
 let same_partition ((_, r) as row : row) (gi : Geometry.gpu_instance) =
-  String.equal r.Db_actions.gPU_partition_profile gi.profile_name
+  let same_id =
+    Int64.compare r.Db_actions.gPU_partition_profile_id 0L >= 0
+    && gi.profile_id >= 0
+    && Int64.equal r.gPU_partition_profile_id (Int64.of_int gi.profile_id)
+  in
+  (String.equal r.gPU_partition_profile gi.profile_name || same_id)
   && Int.equal (placement_of row).start gi.placement.start
 
 let shown_as row : Gpu_partition_probe.t -> Geometry.gpu_instance option =
@@ -94,6 +103,15 @@ let identified gpu_instances ((_, r) as row : row) =
   | None ->
       None
 
+(* A row whose partition the read shows under another profile name, which
+   the driver gave the row's profile id, takes that name *)
+let renamed gpu_instances ((_, r) as row : row) =
+  match List.find_opt (same_partition row) gpu_instances with
+  | Some gi when not (String.equal gi.profile_name r.gPU_partition_profile) ->
+      Some (row, gi.profile_name)
+  | Some _ | None ->
+      None
+
 (* A partition of a good read is a row already, or in the way of a row or of
    a partition planned before it, or a new row *)
 let visit ~rows (create, withheld) (gi : Geometry.gpu_instance) =
@@ -124,6 +142,7 @@ let plan_manual ~rows : Gpu_partition_probe.t -> manual_plan = function
       ; shown
       ; renumbered= List.filter_map (renumbered gpu_instances) rows
       ; identified= List.filter_map (identified gpu_instances) rows
+      ; renamed= List.filter_map (renamed gpu_instances) rows
       }
   | None_carved _ | Not_applicable ->
       {
@@ -133,6 +152,7 @@ let plan_manual ~rows : Gpu_partition_probe.t -> manual_plan = function
       ; shown= []
       ; renumbered= []
       ; identified= []
+      ; renamed= []
       }
   | Unreadable _ ->
       {
@@ -142,6 +162,7 @@ let plan_manual ~rows : Gpu_partition_probe.t -> manual_plan = function
       ; shown= []
       ; renumbered= []
       ; identified= []
+      ; renamed= []
       }
 
 type kept = {uuid: string; profile_id: int option; start: int}
@@ -327,6 +348,9 @@ let string_of_row ((_, r) as row : row) =
   Printf.sprintf "%s (%S at %d:%d)" r.Db_actions.gPU_partition_uuid
     r.gPU_partition_profile start size
 
+let string_of_renamed ((row : row), name) =
+  Printf.sprintf "%s, to %S" (string_of_row row) name
+
 let string_of_identified (((_, r) as row : row), id) =
   Printf.sprintf "%s, profile id %Ld to %Ld" (string_of_row row)
     r.gPU_partition_profile_id id
@@ -360,7 +384,7 @@ let unrecorded ~__context ~self read =
 
 let apply_manual ~new_rows ~__context ~self read =
   let rows = rows_of ~__context ~self in
-  let {create; withheld; unseen; shown; renumbered; identified} =
+  let {create; withheld; unseen; shown; renumbered; identified; renamed} =
     plan_manual ~rows read
   in
   let create = match new_rows with `Record -> create | `Withhold -> [] in
@@ -388,10 +412,17 @@ let apply_manual ~new_rows ~__context ~self read =
       Db.GPU_partition.set_profile_id ~__context ~self:partition ~value
     )
     identified ;
+  List.iter
+    (fun ((partition, _), value) ->
+      Db.GPU_partition.set_profile ~__context ~self:partition ~value
+    )
+    renamed ;
   let names f l = String.concat "; " (List.map f l) in
   let something_to_say =
-    match (create, withheld, unseen, shown_again, renumbered, identified) with
-    | [], [], [], [], [], [] ->
+    match
+      (create, withheld, unseen, shown_again, renumbered, identified, renamed)
+    with
+    | [], [], [], [], [], [], [] ->
         false
     | _ ->
         true
@@ -400,7 +431,8 @@ let apply_manual ~new_rows ~__context ~self read =
     D.info
       "%s: GPU %s: recorded [%s]; withheld, as a row is in their way: [%s]; \
        rows the read did not show: [%s]; rows the read shows again: [%s]; rows \
-       the vendor renumbered: [%s]; rows given a profile id: [%s]"
+       the vendor renumbered: [%s]; rows given a profile id: [%s]; rows whose \
+       profile the driver renamed: [%s]"
       __FUNCTION__
       (Db.PGPU.get_uuid ~__context ~self)
       (names string_of_instance create)
@@ -409,6 +441,7 @@ let apply_manual ~new_rows ~__context ~self read =
       (names string_of_row shown_again)
       (names string_of_renumbered renumbered)
       (names string_of_identified identified)
+      (names string_of_renamed renamed)
 
 let string_of_unfit = function
   | Place_taken gi ->
