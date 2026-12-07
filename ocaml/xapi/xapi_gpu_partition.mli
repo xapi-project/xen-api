@@ -369,13 +369,27 @@ val assert_profile_offered :
 val start_extra_args :
      __context:Context.t
   -> scheduled:API.ref_GPU_partition
+  -> resident:API.ref_GPU_partition
   -> extra_args:string
   -> string
-(** The arguments that a start hands to xenopsd for a VGPU whose [extra_args]
-    are given and whose scheduled partition is [scheduled]: [extra_args] when
-    [scheduled] is null, else [extra_args] with the partition's GPU-instance
-    id, never stored in the VGPU. Refuses with VALUE_NOT_SUPPORTED an
-    [extra_args] that holds an id of its own *)
+(** The arguments handed to xenopsd for a VGPU whose [extra_args] are given
+    and whose partitions are [scheduled] and [resident]: [extra_args] with the
+    GPU-instance id of the partition it is booked on, which is never stored in
+    the VGPU. That is [scheduled] when it is not null: a start, a resume, or a
+    move the destination's vGPU is built for. Else [resident], so that the
+    stored config of a running VM keeps the id its vGPU runs on. [extra_args]
+    as they are when both are null, or [resident] no longer exists.
+
+    A [scheduled] partition must be [present], or the start is refused with
+    GPU_PARTITION_REQUEST_REFUSED; a [resident] one is not checked, as the
+    VGPU already runs on it and a refresh of the VM's config must not fail.
+    Refuses with VALUE_NOT_SUPPORTED an [extra_args] that holds an id of its
+    own when a partition is pinned. *)
+
+val start_extra_args_of_record :
+  __context:Context.t -> Db_actions.vGPU_t -> string
+(** {!start_extra_args} for a VGPU's record: its partition references and its
+    [extra_args], read here so that no other module reads the references *)
 
 val assert_placement :
      card:[`PGPU] Ref.t

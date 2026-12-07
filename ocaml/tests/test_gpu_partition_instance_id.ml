@@ -39,8 +39,8 @@ let choosing row ~__context:_ ~self:_ = Some row
 let scheduled_partition ~__context ~self =
   Db.VGPU.get_scheduled_to_be_resident_on_partition ~__context ~self
 
-let start_args ~__context ~scheduled extra_args =
-  P.start_extra_args ~__context ~scheduled ~extra_args
+let start_args ~__context ?(resident = Ref.null) ~scheduled extra_args =
+  P.start_extra_args ~__context ~scheduled ~resident ~extra_args
 
 (* Fault: the argument names the row's start or its object, not the vendor's
    id of the instance *)
@@ -116,6 +116,44 @@ let test_a_start_on_a_row_no_longer_present_is_refused () =
       Alcotest.(check string)
         "the reason" P.Create_reason.partition_not_present reason
 
+(* Fault: the id is read from the scheduled partition only, so the stored
+   config of a running VM loses it at the first refresh after its booking is
+   confirmed, and a reboot inside xenopsd starts the vGPU unpinned *)
+let test_a_running_vgpu_keeps_its_instance_id () =
+  let __context = Test_common.make_test_database () in
+  let _, row = card_with_row ~__context 3L in
+  Alcotest.(check string)
+    "the resident partition's id" "other=1,mig-gpu-instance-id=3"
+    (start_args ~__context ~resident:row ~scheduled:Ref.null "other=1")
+
+(* Fault: a refresh of a running VM's config fails because a read has marked
+   the partition it runs on pending *)
+let test_a_running_vgpu_on_a_row_no_longer_present_is_not_refused () =
+  let __context = Test_common.make_test_database () in
+  let _, row = card_with_row ~__context ~state:`pending 3L in
+  Alcotest.(check string)
+    "the id it runs on" "mig-gpu-instance-id=3"
+    (start_args ~__context ~resident:row ~scheduled:Ref.null "")
+
+(* Fault: the resident partition wins over the booking, so the destination of
+   a move is built with the instance id of the source *)
+let test_the_booking_wins_over_the_resident_partition () =
+  let __context = Test_common.make_test_database () in
+  let _, source = card_with_row ~__context 3L in
+  let _, destination = card_with_row ~__context 5L in
+  Alcotest.(check string)
+    "the booked partition's id" "mig-gpu-instance-id=5"
+    (start_args ~__context ~resident:source ~scheduled:destination "")
+
+(* Fault: a resident partition that is gone raises, or pins a stale id *)
+let test_a_resident_partition_that_is_gone_pins_nothing () =
+  let __context = Test_common.make_test_database () in
+  let _, row = card_with_row ~__context 3L in
+  Db.GPU_partition.destroy ~__context ~self:row ;
+  Alcotest.(check string)
+    "the arguments are unchanged" "other=1"
+    (start_args ~__context ~resident:row ~scheduled:Ref.null "other=1")
+
 let test =
   [
     ( "a start on a present row passes its GPU-instance id"
@@ -141,5 +179,21 @@ let test =
   ; ( "a start on a row that is no longer present is refused"
     , `Quick
     , test_a_start_on_a_row_no_longer_present_is_refused
+    )
+  ; ( "a running vGPU keeps its GPU-instance id"
+    , `Quick
+    , test_a_running_vgpu_keeps_its_instance_id
+    )
+  ; ( "a running vGPU on a row no longer present is not refused"
+    , `Quick
+    , test_a_running_vgpu_on_a_row_no_longer_present_is_not_refused
+    )
+  ; ( "the booking wins over the resident partition"
+    , `Quick
+    , test_the_booking_wins_over_the_resident_partition
+    )
+  ; ( "a resident partition that is gone pins nothing"
+    , `Quick
+    , test_a_resident_partition_that_is_gone_pins_nothing
     )
   ]
