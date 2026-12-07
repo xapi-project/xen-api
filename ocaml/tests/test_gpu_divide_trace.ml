@@ -228,6 +228,22 @@ let test_owed_without_steps () =
   check_attribute parent "xs.gpu.divide.owed" (Some "occupied") ;
   check_attribute parent "error" None
 
+(* A GPU whose row cannot be read is named by its reference, and its divide
+   runs as it would with tracing off *)
+let test_gpu_without_row () =
+  with_tracing @@ fun () ->
+  let __context = Test_common.make_test_database () in
+  let pgpu = Ref.make () in
+  ignore (Tracing.Spans.since ()) ;
+  let answer =
+    T.with_divide ~__context ~host:(Ref.make ()) ~pgpu (both C.Done)
+  in
+  Alcotest.(check bool) "the answer passes through" true (answer = C.Done) ;
+  check_attribute
+    (one T.span_name (finished ()))
+    "xs.pgpu.uuid"
+    (Some (Ref.string_of pgpu))
+
 let test_tracing_off () =
   ignore (Tracing.Spans.since ()) ;
   let ran = ref [] in
@@ -356,6 +372,7 @@ let () =
           ; ("a refused mode step", test_mode_refused)
           ; ("a raised failure", test_exception)
           ; ("owed with no step", test_owed_without_steps)
+          ; ("a GPU without a row", test_gpu_without_row)
           ; ("tracing off", test_tracing_off)
           ; ("the budget reads the exported spans", test_budget_reads_export)
           ]

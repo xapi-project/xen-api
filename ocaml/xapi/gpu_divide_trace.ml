@@ -80,7 +80,7 @@ let within span ~judge f =
           finish ~attributes span
       | Failed (error_type, exn, attributes) ->
           finish
-            ~error:(exn, Printexc.get_callstack 0)
+            ~error:(exn, Printexc.get_callstack 20)
             ~attributes:(("error.type", error_type) :: attributes)
             span
       ) ;
@@ -152,6 +152,20 @@ let failure_type = function
 
 let untraced = {mode_on= Fun.id; create_instances= Fun.id}
 
+(* The GPU's uuid for its span. A GPU whose row cannot be read is named by
+   its reference: the span must not change what the converge does, and the
+   converge answers for a missing row itself *)
+let uuid_of ~__context pgpu =
+  match Db.PGPU.get_uuid ~__context ~self:pgpu with
+  | uuid ->
+      uuid
+  | exception ((Out_of_memory | Stack_overflow | Sys.Break) as fatal) ->
+      raise fatal
+  | exception e ->
+      D.debug "%s: GPU %s: no uuid for its span: %s" __FUNCTION__
+        (Ref.string_of pgpu) (Printexc.to_string e) ;
+      Ref.string_of pgpu
+
 let with_divide ~__context ~host ~pgpu converge =
   if not (Tracing.get_observe ()) then
     converge untraced
@@ -159,7 +173,7 @@ let with_divide ~__context ~host ~pgpu converge =
     let parent =
       start
         ~parent:(Context.tracing_of __context)
-        ~attributes:[("xs.pgpu.uuid", Db.PGPU.get_uuid ~__context ~self:pgpu)]
+        ~attributes:[("xs.pgpu.uuid", uuid_of ~__context pgpu)]
         span_name
     in
     let steps = ref 0 in
