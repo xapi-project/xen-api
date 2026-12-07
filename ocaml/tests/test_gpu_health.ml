@@ -482,7 +482,8 @@ let never_stuck =
          )
       )
       (one Healthy Listed)
-  ; case "with the stock manifest no type uses a profile, so none is wedged"
+  ; case
+      "with the stock manifest no type uses a profile, so the card is unknown"
       ~holdings:(unused [3; 4; 5; 6])
       (written
          (divided ~type_map:stock_type_map
@@ -490,12 +491,27 @@ let never_stuck =
             four
          )
       )
-      (per_instance Healthy
-         (List.map (fun gi -> (gi, (Healthy, Hosts_no_type))) [3; 4; 5; 6])
+      (per_instance Unknown
+         (List.map (fun gi -> (gi, (Unknown, Hosts_no_type))) [3; 4; 5; 6])
       )
-  ; case "a GPU instance of a profile no type uses is not wedged"
+  ; case "a GPU instance of a profile no type uses is unknown, never healthy"
       ~holdings:(unused [3]) (dead ~profile:14 ())
-      (one Healthy Hosts_no_type)
+      (one Unknown Hosts_no_type)
+  ; case
+      "a GPU instance no type uses beside healthy ones leaves the card unknown"
+      ~holdings:(unused [3; 4])
+      (written
+         (divided
+            ~creatable:
+              (creatable_section
+                 [listing ~gi_id:3 []; listing ~gi_id:4 one_slice_types]
+              )
+            [gpu_instance ~profile:14 3; gpu_instance 4]
+         )
+      )
+      (per_instance Unknown
+         [(3, (Unknown, Hosts_no_type)); (4, (Healthy, Listed))]
+      )
   ; case "an empty list with the type map not read is unknown"
       ~holdings:(unused [3]) (dead ~type_map:[] ())
       (one Unknown Type_map_not_read)

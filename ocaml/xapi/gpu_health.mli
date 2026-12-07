@@ -91,10 +91,12 @@ type cause =
   | Not_one_session
       (** it lists none, and the backend that read the card did not read it
           in one library session *)
+  | Hosts_no_type
+      (** it lists none, and no vGPU type of the reply uses its profile, as
+          with a manifest that has no type for it: whether it can host
+          anything is not known, so it is never [Healthy] *)
   | Listed  (** it lists vGPU types it can create *)
   | Full  (** it lists none, and the card shows a vGPU on it *)
-  | Hosts_no_type
-      (** it lists none, and no vGPU type of the reply uses its profile *)
   | Nothing_creatable
       (** it lists none while it has a compute instance, some vGPU type uses
           its profile, and neither the card nor xapi shows anything on it *)

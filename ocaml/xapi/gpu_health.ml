@@ -41,9 +41,9 @@ type cause =
   | Not_on_record
   | Arriving
   | Not_one_session
+  | Hosts_no_type
   | Listed
   | Full
-  | Hosts_no_type
   | Nothing_creatable
 
 let string_of_cause = function
@@ -221,7 +221,7 @@ let nothing_listed report (gi : Wire.Geometry.gpu_instance) =
       | _ :: _, (None | Some []), _ ->
           (Unknown, Type_map_not_read)
       | _ :: _, Some (_ :: _), _ when not used_by_a_type ->
-          (Healthy, Hosts_no_type)
+          (Unknown, Hosts_no_type)
       | _ :: _, Some (_ :: _), None ->
           (Unknown, Vgpu_map_not_read)
       | _ :: _, Some (_ :: _), Some vgpus
