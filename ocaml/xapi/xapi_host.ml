@@ -3836,36 +3836,14 @@ let apply_within ~request ~__context ~timeout =
 
 let apply_gpu_partitioning_within = apply_within ~request:request_evaluation
 
-(* Xapi's start step. With its switch on, every card owes a run of its stored
-   request, so that a GPU whose partitions a reboot lost has its kept rows made
-   again; a card that has them already needs no step. With it off, only a
-   request owed already runs, unless the host was not active before this
-   start: then it has not applied the pool's switch-on, whose call it may have
-   missed while it was down, and every card owes its request as that call
-   would have made it *)
+(* Xapi's start step: every card owes a run of its stored request, so that a
+   GPU whose partitions a reboot lost has its kept rows made again, and a card
+   that has them needs no step. It follows the host's GPU partitioning: the
+   evaluation converges cards only when partitioning is wanted on the host, and
+   otherwise keeps the request until it is *)
 let sync_gpu_partitioning ~__context =
-  let self = Helpers.get_localhost ~__context in
-  let request =
-    if !Xapi_globs.gpu_partition_rebuild_at_start then
-      request_every_card
-    else
-      match Db.Host.get_gpu_partitioning_status ~__context ~self with
-      | `active ->
-          info
-            "%s: gpu_partition_rebuild_at_start is off: the GPUs' kept \
-             partitions are not made again at this start"
-            __FUNCTION__ ;
-          request_evaluation
-      | (`inactive | `entering | `leaving | `not_reported) as status ->
-          info
-            "%s: gpu_partition_rebuild_at_start is off, but the host was %s \
-             before this start: every GPU owes its stored request"
-            __FUNCTION__
-            (API.host_gpu_partitioning_status_to_string status) ;
-          request_every_card
-  in
   let (_ : gpu_partitioning_outcome) =
-    apply_within ~request ~__context ~timeout:None
+    apply_within ~request:request_every_card ~__context ~timeout:None
   in
   ()
 

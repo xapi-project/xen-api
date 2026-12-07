@@ -529,11 +529,9 @@ val sync_gpu_partitioning : __context:Context.t -> unit
 (** Computes this host's GPU partitioning status and reason and writes both;
     on a host where partitioning is not wanted it first releases the GPU lock,
     which can wait tens of seconds for the lock's holders and for xenopsd.
-    With [Xapi_globs.gpu_partition_rebuild_at_start] on, every GPU bound to the
-    nvidia driver owes a run of its stored request, which makes its kept
-    partitions again after a reboot; off, only a request already owed runs,
-    unless the host's stored status was not [`active] before this start, as
-    after a pool switch-on that it missed *)
+    Every GPU bound to the nvidia driver owes a run of its stored request,
+    which makes its kept partitions again after a reboot; the run waits while
+    GPU partitioning is not wanted on the host *)
 
 val apply_gpu_partitioning : __context:Context.t -> host:API.ref_host -> unit
 (** The coordinator's call to each host after the pool's setting is stored *)

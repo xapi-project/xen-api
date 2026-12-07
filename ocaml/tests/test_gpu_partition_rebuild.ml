@@ -134,8 +134,8 @@ let read card ~__context ~host ~read_card:_ =
       reply card
   )
 
-(* The evaluation that xapi's start asks for: [rebuild] is what
-   [Xapi_host.sync_gpu_partitioning] makes of its switch, which Test_host
+(* The evaluation that xapi's start asks for: [rebuild] is the request for
+   every card that [Xapi_host.sync_gpu_partitioning] makes, which Test_host
    checks *)
 let start ~__context ?(rebuild = true) ?(retry = ignore) ?before card =
   Atomic.set Xapi_host.every_card_requested rebuild ;
@@ -378,17 +378,33 @@ let a_card_with_a_vm_running_is_not_restored_but_owed () =
     "the request is still owed" true
     (Int64.compare (applied f) (requested f) < 0)
 
-(* Fault: the switch is ignored, or the start's read writes the request as
-   applied: the rows are made again although the rebuild is off *)
-let with_the_rebuild_off_a_reboot_leaves_the_rows_pending () =
+let set_pool_partitioning f value =
+  Db.Pool.set_gpu_partitioning ~__context:f.context
+    ~self:(Helpers.get_pool ~__context:f.context)
+    ~value
+
+(* Faults: the start's rebuild runs while GPU partitioning is off for the pool,
+   or the start's request is lost then, so that the rows are not made again
+   once it is switched on *)
+let the_rebuild_follows_the_pools_gpu_partitioning () =
   let f = setup () in
   reboot f ;
-  start ~__context:f.context ~rebuild:false f.card ;
-  Alcotest.check strings "no step" [] f.card.steps ;
-  Alcotest.check strings "rows pending" ["pending"; "pending"] (states f) ;
-  Alcotest.check strings "the rows kept" both_kept (kept f) ;
-  Alcotest.(check string) "the mode" "disabled" (mode f) ;
-  Alcotest.(check string) "admission" "refused" (admission f)
+  set_pool_partitioning f `disabled ;
+  start ~__context:f.context f.card ;
+  Alcotest.check strings "off: no step" [] f.card.steps ;
+  Alcotest.check strings "off: the rows kept" both_kept (kept f) ;
+  Alcotest.(check string) "off: admission" "refused" (admission f) ;
+  Alcotest.(check bool)
+    "off: the start's request is kept" true
+    (Atomic.get Xapi_host.every_card_requested) ;
+  set_pool_partitioning f `enabled ;
+  (* the evaluation that the switch-on asks for, with the kept request *)
+  start ~__context:f.context f.card ;
+  Alcotest.check strings "on: the steps"
+    ["vf enable"; "mode on"; "create 47:0,47:1"]
+    f.card.steps ;
+  Alcotest.check strings "on: rows present" ["present"; "present"] (states f) ;
+  Alcotest.(check string) "on: admission" "room for 2" (admission f)
 
 (* Faults: a failed rebuild writes the request as applied, or the read after
    it shows the rows present, or the admission counts the GPU's partitions by
@@ -503,9 +519,9 @@ let test =
     , `Quick
     , a_card_with_a_vm_running_is_not_restored_but_owed
     )
-  ; ( "with the rebuild off, a reboot leaves the rows pending"
+  ; ( "the rebuild follows the pool's GPU partitioning"
     , `Quick
-    , with_the_rebuild_off_a_reboot_leaves_the_rows_pending
+    , the_rebuild_follows_the_pools_gpu_partitioning
     )
   ; ( "a refused rebuild leaves the GPU without room"
     , `Quick
