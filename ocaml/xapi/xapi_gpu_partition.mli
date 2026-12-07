@@ -455,3 +455,99 @@ val clear_destroyed_refs : __context:Context.t -> unit
 
     Run by the database garbage collector, which holds the database lock, so
     this takes no other lock. *)
+
+val choose_reserved : chooser
+(** Picks the partition the VGPU has reserved, so that [Confirm] promotes the
+    reservation it was given rather than choosing again. Picks nothing when
+    nothing is reserved, which is every VGPU until a placement policy makes
+    reservations, so with it [Confirm] is as inert as with {!choose_none}. *)
+
+(** {2 Moving a booking to another host}
+
+    A migration has no transition of its own: the outcome table describes
+    writes on one VGPU's two references, and a move spans two hosts. It is
+    [Reserve] on the destination, then [Confirm] once the VM is running there.
+    Between the two the VGPU holds both partitions, so neither can be given
+    away; [Confirm] then moves the resident reference to the destination,
+    which releases the source, since occupancy is read from the references. A
+    move abandoned before [Confirm] runs [Abort], which drops the reservation
+    and leaves the source held. *)
+
+(** Where a destination partition comes from. Kept apart from {!chooser}'s
+    [option] so that "no policy was asked" and "the policy found nothing" are
+    different values: only the second may refuse a move. *)
+type placement =
+  | Unplaced
+      (** no placement policy: [Reserve] runs with {!choose_none}, binding
+          nothing, and the move goes ahead exactly as without partitions *)
+  | Placed_by of chooser  (** a policy picks the destination partition *)
+
+(** What {!reserve_nolock} did. *)
+type reservation =
+  | Not_placed  (** {!Unplaced}: nothing was asked, nothing was bound *)
+  | No_partition_needed
+      (** the VGPU's type runs on no partition, so the policy was not asked
+          and nothing was bound *)
+  | Reserved of API.ref_GPU_partition
+      (** the scheduled reference now names this partition *)
+  | No_free_partition
+      (** the policy picked nothing, or picked a partition that could not be
+          bound. Nothing was written; the caller must refuse the move before
+          anything is released *)
+
+val string_of_reservation : reservation -> string
+
+val reserve_nolock :
+  __context:Context.t -> self:API.ref_VGPU -> placement -> reservation
+(** [reserve_nolock ~__context ~self placement] runs [Reserve] for [self] on
+    the card it holds at the card level as [scheduled_to_be_resident_on],
+    taking no lock, like {!apply_nolock}. It never touches the resident
+    reference, so a VGPU being moved keeps its source partition whatever this
+    returns.
+
+    A policy is asked only for a VGPU whose type takes a share of a partition
+    ([VGPU_type.partition_slices] above zero); any other VGPU of the same VM
+    is [No_partition_needed]. [Reserved] means the pick was written: a pick
+    dropped because it is not on the reserved card is [No_free_partition],
+    even when the reference already named it. *)
+
+val confirm_nolock :
+  __context:Context.t -> self:API.ref_VGPU -> pgpu:API.ref_PGPU -> unit
+(** [confirm_nolock ~__context ~self ~pgpu] records that [self] runs on [pgpu]:
+    [resident_on] becomes [pgpu], [scheduled_to_be_resident_on] is cleared, and
+    [Confirm] promotes the partition reserved, through {!choose_reserved}. The
+    body of [VGPU.atomic_set_resident_on], taking no lock. Running it again
+    changes nothing, as nothing is then scheduled. *)
+
+(** {2 A move that fails after the domain has moved} *)
+
+(** Confirms one VGPU's reservation on [pgpu]. *)
+type settle =
+  __context:Context.t -> self:API.ref_VGPU -> pgpu:API.ref_PGPU -> unit
+
+val settle_through_master : settle
+(** Calls [VGPU.atomic_set_resident_on] on the pool master, which runs
+    {!confirm_nolock} under the global lock. *)
+
+val with_booking_settled_if_moved :
+     ?settle:settle
+  -> __context:Context.t
+  -> vm:API.ref_VM
+  -> (mark_moved:(unit -> unit) -> 'a)
+  -> 'a
+(** Run a migration on its source host. [f] calls [mark_moved] once the
+    domain has moved. If [f] then raises, every VGPU of [vm] holding a partition
+    reservation has it confirmed on the destination through [settle] (default
+    {!settle_through_master}) before the exception is re-raised, so the
+    master's cleanup, which runs after, finds nothing left to abort. A VGPU
+    holding no partition reservation is not touched, so with no placement
+    policy this does nothing. A failing [settle] is logged and the original
+    exception is raised.
+
+    Not covered: a cross-pool migration, whose reservation is in the other
+    pool's database and is left to that pool's cleanup, so here this finds
+    nothing to settle; a failure the source never sees, such as the master
+    losing the source mid-call; or [settle] itself failing. Then Abort and the
+    destination's Confirm can still run in either order, and if Abort runs
+    first the resident reference stays on the source partition while the
+    domain runs on the destination. *)

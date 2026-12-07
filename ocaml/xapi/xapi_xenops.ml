@@ -1494,6 +1494,90 @@ let create_metadata ~__context ~self =
 
 let id_of_vm ~__context ~self = Db.VM.get_uuid ~__context ~self
 
+(* The SR-IOV function of a vGPU cannot change while its domain exists: a
+   migrated domain gets the destination's function from the remapped
+   metadata the receiving xenopsd imports, not from xapi. But reserving a
+   migration destination writes the destination's function into VGPU.PCI
+   while the domain still runs here, and create_metadata reads VGPU.PCI. So
+   when refreshing the metadata of a domain xenopsd already knows, for each
+   vGPU whose pushed function differs from the stored one, keep the stored
+   function and physical function and move the PCI entry for the pushed
+   function back to the stored one, rather than pushing another host's
+   devices into the domain's stored config; that stored function is also
+   what a failed migration restores VGPU.PCI from. A vGPU without a
+   function, and other PCI devices, are pushed as they are. *)
+let keep_running_vfs ~(stored : Vgpu.t list) (md : Metadata.t) =
+  let kept (vgpu : Vgpu.t) =
+    match
+      List.find_opt
+        (fun (s : Vgpu.t) -> snd s.Vgpu.id = snd vgpu.Vgpu.id)
+        stored
+    with
+    | Some ({Vgpu.virtual_pci_address= Some vf; _} as s)
+      when vgpu.Vgpu.virtual_pci_address <> Some vf ->
+        Some (vf, s.Vgpu.physical_pci_address)
+    | _ ->
+        None
+  in
+  let swaps =
+    List.filter_map
+      (fun (vgpu : Vgpu.t) ->
+        match (vgpu.Vgpu.virtual_pci_address, kept vgpu) with
+        | Some pushed, Some (vf, pf) ->
+            Some (snd vgpu.Vgpu.id, pushed, (vf, pf))
+        | None, _ | _, None ->
+            None
+      )
+      md.Metadata.vgpus
+  in
+  if swaps = [] then
+    md
+  else
+    let vgpus =
+      List.map
+        (fun (vgpu : Vgpu.t) ->
+          match List.find_opt (fun (d, _, _) -> d = snd vgpu.Vgpu.id) swaps with
+          | Some (_, _, (vf, pf)) ->
+              {
+                vgpu with
+                Vgpu.virtual_pci_address= Some vf
+              ; physical_pci_address= pf
+              }
+          | None ->
+              vgpu
+        )
+        md.Metadata.vgpus
+    in
+    (* Each swap moves one PCI entry: the vGPU's function comes first in
+       pcis_of_vm, so an unrelated device at the same address is left. *)
+    let pcis, _ =
+      List.fold_left
+        (fun (acc, pending) (pci : Pci.t) ->
+          match
+            List.partition
+              (fun (_, pushed, _) -> pushed = pci.Pci.address)
+              pending
+          with
+          | (_, _, (({Pci.domain; bus; dev; fn} as kept), _)) :: _, rest ->
+              ( {
+                  pci with
+                  Pci.address= kept
+                ; id=
+                    ( fst pci.Pci.id
+                    , Printf.sprintf "%04x:%02x:%02x.%01x" domain bus dev fn
+                    )
+                }
+                :: acc
+              , rest
+              )
+          | [], _ ->
+              (pci :: acc, pending)
+        )
+        ([], swaps) md.Metadata.pcis
+    in
+    let pcis = List.rev pcis in
+    {md with Metadata.vgpus; pcis}
+
 let vm_of_id ~__context uuid = Db.VM.get_by_uuid ~__context ~uuid
 
 let vm_exists_in_xenopsd queue_name dbg id =
@@ -1815,11 +1899,25 @@ module Xenopsd_metadata = struct
     with_lock metadata_m (fun () ->
         let dbg = Context.string_of_task_and_tracing __context in
         if vm_exists_in_xenopsd queue_name dbg id then
-          let txt =
-            create_metadata ~__context ~self
-            |> rpc_of Metadata.t
-            |> Jsonrpc.to_string
+          let md = create_metadata ~__context ~self in
+          let md =
+            if
+              List.for_all
+                (fun v -> v.Vgpu.virtual_pci_address = None)
+                md.Metadata.vgpus
+            then
+              md
+            else
+              try
+                let module Client = (val make_client queue_name : XENOPS) in
+                let stored = Client.VGPU.list dbg id |> List.map fst in
+                keep_running_vfs ~stored md
+              with e ->
+                warn "VM %s: could not read its stored vGPUs: %s" id
+                  (Printexc.to_string e) ;
+                md
           in
+          let txt = md |> rpc_of Metadata.t |> Jsonrpc.to_string in
           if Xapi_cache.update_if_changed id txt then (
             debug "VM %s metadata has changed: updating xenopsd" id ;
             info "xenops: VM.import_metadata %s" txt ;
