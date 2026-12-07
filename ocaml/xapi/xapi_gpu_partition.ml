@@ -492,6 +492,9 @@ let assert_partitioning_active ~__context ~host =
       ]
 
 let destroy ~__context ~self ~read ~write ~hold ~card_occupied =
+  (* the row is read now, before the call can delete it *)
+  let subject = Xapi_gpu_audit.of_partition ~__context self in
+  Xapi_gpu_audit.with_span ~__context Partition_destroy subject @@ fun () ->
   Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled ~__context ;
   match locate ~__context self with
   | None ->
@@ -869,6 +872,14 @@ let create_under_hold ~held ~__context ~card ~host ~profile ~requested ~read
 
 let create ~__context ~pGPU:card ~profile ~placement_start ~read ~hold ~run
     ~resolves_enabled =
+  let subject =
+    Xapi_gpu_audit.of_create ~__context ~card ~profile ~placement_start
+  in
+  let result row =
+    Xapi_gpu_audit.(attributes_of_subject (of_partition ~__context row))
+  in
+  Xapi_gpu_audit.with_span ~__context Partition_create subject ~result
+  @@ fun () ->
   let host = Db.PGPU.get_host ~__context ~self:card in
   let requested =
     if Int64.compare placement_start 0L < 0 then
