@@ -181,6 +181,72 @@ let test_a_running_vgpus_refresh_replaces_an_administrators_id () =
        "mig-gpu-instance-id=6,other=1"
     )
 
+(* --- the metadata pushed while a VM moves to another pool --- *)
+
+module Md = Xapi_xenops.Xenopsd_metadata
+
+exception Move_failed
+
+(* A running VM with an NVIDIA vGPU on the partition of GPU instance 3 *)
+let vm_on_partition ~__context =
+  let pgpu, row = card_with_row ~__context 3L in
+  let pci = Test_common.make_pci ~__context () in
+  Db.PGPU.set_PCI ~__context ~self:pgpu ~value:pci ;
+  let vgpu_type =
+    Test_common.make_vgpu_type ~__context ~implementation:`nvidia ()
+  in
+  let vm = Test_common.make_vm ~__context () in
+  Db.VM.set_power_state ~__context ~self:vm ~value:`Running ;
+  let _ =
+    Test_common.make_vgpu ~__context ~vM:vm ~_type:vgpu_type ~resident_on:pgpu
+      ~resident_on_partition:row ()
+  in
+  vm
+
+let pushed_args ~__context vm =
+  (Md.metadata_to_push ~__context ~self:vm).Xenops_interface.Metadata.vgpus
+  |> List.map (fun v ->
+      match v.Xenops_interface.Vgpu.implementation with
+      | Xenops_interface.Vgpu.Nvidia n ->
+          n.Xenops_interface.Vgpu.extra_args
+      | _ ->
+          Alcotest.fail "the vGPU is not an NVIDIA one"
+  )
+
+(* Fault: only the refresh before the move leaves the id out, so a push on an
+   event on the VM during the move, which uses the default, pins the source's
+   instance into the metadata the other pool receives *)
+let test_no_push_pins_a_vgpu_while_its_vm_moves_to_another_pool () =
+  let __context = Test_common.make_test_database () in
+  let vm = vm_on_partition ~__context in
+  let other = vm_on_partition ~__context in
+  let pinned = ["mig-gpu-instance-id=3"] in
+  Alcotest.(check (list string)) "before" pinned (pushed_args ~__context vm) ;
+  Md.while_moving_to_another_pool ~__context ~self:vm (fun () ->
+      Alcotest.(check (list string))
+        "during the move" [""]
+        (pushed_args ~__context vm) ;
+      Alcotest.(check (list string))
+        "another VM" pinned
+        (pushed_args ~__context other)
+  ) ;
+  Alcotest.(check (list string)) "after" pinned (pushed_args ~__context vm)
+
+(* Fault: the mark outlives a move that fails, so the VM, still running here,
+   is never pinned again and a reboot inside xenopsd starts it unpinned *)
+let test_a_failed_move_to_another_pool_pins_again () =
+  let __context = Test_common.make_test_database () in
+  let vm = vm_on_partition ~__context in
+  ( try
+      Md.while_moving_to_another_pool ~__context ~self:vm (fun () ->
+          raise Move_failed
+      )
+    with Move_failed -> ()
+  ) ;
+  Alcotest.(check (list string))
+    "pinned again" ["mig-gpu-instance-id=3"]
+    (pushed_args ~__context vm)
+
 let test =
   [
     ( "a start on a present row passes its GPU-instance id"
@@ -230,5 +296,13 @@ let test =
   ; ( "a running vGPU's refresh replaces an administrator's id"
     , `Quick
     , test_a_running_vgpus_refresh_replaces_an_administrators_id
+    )
+  ; ( "no push pins a vGPU while its VM moves to another pool"
+    , `Quick
+    , test_no_push_pins_a_vgpu_while_its_vm_moves_to_another_pool
+    )
+  ; ( "a failed move to another pool pins again"
+    , `Quick
+    , test_a_failed_move_to_another_pool_pins_again
     )
   ]
