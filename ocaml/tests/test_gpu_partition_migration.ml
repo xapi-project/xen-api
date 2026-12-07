@@ -39,15 +39,23 @@ type side = {
   ; partition: API.ref_GPU_partition
 }
 
+(* The GPU-instance profile of every partition below and of the type that
+   takes a share of one: a partition is booked only for a type it serves *)
+let side_profile_id = 47L
+
 let make_side ~__context () =
   let host = Test_common.make_host ~__context () in
   let pgpu = Test_common.make_pgpu ~__context ~host () in
-  let partition = Test_common.make_gpu_partition ~__context ~pGPU:pgpu () in
+  let partition =
+    Test_common.make_gpu_partition ~__context ~pGPU:pgpu
+      ~profile_id:side_profile_id ()
+  in
   {host; pgpu; partition}
 
 (* A type that takes a share of a partition, and one that takes none. *)
 let partition_type ~__context =
-  Test_common.make_vgpu_type ~__context ~partition_slices:1L ()
+  Test_common.make_vgpu_type ~__context ~partition_slices:1L
+    ~partition_profile_id:side_profile_id ()
 
 let time_sliced_type ~__context = Test_common.make_vgpu_type ~__context ()
 
@@ -172,6 +180,51 @@ let test_unbindable_pick_refuses () =
     P.No_free_partition r ;
   check_holds ~__context "the source is still held" a self ;
   check_free ~__context "the stray pick is not held" elsewhere
+
+(* A pick that is not a present row serving the VGPU's type is no placement:
+   it is refused as No_free_partition, never raised, and nothing is written.
+   Fault: the check is left out (the partition is booked), or the pending
+   row's refusal from the presence check escapes as an exception *)
+let test_a_pick_that_cannot_be_booked_refuses () =
+  let refuses msg spoil =
+    let __context = Test_common.make_test_database () in
+    let a, b, self = make_pool ~__context in
+    spoil ~__context b.partition ;
+    let r =
+      try reserve ~__context ~self ~dest:b (picks b.partition)
+      with e -> Alcotest.failf "%s: raised %s" msg (Printexc.to_string e)
+    in
+    Alcotest.check reservation_t msg P.No_free_partition r ;
+    Alcotest.(check (ref_t ()))
+      (msg ^ ": nothing is scheduled")
+      Ref.null
+      (snd (refs_of ~__context ~self)) ;
+    check_holds ~__context (msg ^ ": the source is still held") a self
+  in
+  refuses "a pending partition" (fun ~__context self ->
+      Db.GPU_partition.set_state ~__context ~self ~value:`pending
+  ) ;
+  refuses "a partition being destroyed" (fun ~__context self ->
+      Db.GPU_partition.set_state ~__context ~self ~value:`destroying
+  ) ;
+  refuses "a partition of another profile" (fun ~__context self ->
+      Db.GPU_partition.set_profile_id ~__context ~self ~value:35L
+  ) ;
+  refuses "a partition whose profile is not known" (fun ~__context self ->
+      Db.GPU_partition.set_profile_id ~__context ~self ~value:(-1L)
+  ) ;
+  refuses "a partition that is gone" (fun ~__context self ->
+      Db.GPU_partition.destroy ~__context ~self
+  ) ;
+  (* and a type whose profile is not known is served by no partition *)
+  let __context = Test_common.make_test_database () in
+  let _, b, self = make_pool ~__context in
+  Db.VGPU_type.set_partition_profile_id ~__context
+    ~self:(Db.VGPU.get_type ~__context ~self)
+    ~value:(-1L) ;
+  Alcotest.check reservation_t "a type whose profile is not known"
+    P.No_free_partition
+    (reserve ~__context ~self ~dest:b (picks b.partition))
 
 (* -- no placement policy: today's behaviour ------------------------------- *)
 
@@ -614,6 +667,10 @@ let test =
   ; ( "CONTROL: the bare reservation takes no lock"
     , `Quick
     , Through_vgpuops.test_bare_reservation_takes_no_lock
+    )
+  ; ( "a pick that cannot be booked refuses, never raises"
+    , `Quick
+    , test_a_pick_that_cannot_be_booked_refuses
     )
   ; ( "a successful move: destination first, source released after"
     , `Quick

@@ -507,9 +507,11 @@ val reserve_nolock :
 
     A policy is asked only for a VGPU whose type takes a share of a partition
     ([VGPU_type.partition_slices] above zero); any other VGPU of the same VM
-    is [No_partition_needed]. [Reserved] means the pick was written: a pick
-    dropped because it is not on the reserved card is [No_free_partition],
-    even when the reference already named it. *)
+    is [No_partition_needed]. [Reserved] means the pick was written. A pick
+    that is gone, is not [present], does not serve the VGPU's type (both
+    must name the same known GPU-instance profile), or is not on the reserved
+    card is [No_free_partition], even when the reference already named it; it
+    is logged, never raised. *)
 
 val confirm_nolock :
   __context:Context.t -> self:API.ref_VGPU -> pgpu:API.ref_PGPU -> unit

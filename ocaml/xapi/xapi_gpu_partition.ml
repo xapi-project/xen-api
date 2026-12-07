@@ -1185,6 +1185,33 @@ let needs_partition ~__context ~self =
     Db.VGPU_type.get_partition_slices ~__context ~self:vgpu_type > 0L
   with Db_exn.DBCache_NotFound _ -> false
 
+(* A pick is booked only on a partition that is still a present row serving
+   the VGPU's type: both name the same known GPU-instance profile, so the
+   GPU-instance id a start pins never names an instance of another profile.
+   Anything else is logged and is no placement, never an exception *)
+let bookable ~__context ~self partition =
+  let refuse why =
+    warn "%s: VGPU %s: partition %s is not booked: %s" __FUNCTION__
+      (Ref.string_of self) (Ref.string_of partition) why ;
+    false
+  in
+  match Db.GPU_partition.get_record_internal ~__context ~self:partition with
+  | exception Db_exn.DBCache_NotFound _ ->
+      refuse "it no longer exists"
+  | {gPU_partition_state= `pending | `destroying; _} ->
+      refuse "the GPU does not show it, or it is being destroyed"
+  | {gPU_partition_state= `present; _} as row ->
+      let type_profile_id =
+        Db.VGPU_type.get_partition_profile_id ~__context
+          ~self:(Db.VGPU.get_type ~__context ~self)
+      in
+      Xapi_gpu_partition_occupancy.serves ~type_profile_id row
+      || refuse
+           (Printf.sprintf
+              "its profile id %Ld does not serve the type's profile id %Ld"
+              row.gPU_partition_profile_id type_profile_id
+           )
+
 let reserve_nolock ~__context ~self placement =
   match placement with
   | Unplaced ->
@@ -1196,6 +1223,8 @@ let reserve_nolock ~__context ~self placement =
   | Placed_by choose -> (
     match choose ~__context ~self with
     | None ->
+        No_free_partition
+    | Some partition when not (bookable ~__context ~self partition) ->
         No_free_partition
     | Some partition ->
         let choose ~__context:_ ~self:_ = Some partition in
