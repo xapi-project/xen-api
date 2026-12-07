@@ -465,7 +465,23 @@ let infer_vgpu_map ~__context ?remote vm =
       with e -> raise (VGPU_mapping (Printexc.to_string e))
     )
 
-let pool_migrate ~__context ~vm ~host ~options =
+(* The function each vGPU of [vm] is using, according to this host's
+   xenopsd: device -> function. *)
+let attached_vgpu_vfs ~__context ~vm () =
+  let open Xapi_xenops_queue in
+  let module XenopsAPI =
+    (val make_client (queue_of_vm ~__context ~self:vm) : XENOPS)
+  in
+  XenopsAPI.VGPU.list
+    (Context.string_of_task __context)
+    (Db.VM.get_uuid ~__context ~self:vm)
+  |> List.map (fun (vgpu, _) ->
+      ( snd vgpu.Xenops_interface.Vgpu.id
+      , vgpu.Xenops_interface.Vgpu.virtual_pci_address
+      )
+  )
+
+let pool_migrate_unwrapped ~mark_moved ~__context ~vm ~host ~options =
   Pool_features.assert_enabled ~__context ~f:Features.Xen_motion ;
   let dbg = Context.string_of_task __context in
   let localhost = Helpers.get_localhost ~__context in
@@ -527,6 +543,7 @@ let pool_migrate ~__context ~vm ~host ~options =
                 migrate_with_retry ~__context ~queue_name ~dbg ~vm_uuid
                   ~xenops_vdi_map:[] ~xenops_vif_map:[] ~xenops_vgpu_map
                   ~xenops_url ~compress ~verify_cert ~localhost_migration ;
+                mark_moved () ;
                 (* Delete all record of this VM locally (including caches) *)
                 Xapi_xenops.Xenopsd_metadata.delete ~__context vm_uuid
             )
@@ -558,6 +575,18 @@ let pool_migrate ~__context ~vm ~host ~options =
       ()
   | _ :: _ ->
       Xapi_gpu_partition.wake_evaluation_if_waiting ~__context
+
+(* If the migration fails before the domain has moved, VGPU.PCI is set back
+   to the function the domain is still using on this host. *)
+let pool_migrate ~__context ~vm ~host ~options =
+  Vgpuops.with_vfs_restored_unless_moved ~__context ~vm
+    ~read_attached:(attached_vgpu_vfs ~__context ~vm) (fun ~mark_moved ->
+      Xapi_gpu_partition.with_booking_settled_if_moved ~__context ~vm
+        (fun ~mark_moved:mark_settled ->
+          let mark_moved () = mark_moved () ; mark_settled () in
+          pool_migrate_unwrapped ~mark_moved ~__context ~vm ~host ~options
+      )
+  )
 
 (* CA-328075 after a migration of an NVidia SRIOV vGPU the VM still
  * has the previous PCI attached. This code removes all PCI devices
@@ -1326,8 +1355,8 @@ let check_vdi_map ~__context vms_vdis vdi_map =
       vms_vdis
   )
 
-let migrate_send' ~__context ~vm ~dest ~live:_ ~vdi_map ~vdi_format_map ~vif_map
-    ~vgpu_map ~options =
+let migrate_send_unwrapped ~mark_moved ~__context ~vm ~dest ~live:_ ~vdi_map
+    ~vdi_format_map ~vif_map ~vgpu_map ~options =
   SMPERF.debug "vm.migrate_send called vm:%s"
     (Db.VM.get_uuid ~__context ~self:vm) ;
   let open Xapi_xenops in
@@ -1772,6 +1801,7 @@ let migrate_send' ~__context ~vm ~dest ~live:_ ~vdi_map ~vdi_format_map ~vif_map
                 ~xenops_vdi_map ~xenops_vif_map ~xenops_vgpu_map
                 ~xenops_url:remote.xenops_url ~compress ~verify_cert
                 ~localhost_migration:is_same_host ;
+              mark_moved () ;
               Xapi_xenops.Xenopsd_metadata.delete ~__context vm_uuid
           )
         with
@@ -1933,6 +1963,21 @@ let migrate_send' ~__context ~vm ~dest ~live:_ ~vdi_map ~vdi_format_map ~vif_map
         TaskHelper.raise_cancelled ~__context
     | _ ->
         raise e
+  )
+
+(* As for pool_migrate. For a cross-pool migration this VM's VGPU.PCI was
+   never rewritten and no partition was reserved in this pool, so neither the
+   restore nor the settle finds anything to change. *)
+let migrate_send' ~__context ~vm ~dest ~live ~vdi_map ~vdi_format_map ~vif_map
+    ~vgpu_map ~options =
+  Vgpuops.with_vfs_restored_unless_moved ~__context ~vm
+    ~read_attached:(attached_vgpu_vfs ~__context ~vm) (fun ~mark_moved ->
+      Xapi_gpu_partition.with_booking_settled_if_moved ~__context ~vm
+        (fun ~mark_moved:mark_settled ->
+          let mark_moved () = mark_moved () ; mark_settled () in
+          migrate_send_unwrapped ~mark_moved ~__context ~vm ~dest ~live ~vdi_map
+            ~vdi_format_map ~vif_map ~vgpu_map ~options
+      )
   )
 
 let migration_type ~__context ~remote =

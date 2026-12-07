@@ -986,7 +986,10 @@ let admit ~__context ~self transition partition =
             None
       )
 
-let apply_nolock ~__context ~self ?(choose = choose_none) transition =
+(* Returns whether the chooser's pick was admitted, which is the only way a
+   caller can tell a written pick from one that was dropped: reading the
+   reference back cannot, as it may already have held the same value. *)
+let apply_admitted_nolock ~__context ~self ?(choose = choose_none) transition =
   let open Lifecycle in
   let chosen =
     Option.bind (choose ~__context ~self) (fun partition ->
@@ -1010,12 +1013,17 @@ let apply_nolock ~__context ~self ?(choose = choose_none) transition =
   in
   apply_ref_action ~__context ~self Resident eff.resident ;
   apply_ref_action ~__context ~self Scheduled eff.scheduled ;
-  match chosen with
+  ( match chosen with
   | Some (partition, {generation; _})
     when bindings_set eff <> [] && not (List.mem partition held) ->
       Db.VGPU.set_partition_layout_generation ~__context ~self ~value:generation
   | Some _ | None ->
       ()
+  ) ;
+  Option.is_some chosen
+
+let apply_nolock ~__context ~self ?choose transition =
+  ignore (apply_admitted_nolock ~__context ~self ?choose transition : bool)
 
 let apply ~__context ~self ?choose transition =
   Helpers.with_global_lock (fun () ->
@@ -1129,3 +1137,132 @@ let wake_evaluation_if_waiting ~__context =
       || List.exists (card_owed ~__context)
            (Db.Host.get_PGPUs ~__context ~self:host)
   )
+
+let choose_reserved : chooser =
+ fun ~__context ~self ->
+  let partition = get_binding ~__context ~self Scheduled in
+  if partition = Ref.null then
+    None
+  else
+    Some partition
+
+(* -- moving a booking to another host --------------------------------------
+
+   A migration is not a transition of its own. The outcome table describes
+   writes on one VGPU's two references, and a move spans two hosts, so it is
+   composed from transitions that exist: Reserve on the destination, then
+   Confirm when the VM lands there. In between the VGPU holds both - the
+   source as resident, the destination as scheduled - so neither card can give
+   its partition away. Confirm moves the resident reference to the destination,
+   which is what releases the source: occupancy is read from the references,
+   and nothing refers to the source any more. An abandoned move runs Abort,
+   which clears the reservation and leaves the source held. *)
+
+type placement = Unplaced | Placed_by of chooser
+
+type reservation =
+  | Not_placed
+  | No_partition_needed
+  | Reserved of API.ref_GPU_partition
+  | No_free_partition
+
+let string_of_reservation = function
+  | Not_placed ->
+      "Not_placed"
+  | No_partition_needed ->
+      "No_partition_needed"
+  | Reserved partition ->
+      Printf.sprintf "Reserved %s" (Ref.string_of partition)
+  | No_free_partition ->
+      "No_free_partition"
+
+(* A VGPU runs on a partition when its type takes a share of one. A type
+   whose manifest gave no size - time-sliced, pass-through - does not, and
+   neither does a VGPU whose type cannot be read. *)
+let needs_partition ~__context ~self =
+  try
+    let vgpu_type = Db.VGPU.get_type ~__context ~self in
+    Db.VGPU_type.get_partition_slices ~__context ~self:vgpu_type > 0L
+  with Db_exn.DBCache_NotFound _ -> false
+
+let reserve_nolock ~__context ~self placement =
+  match placement with
+  | Unplaced ->
+      apply_nolock ~__context ~self Lifecycle.Reserve ;
+      Not_placed
+  | Placed_by _ when not (needs_partition ~__context ~self) ->
+      apply_nolock ~__context ~self Lifecycle.Reserve ;
+      No_partition_needed
+  | Placed_by choose -> (
+    match choose ~__context ~self with
+    | None ->
+        No_free_partition
+    | Some partition ->
+        let choose ~__context:_ ~self:_ = Some partition in
+        (* The pick is dropped when it is not on the card reserved at the card
+           level; a placement that cannot be written is no placement. *)
+        if apply_admitted_nolock ~__context ~self ~choose Lifecycle.Reserve then
+          Reserved partition
+        else
+          No_free_partition
+  )
+
+let confirm_nolock ~__context ~self ~pgpu =
+  Db.VGPU.set_resident_on ~__context ~self ~value:pgpu ;
+  Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self ~value:Ref.null ;
+  apply_nolock ~__context ~self ~choose:choose_reserved Lifecycle.Confirm
+
+(* -- a move that fails after the domain has moved --------------------------
+
+   Once the domain runs on the destination, the booking must end there. The
+   master's cleanup runs Abort on every outcome, and the destination's Confirm
+   arrives from its own event thread, so the two can run in either order; if
+   Abort runs first, Confirm finds nothing to promote. The source knows the
+   domain moved, so before it reports the failure it confirms the reservation
+   through the master. That call completes before the master's cleanup can
+   start, and Confirm run twice is harmless: the second finds nothing
+   scheduled. *)
+
+type settle =
+  __context:Context.t -> self:API.ref_VGPU -> pgpu:API.ref_PGPU -> unit
+
+let settle_through_master : settle =
+ fun ~__context ~self ~pgpu ->
+  Helpers.call_api_functions ~__context (fun rpc session_id ->
+      Client.Client.VGPU.atomic_set_resident_on ~rpc ~session_id ~self
+        ~value:pgpu
+  )
+
+let settle_moved_bookings ~settle ~__context ~vm =
+  Db.VM.get_VGPUs ~__context ~self:vm
+  |> List.iter (fun self ->
+      let partition = get_binding ~__context ~self Scheduled in
+      let pgpu = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
+      if partition <> Ref.null && pgpu <> Ref.null then (
+        info
+          "%s: VM %s moved before its migration failed: confirming VGPU %s on \
+           PGPU %s, partition %s"
+          __FUNCTION__ (Ref.string_of vm) (Ref.string_of self)
+          (Ref.string_of pgpu) (Ref.string_of partition) ;
+        try settle ~__context ~self ~pgpu
+        with e ->
+          warn "%s: VGPU %s of VM %s not confirmed on PGPU %s: %s" __FUNCTION__
+            (Ref.string_of self) (Ref.string_of vm) (Ref.string_of pgpu)
+            (Printexc.to_string e)
+      )
+  )
+
+let with_booking_settled_if_moved ?(settle = settle_through_master) ~__context
+    ~vm f =
+  let moved = ref false in
+  try f ~mark_moved:(fun () -> moved := true)
+  with e ->
+    Backtrace.is_important e ;
+    ( if !moved then
+        try settle_moved_bookings ~settle ~__context ~vm
+        with e' ->
+          (* Never let the settle hide why the migration failed. *)
+          warn "%s: bookings of VM %s not settled: %s" __FUNCTION__
+            (Ref.string_of vm) (Printexc.to_string e')
+    ) ;
+    raise e

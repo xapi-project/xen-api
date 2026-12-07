@@ -1572,8 +1572,16 @@ functor
          set 'scheduled_to_be_resident_on' which prevents concurrent competing attempts to
          use the same resources from succeeding. *)
 
+      (* Where a migrating VM's destination partitions come from. There is no
+         placement policy yet, so a move binds none and goes ahead exactly as
+         it does without partitions. The policy plugs in here, as
+         [Placed_by chooser]; only then can a move be refused for want of a
+         free partition. *)
+      let migration_placement = Xapi_gpu_partition.Unplaced
+
       (* Reserves the resources for a VM by setting it as 'scheduled_to_be_resident_on' a host *)
-      let allocate_vm_to_host ~__context ~vm ~host ~snapshot ?host_op () =
+      let allocate_vm_to_host ?placement ~__context ~vm ~host ~snapshot ?host_op
+          () =
         info "Reserve resources for VM %s on host %s" (Ref.string_of vm)
           (Ref.string_of host) ;
         Xapi_vm_helpers.assert_no_legacy_hardware ~__context ~vm ;
@@ -1589,12 +1597,17 @@ functor
         ) ;
         (* Once this is set concurrent VM.start calls will start checking the memory used by this VM *)
         Db.VM.set_scheduled_to_be_resident_on ~__context ~self:vm ~value:host ;
+        let saved_pcis = Vgpuops.save_pcis ~__context ~vm in
         try
-          Vgpuops.create_vgpus ~__context host (vm, snapshot)
+          Vgpuops.create_vgpus ?placement ~__context host (vm, snapshot)
             (Helpers.will_have_qemu ~__context ~self:vm) ;
           Xapi_network_sriov_helpers.reserve_sriov_vfs ~__context ~host ~vm
         with e ->
           Backtrace.is_important e ;
+          (* create_vgpus may have rewritten VGPU.PCI before failing; nothing
+             has moved, so put the saved values back before the reservations
+             are cleared. *)
+          Vgpuops.restore_saved_pcis ~__context ~vm saved_pcis ;
           clear_vif_reservations ~__context ~vm ;
           clear_reservations ~__context ~vm ;
           raise e
@@ -1671,9 +1684,23 @@ functor
             )
           )
 
+      (* As the reservation in reserve_memory_for_vm, without its
+         assert_can_boot_here, which does not allow for storage being migrated
+         as well; intra-pool VM.migrate_send has run assert_can_migrate
+         instead. The lock is what keeps a pick from being made twice: the
+         check that a resource is free and the write that takes it must not
+         interleave with another reservation. *)
+      let allocate_vm_to_host_locked ?placement ~__context ~vm ~host ~snapshot
+          ?host_op () =
+        Helpers.with_global_lock (fun () ->
+            allocate_vm_to_host ?placement ~__context ~vm ~host ~snapshot
+              ?host_op ()
+        )
+
       (* Used by VM.start_on, VM.resume_on, VM.migrate to verify a host has enough resource and to
          'allocate_vm_to_host' (ie set the 'scheduled_to_be_resident_on' field) *)
-      let reserve_memory_for_vm ~__context ~vm ~snapshot ~host ?host_op f =
+      let reserve_memory_for_vm ?placement ~__context ~vm ~snapshot ~host
+          ?host_op f =
         Helpers.with_global_lock (fun () ->
             Xapi_vm_helpers.assert_can_boot_here ~__context ~self:vm ~host
               ~snapshot ~do_cpuid_check:false () ;
@@ -1681,7 +1708,8 @@ functor
                we ignore this because if a failure happens while a VM is in-flight it will still be considered
                on both hosts, potentially breaking the failover plan. *)
             check_vm_preserves_ha_plan ~__context ~vm ~snapshot ~host ;
-            allocate_vm_to_host ~__context ~vm ~host ~snapshot ?host_op ()
+            allocate_vm_to_host ?placement ~__context ~vm ~host ~snapshot
+              ?host_op ()
         ) ;
         finally f (fun () ->
             Helpers.with_global_lock (fun () ->
@@ -2642,8 +2670,8 @@ functor
                 ) ;
             (* Make sure the target has enough memory to receive the VM *)
             let snapshot = Db.VM.get_record ~__context ~self:vm in
-            reserve_memory_for_vm ~__context ~vm ~host ~snapshot
-              ~host_op:`vm_migrate (fun () ->
+            reserve_memory_for_vm ~placement:migration_placement ~__context ~vm
+              ~host ~snapshot ~host_op:`vm_migrate (fun () ->
                 if Db.VM.get_VGPUs ~__context ~self:vm <> [] then
                   Xapi_stats.incr_pool_vgpu_migration_count () ;
                 forward_vm_op ~local_fn ~__context ~vm ~remote_fn
@@ -2765,8 +2793,8 @@ functor
               in
               finally
                 (fun () ->
-                  allocate_vm_to_host ~__context ~vm ~host ~snapshot
-                    ~host_op:`vm_migrate () ;
+                  allocate_vm_to_host_locked ~placement:migration_placement
+                    ~__context ~vm ~host ~snapshot ~host_op:`vm_migrate () ;
                   forward_internal_async ()
                 )
                 clear_migrate_op
@@ -4207,7 +4235,10 @@ functor
           (host_uuid ~__context self)
           (vm_uuid ~__context vm) ;
         let snapshot = Db.VM.get_record ~__context ~self:vm in
-        VM.allocate_vm_to_host ~__context ~vm ~host:self ~snapshot ()
+        (* Not migration_placement: the VM arriving from another pool holds no
+           partition in this one, so this is placed as a start. Locked for the
+           same reason as intra-pool VM.migrate_send. *)
+        VM.allocate_vm_to_host_locked ~__context ~vm ~host:self ~snapshot ()
 
       let set_iscsi_iqn ~__context ~host ~value =
         info "Host.set_iscsi_iqn: host='%s' iqn='%s'"
@@ -6381,11 +6412,7 @@ functor
           (pgpu_uuid ~__context value) ;
         (* Need to prevent the host chooser being run while these fields are being modified *)
         Helpers.with_global_lock (fun () ->
-            Db.VGPU.set_resident_on ~__context ~self ~value ;
-            Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self
-              ~value:Ref.null ;
-            Xapi_gpu_partition.apply_nolock ~__context ~self
-              Gpu.Gpu_partition_lifecycle.Confirm
+            Xapi_gpu_partition.confirm_nolock ~__context ~self ~pgpu:value
         )
     end
 
