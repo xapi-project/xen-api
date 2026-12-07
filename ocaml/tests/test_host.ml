@@ -1312,8 +1312,8 @@ let owed_setup () =
     ~value:`enabled ;
   __context
 
-let evaluate_owed ?(start_sync = `Synced) ?(retry = ignore) ?read ~__context
-    ?converge ?turn_off () =
+let evaluate_owed ?(start_sync = `Synced) ?(retry = ignore) ?read ?outcome
+    ~__context ?converge ?turn_off () =
   let lock =
     Gpu_lock.create
       ~dir:(Test_common.unused_path ())
@@ -1334,7 +1334,8 @@ let evaluate_owed ?(start_sync = `Synced) ?(retry = ignore) ?read ~__context
             |> Result.iter_error (fun r -> Alcotest.fail (Gpu_lock.describe r)) ;
             Xapi_host.sync_gpu_partitioning_on ?read ?converge ?turn_off ~lock
               ~retry ~__context ()
-            |> ignore
+            |> fun ended ->
+            Option.iter (fun outcome -> outcome := Some ended) outcome
         )
       )
   in

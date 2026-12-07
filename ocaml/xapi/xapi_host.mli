@@ -532,9 +532,10 @@ val mark_being_divided :
     toward divided (the evaluation's, the setter's and a scan's, and a new
     partition row's) and the drain toward undivided hold it. Tests replace it *)
 
-val retry_after_a_mark_left : (unit -> unit) ref
-(** Called when a mark could not be cleared: asks for the evaluation a minute
-    later, which clears every mark of this host that no run holds. Tests
+val retry_after_a_mark_failure : (unit -> unit) ref
+(** Called when the setter's mark could not be set, or a mark could not be
+    cleared: asks for the evaluation a minute later, which runs the stored
+    request, and clears every mark of this host that no run holds. Tests
     replace it *)
 
 val sync_gpu_partitioning : __context:Context.t -> unit

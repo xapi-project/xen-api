@@ -615,11 +615,11 @@ let a_vm_placed_before_the_mark_keeps_the_gpu_from_being_divided () =
   Alcotest.check strings "rows pending" ["pending"; "pending"] (states f) ;
   Alcotest.(check bool) "not marked afterwards" false (marked f)
 
-let with_retry_after_a_mark_left retry f =
-  let configured = !Xapi_host.retry_after_a_mark_left in
-  Xapi_host.retry_after_a_mark_left := retry ;
+let with_retry_after_a_mark_failure retry f =
+  let configured = !Xapi_host.retry_after_a_mark_failure in
+  Xapi_host.retry_after_a_mark_failure := retry ;
   Fun.protect
-    ~finally:(fun () -> Xapi_host.retry_after_a_mark_left := configured)
+    ~finally:(fun () -> Xapi_host.retry_after_a_mark_failure := configured)
     f
 
 (* Faults: a mark that cannot be cleared fails the converge that ran, or asks
@@ -629,7 +629,7 @@ let a_mark_left_behind_is_cleared_by_the_next_evaluation () =
   let f = setup () in
   reboot f ;
   let retries = ref 0 in
-  with_retry_after_a_mark_left
+  with_retry_after_a_mark_failure
     (fun () -> incr retries)
     (fun () ->
       with_mark_call
@@ -770,6 +770,123 @@ let the_drain_holds_the_mark () =
     "not marked afterwards" false
     (Db.PGPU.get_being_divided ~__context ~self:pgpu)
 
+let mark_not_set ~__context:_ ~pgpu:_ ~value =
+  if value then failwith "the coordinator is away"
+
+(* Fault: a mark that cannot be set raises out of the run for a new row, so
+   the row that GPU_partition.create inserted stays pending although nothing
+   ran *)
+let a_new_row_whose_mark_cannot_be_set_is_declined () =
+  let __context = Test_common.make_test_database () in
+  let host, pgpu = nvidia_gpu ~__context in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`enabled ;
+  let ended = ref "not run" in
+  with_mark_call mark_not_set (fun () ->
+      Xapi_host.with_gpu_partitioning_hold (fun held ->
+          ended :=
+            match Xapi_host.run_for_new_row ~held ~__context ~host ~pgpu with
+            | Xapi_gpu_partition.Declined _ ->
+                "declined"
+            | Made ->
+                "made"
+            | Waiting _ ->
+                "waiting"
+            | Unfinished _ ->
+                "unfinished"
+      )
+      |> ignore
+  ) ;
+  Alcotest.(check string) "the run's end" "declined" !ended
+
+(* Fault: a mark that cannot be set makes the setter fail with no retry, so
+   its stored request waits for an unrelated evaluation *)
+let a_setter_whose_mark_cannot_be_set_is_retried () =
+  let __context = Test_common.make_test_database () in
+  let host, pgpu = nvidia_gpu ~__context in
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
+  let retries = ref 0 in
+  let code =
+    with_retry_after_a_mark_failure
+      (fun () -> incr retries)
+      (fun () ->
+        with_mark_call mark_not_set (fun () ->
+            match
+              Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu
+                ~value:`enabled ~fence:"this"
+            with
+            | () ->
+                "stored and run"
+            | exception Api_errors.Server_error (code, _) ->
+                code
+        )
+      )
+  in
+  Alcotest.(check string)
+    "the setter's error" Api_errors.other_operation_in_progress code ;
+  Alcotest.(check int) "a retry is asked" 1 !retries ;
+  Alcotest.(check bool)
+    "the request is stored and owed" true
+    (Int64.compare
+       (Db.PGPU.get_partition_applied ~__context ~self:pgpu)
+       (Db.PGPU.get_partition_requested ~__context ~self:pgpu)
+    < 0
+    )
+
+(* Fault: a mark that cannot be set raises out of the host's leave, past the
+   drain's attempt count, so the leave never ends with the GPUs held *)
+let a_drain_whose_mark_cannot_be_set_is_a_drain_to_finish () =
+  let __context = Test_host.owed_setup () in
+  let pgpu =
+    Test_host.owed_card ~__context ~pci_id:H.card ~intent:`disabled ()
+  in
+  Db.PGPU.set_partition_mode ~__context ~self:pgpu ~value:`enabled ;
+  (* the pool's switch is off: the host leaves, draining its GPUs *)
+  Db.Pool.set_gpu_partitioning ~__context
+    ~self:(Helpers.get_pool ~__context)
+    ~value:`disabled ;
+  let outcome = ref None in
+  with_mark_call mark_not_set (fun () ->
+      Test_host.evaluate_owed ~__context ~outcome
+        ~converge:(Test_host.not_called "converge")
+        ~turn_off:(Test_host.not_called "turn_off")
+        ()
+  ) ;
+  let ended =
+    match !outcome with
+    | Some (Xapi_host.Retried why) ->
+        why
+    | Some Xapi_host.Done ->
+        "done"
+    | Some (Xapi_host.Held _) ->
+        "held"
+    | None ->
+        "not run"
+  in
+  Alcotest.(check bool)
+    ("a drain to finish, not an unexpected error: " ^ ended)
+    true
+    (String.starts_with ~prefix:"GPUs not drained yet" ended)
+
+(* Fault: a retry that cannot be asked, after a mark that could not be
+   cleared, replaces the converge's answer with its own error *)
+let a_retry_that_cannot_be_asked_keeps_the_converges_answer () =
+  let f = setup () in
+  reboot f ;
+  with_retry_after_a_mark_failure
+    (fun () -> failwith "no thread")
+    (fun () ->
+      with_mark_call
+        (fun ~__context ~pgpu ~value ->
+          if value then
+            Xapi_pgpu.mark_being_divided ~__context ~self:pgpu ~value
+          else
+            failwith "the coordinator is away"
+        )
+        (fun () -> start ~__context:f.context f.card)
+    ) ;
+  Alcotest.check strings "rows present" ["present"; "present"] (states f) ;
+  Alcotest.(check int64) "the request is applied" (requested f) (applied f)
+
 let test =
   [
     ( "a reboot rebuilds the kept partitions and admission admits again"
@@ -852,4 +969,20 @@ let test =
     , the_run_for_a_new_row_holds_the_mark
     )
   ; ("the drain holds the mark", `Quick, the_drain_holds_the_mark)
+  ; ( "a new row whose mark cannot be set is declined"
+    , `Quick
+    , a_new_row_whose_mark_cannot_be_set_is_declined
+    )
+  ; ( "a setter whose mark cannot be set is retried"
+    , `Quick
+    , a_setter_whose_mark_cannot_be_set_is_retried
+    )
+  ; ( "a drain whose mark cannot be set is a drain to finish"
+    , `Quick
+    , a_drain_whose_mark_cannot_be_set_is_a_drain_to_finish
+    )
+  ; ( "a retry that cannot be asked keeps the converge's answer"
+    , `Quick
+    , a_retry_that_cannot_be_asked_keeps_the_converges_answer
+    )
   ]
