@@ -1,0 +1,151 @@
+(*
+ * Copyright (C) Cloud Software Group
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; version 2.1 only. with the special
+ * exception on linking described in file LICENSE.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *)
+
+(* A GPU with no room for a vGPU type says why. The capacity is still zero,
+   but the reason reaches the log instead of being dropped.
+
+   The comment above a case names a fault that compiles and turns the case
+   red. *)
+
+module H = Xapi_pgpu_helpers
+
+let profile = 47L
+
+let partition_type ~__context ?(profile_id = profile) ?(max_vgpus = 1L) () =
+  let t =
+    Test_common.make_vgpu_type ~__context ~implementation:`nvidia
+      ~partition_slices:1L ~partition_max_vgpus:max_vgpus
+      ~partition_profile_id:profile_id ()
+  in
+  Db.VGPU_type.set_compatible_types_on_pgpu ~__context ~self:t ~value:[t] ;
+  t
+
+let card ~__context ?(mode = `enabled) ?supported types =
+  let host = Test_common.make_host ~__context () in
+  let supported = Option.value ~default:types supported in
+  Test_common.make_pgpu ~__context ~host ~partition_mode:mode
+    ~supported_VGPU_types:supported ~enabled_VGPU_types:types ()
+
+let row ~__context ~pgpu ?(profile_id = profile) slot =
+  Test_common.make_gpu_partition ~__context ~pGPU:pgpu ~profile:"1g"
+    ~vendor_slot_id:slot ~profile_id ()
+
+let resident ~__context ~pgpu ?partition vgpu_type =
+  Test_common.make_vgpu ~__context ~_type:vgpu_type ~resident_on:pgpu
+    ?resident_on_partition:partition ()
+
+let contains ~sub s = Astring.String.is_infix ~affix:sub s
+
+(* The capacity, and the lines it logged *)
+let logged ~__context pgpu vgpu_type =
+  let lines = ref [] in
+  let capacity =
+    H.get_remaining_capacity_logged
+      ~log:(fun line -> lines := line :: !lines)
+      ~__context ~self:pgpu ~vgpu_type ~pre_allocate_list:[]
+  in
+  (capacity, List.rev !lines)
+
+let check_one_line msg ~names = function
+  | [line] ->
+      List.iter
+        (fun sub ->
+          if not (contains ~sub line) then
+            Alcotest.failf "%s: %S does not name %S" msg line sub
+        )
+        names
+  | lines ->
+      Alcotest.failf "%s: expected one line, got %d" msg (List.length lines)
+
+(* Fault: the zero is returned with the reason dropped, as PGPU's
+   get_remaining_capacity did *)
+let test_a_full_gpu_logs_why () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context [t] in
+  let partition = row ~__context ~pgpu 0L in
+  let _ = resident ~__context ~pgpu ~partition t in
+  let capacity, lines = logged ~__context pgpu t in
+  Alcotest.(check int64) "no room" 0L capacity ;
+  check_one_line "full" lines
+    ~names:
+      [
+        Ref.string_of pgpu
+      ; Ref.string_of t
+      ; Api_errors.pgpu_insufficient_capacity_for_vgpu
+      ]
+
+(* Fault: only a full GPU is logged, or every refusal is logged as one *)
+let test_a_type_reason_is_logged_as_itself () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let other = partition_type ~__context ~profile_id:35L () in
+  let pgpu = card ~__context [other] in
+  let capacity, lines = logged ~__context pgpu t in
+  Alcotest.(check int64) "no room" 0L capacity ;
+  check_one_line "not supported" lines
+    ~names:[Ref.string_of pgpu; Api_errors.vgpu_type_not_supported]
+
+(* The error path. Fault: a failure while deciding escapes, or is dropped *)
+let test_a_failure_while_deciding_is_logged () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let gone : API.ref_PGPU = Ref.make () in
+  let capacity, lines = logged ~__context gone t in
+  Alcotest.(check int64) "no room" 0L capacity ;
+  check_one_line "unexpected" lines
+    ~names:[Ref.string_of gone; "unexpected failure while deciding"]
+
+(* Fault: a GPU with room logs, or its room is lost *)
+let test_room_is_not_logged () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context ~max_vgpus:2L () in
+  let pgpu = card ~__context [t] in
+  let _ = row ~__context ~pgpu 0L in
+  let capacity, lines = logged ~__context pgpu t in
+  Alcotest.(check int64) "room" 2L capacity ;
+  Alcotest.(check (list string)) "nothing logged" [] lines
+
+(* PGPU.get_remaining_capacity is the logged count: zero on a refusal, the
+   count otherwise, and a failure while deciding never escapes. Fault: it
+   raises, or counts differently from the helper *)
+let test_the_api_call_is_the_logged_count () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context [t] in
+  let api vgpu_type self =
+    Xapi_pgpu.get_remaining_capacity ~__context ~self ~vgpu_type
+  in
+  Alcotest.(check int64) "no partition" 0L (api t pgpu) ;
+  let _ = row ~__context ~pgpu 0L in
+  Alcotest.(check int64) "one partition" 1L (api t pgpu) ;
+  Alcotest.(check int64) "a GPU that is gone" 0L (api t (Ref.make ()))
+
+let test =
+  [
+    ("a full GPU logs why", `Quick, test_a_full_gpu_logs_why)
+  ; ( "a type reason is logged as itself"
+    , `Quick
+    , test_a_type_reason_is_logged_as_itself
+    )
+  ; ( "a failure while deciding is logged"
+    , `Quick
+    , test_a_failure_while_deciding_is_logged
+    )
+  ; ("room is not logged", `Quick, test_room_is_not_logged)
+  ; ( "the API call is the logged count"
+    , `Quick
+    , test_the_api_call_is_the_logged_count
+    )
+  ]

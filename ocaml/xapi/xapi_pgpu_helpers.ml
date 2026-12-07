@@ -347,17 +347,24 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
 
 (* A refusal counts as no capacity, but is logged: the reason is otherwise
    lost, and the log is where support looks for it. *)
-let get_remaining_capacity ~__context ~self ~vgpu_type ~pre_allocate_list =
+let get_remaining_capacity_logged ~log ~__context ~self ~vgpu_type
+    ~pre_allocate_list =
   match
     get_remaining_capacity_internal ~__context ~self ~vgpu_type
       ~pre_allocate_list
   with
   | Error r ->
-      debug "PGPU %s has no capacity for VGPU type %s: %s" (Ref.string_of self)
-        (Ref.string_of vgpu_type) (Vgpu_refusal.to_string r) ;
+      log
+        (Printf.sprintf "PGPU %s has no capacity for VGPU type %s: %s"
+           (Ref.string_of self) (Ref.string_of vgpu_type)
+           (Vgpu_refusal.to_string r)
+        ) ;
       0L
   | Ok capacity ->
       capacity
+
+let get_remaining_capacity =
+  get_remaining_capacity_logged ~log:(fun line -> debug "%s" line)
 
 let assert_capacity_exists_for_VGPU_type ~__context ~self ~vgpu_type =
   get_remaining_capacity_internal ~__context ~self ~vgpu_type

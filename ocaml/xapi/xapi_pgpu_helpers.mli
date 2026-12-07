@@ -55,14 +55,25 @@ val get_remaining_capacity_internal :
   -> pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
   -> (int64, Vgpu_refusal.t) result
 
-(* Return the number of VGPUs of the specified type for which capacity
- * remains on the PGPU. *)
+val get_remaining_capacity_logged :
+     log:(string -> unit)
+  -> __context:Context.t
+  -> self:API.ref_PGPU
+  -> vgpu_type:API.ref_VGPU_type
+  -> pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
+  -> int64
+(** The number of VGPUs of the specified type for which capacity remains on the
+    PGPU, or [0L] when it refuses the type. A refusal is given to [log] as one
+    line naming the PGPU, the type and the refusal, which begins with the API
+    error code it is reported as. *)
+
 val get_remaining_capacity :
      __context:Context.t
   -> self:API.ref_PGPU
   -> vgpu_type:API.ref_VGPU_type
   -> pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
   -> int64
+(** {!get_remaining_capacity_logged} writing to the debug log. *)
 
 val assert_capacity_exists_for_VGPU_type :
      __context:Context.t

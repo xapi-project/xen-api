@@ -794,15 +794,10 @@ let set_GPU_group ~__context ~self ~value =
   let old_group = move_to_group ~__context ~self ~value in
   run_after_move ~__context ~self ~old_group
 
+(* A refusal is logged by the helper, so that the zero keeps its reason *)
 let get_remaining_capacity ~__context ~self ~vgpu_type =
-  match
-    Xapi_pgpu_helpers.get_remaining_capacity_internal ~__context ~self
-      ~vgpu_type ~pre_allocate_list:[]
-  with
-  | Error _ ->
-      0L
-  | Ok capacity ->
-      capacity
+  Xapi_pgpu_helpers.get_remaining_capacity ~__context ~self ~vgpu_type
+    ~pre_allocate_list:[]
 
 let assert_can_run_VGPU ~__context ~self ~vgpu =
   let vgpu_type = Db.VGPU.get_type ~__context ~self:vgpu in
