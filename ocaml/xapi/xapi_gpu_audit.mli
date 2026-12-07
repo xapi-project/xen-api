@@ -42,7 +42,9 @@ type subject
 
 val of_partition : __context:Context.t -> API.ref_GPU_partition -> subject
 (** The partition row and its card. A field that cannot be read is left out:
-    building a subject never raises. *)
+    building a subject never raises. The state recorded is the row's when the
+    span opens: a destroy that the coordinator forwards finds it [destroying],
+    for the coordinator marks the row before it forwards the call. *)
 
 val of_create :
      __context:Context.t

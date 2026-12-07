@@ -1825,6 +1825,28 @@ let test_destroy_audit_partly_done () =
   in
   check_audit_error Api_errors.gpu_partition_operation_incomplete record
 
+(* The coordinator marks the row before it forwards the destroy, so the
+   host's span finds it destroying. Fault: the mark is moved after the call, or
+   the subject is read on the coordinator, and this documented value changes *)
+let test_destroy_audit_forwarded_state () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let record =
+    one_record
+    @@ audit_records (fun () ->
+        destroy_marked ~__context row
+          ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+          ~write:(writes Reported (ref []))
+          ~hold:holds
+    )
+  in
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row) ;
+  Alcotest.(check (option string))
+    "the state when the host's span opens" (Some "destroying")
+    (audit_value "xs.gpu_partition.state" record)
+
 (* Fault: the span is recorded with no observer labelled for audit *)
 let test_destroy_audit_off () =
   let __context = Test_common.make_test_database () in
@@ -2121,4 +2143,8 @@ let test =
   ; ("audit: a busy refusal", `Quick, test_destroy_audit_refused_busy)
   ; ("audit: a partly done destroy", `Quick, test_destroy_audit_partly_done)
   ; ("audit: label off, no span", `Quick, test_destroy_audit_off)
+  ; ( "audit: a forwarded destroy finds its row destroying"
+    , `Quick
+    , test_destroy_audit_forwarded_state
+    )
   ]
