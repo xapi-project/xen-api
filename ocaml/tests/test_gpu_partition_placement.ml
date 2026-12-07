@@ -345,9 +345,13 @@ module Placed = struct
     let host = T.make_host ~__context ~name_label:"dest" () in
     (__context, group, vgpu_type, host)
 
+  (* A VM whose vGPU is resident somewhere runs, as a VM being migrated
+     does *)
   let vm_with_vgpu ~__context ~group ~vgpu_type ?resident_on
       ?resident_on_partition () =
     let vm = T.make_vm ~__context () in
+    if Option.is_some resident_on || Option.is_some resident_on_partition then
+      Db.VM.set_power_state ~__context ~self:vm ~value:`Running ;
     let vgpu =
       T.make_vgpu ~__context ~vM:vm ~gPU_group:group ~_type:vgpu_type
         ?resident_on ?resident_on_partition ()
@@ -497,6 +501,108 @@ module Placed = struct
       )
 end
 
+(* -- a start that fails after its booking ----------------------------------
+
+   VM.start reserves under the global lock, runs the start on the host, and
+   then always clears the reservations: forward_to_suitable_host and
+   reserve_memory_for_vm do so in a [finally]. Each case books with the
+   policy, fails the start at one point, clears as the [finally] does, and
+   then destroys the booked partition with no toolstack restart. *)
+
+module Failed_start = struct
+  module F = Api_server_common.Forwarder
+
+  let setup () =
+    let __context, group, vgpu_type, host = Placed.setup () in
+    let pgpu, rows = Placed.gpu ~__context ~host ~group ~vgpu_type [0L] in
+    let vm, vgpu = Placed.vm_with_vgpu ~__context ~group ~vgpu_type () in
+    F.VM.allocate_vm_to_host ~placement:F.VM.start_placement ~__context ~vm
+      ~host
+      ~snapshot:(Db.VM.get_record ~__context ~self:vm)
+      () ;
+    let partition = List.hd rows in
+    Alcotest.(check (ref_t ()))
+      "the start booked the partition" partition
+      (Placed.booked ~__context vgpu) ;
+    (__context, pgpu, partition, vm, vgpu)
+
+  (* As the [finally] of the start *)
+  let clear ~__context ~vm =
+    Helpers.with_global_lock (fun () -> F.VM.clear_reservations ~__context ~vm)
+
+  let check_released ~__context ~partition ~vgpu =
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "the vGPU holds no partition" (Ref.null, Ref.null)
+      ( Db.VGPU.get_resident_on_partition ~__context ~self:vgpu
+      , Db.VGPU.get_scheduled_to_be_resident_on_partition ~__context ~self:vgpu
+      ) ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "nor a PGPU" (Ref.null, Ref.null)
+      ( Db.VGPU.get_resident_on ~__context ~self:vgpu
+      , Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self:vgpu
+      ) ;
+    match P.mark_destroying ~__context ~self:partition with
+    | `present ->
+        ()
+    | _ ->
+        Alcotest.fail "the partition was not present"
+    | exception Api_errors.Server_error (code, _) ->
+        Alcotest.failf "the booked partition cannot be destroyed: %s" code
+
+  (* Fault: the reservation is not aborted when the start fails before the
+     vGPU runs (in xenopsd, or in the vGPU daemon before its function is
+     plugged) *)
+  let test_before_the_vgpu_is_confirmed () =
+    let __context, _, partition, vm, vgpu = setup () in
+    clear ~__context ~vm ;
+    check_released ~__context ~partition ~vgpu
+
+  (* Fault: only the reservation is cleared. The function's plugged event
+     confirms the vGPU on its PGPU and partition while the domain starts; the
+     vGPU daemon then fails and the domain is destroyed, but the VM's power
+     state never left Halted, so nothing resets it, and the confirmed
+     partition stayed held: a destroy was refused naming the halted VM *)
+  let test_after_the_vgpu_is_confirmed () =
+    let __context, pgpu, partition, vm, vgpu = setup () in
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu
+    ) ;
+    Alcotest.(check (ref_t ()))
+      "confirmed on the partition" partition
+      (Db.VGPU.get_resident_on_partition ~__context ~self:vgpu) ;
+    clear ~__context ~vm ;
+    check_released ~__context ~partition ~vgpu
+
+  (* Fault: as above, when a read marked the booked partition pending before
+     the confirmation (the start's enabling of the GPU's functions removes
+     its instances) *)
+  let test_after_a_confirmation_of_a_pending_partition () =
+    let __context, pgpu, partition, vm, vgpu = setup () in
+    Db.GPU_partition.set_state ~__context ~self:partition ~value:`pending ;
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu
+    ) ;
+    clear ~__context ~vm ;
+    Db.GPU_partition.set_state ~__context ~self:partition ~value:`present ;
+    check_released ~__context ~partition ~vgpu
+
+  (* Fault: the clearing releases a running VM's partition too, so every
+     migration, whose clearing runs while the VM runs, gives up the partition
+     the VM runs on *)
+  let test_a_running_vm_keeps_its_partition () =
+    let __context, pgpu, partition, vm, vgpu = setup () in
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu
+    ) ;
+    Db.VM.set_power_state ~__context ~self:vm ~value:`Running ;
+    clear ~__context ~vm ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "still resident on its PGPU and partition" (pgpu, partition)
+      ( Db.VGPU.get_resident_on ~__context ~self:vgpu
+      , Db.VGPU.get_resident_on_partition ~__context ~self:vgpu
+      )
+end
+
 let test =
   [
     ( "a start takes the only free partition"
@@ -554,5 +660,21 @@ let test =
   ; ( "placed: the next GPU when the policy finds none"
     , `Quick
     , Placed.test_the_next_gpu_when_the_policy_finds_none
+    )
+  ; ( "failed start: released before the vGPU is confirmed"
+    , `Quick
+    , Failed_start.test_before_the_vgpu_is_confirmed
+    )
+  ; ( "failed start: released after the vGPU is confirmed"
+    , `Quick
+    , Failed_start.test_after_the_vgpu_is_confirmed
+    )
+  ; ( "failed start: released after a pending partition is confirmed"
+    , `Quick
+    , Failed_start.test_after_a_confirmation_of_a_pending_partition
+    )
+  ; ( "CONTROL failed start: a running VM keeps its partition"
+    , `Quick
+    , Failed_start.test_a_running_vm_keeps_its_partition
     )
   ]

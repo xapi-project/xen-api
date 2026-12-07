@@ -1539,13 +1539,28 @@ functor
         (* host *)
         Db.VM.set_scheduled_to_be_resident_on ~__context ~self:vm
           ~value:Ref.null ;
-        (* vgpu *)
+        (* vgpu. A VM left halted holds no vGPU at all: a start that failed
+           after a vGPU's function was plugged has had the vGPU confirmed on
+           its PGPU and partition, and a VM whose power state never changed
+           is not reset, so that is released here too *)
+        let halted =
+          match Db.VM.get_power_state ~__context ~self:vm with
+          | `Halted ->
+              true
+          | `Paused | `Running | `Suspended ->
+              false
+        in
         Db.VM.get_VGPUs ~__context ~self:vm
         |> List.iter (fun vgpu ->
             Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self:vgpu
               ~value:Ref.null ;
             Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu
-              Gpu.Gpu_partition_lifecycle.Abort
+              Gpu.Gpu_partition_lifecycle.Abort ;
+            if halted then (
+              Db.VGPU.set_resident_on ~__context ~self:vgpu ~value:Ref.null ;
+              Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu
+                Gpu.Gpu_partition_lifecycle.Release_halted
+            )
         ) ;
         (* pcis *)
         Db.PCI.get_refs_where ~__context
