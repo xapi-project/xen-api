@@ -39,29 +39,24 @@ let choice ~__context ~self =
     | None ->
         Ok ()
     | Some partition -> (
-      match Xapi_gpu_partition.locate ~__context partition with
-      | None ->
-          Error
-            (Printf.sprintf "the partition %s it kept is gone"
-               (Ref.string_of partition)
-            )
-      | Some {card; _} when Ref.compare card pgpu <> 0 ->
-          Error
-            (Printf.sprintf "the partition %s it kept is on PGPU %s"
-               (Ref.string_of partition) (Ref.string_of card)
-            )
-      | Some _ -> (
-        match Db.GPU_partition.get_state ~__context ~self:partition with
-        | `present ->
+        let named fmt =
+          Printf.ksprintf Result.error
+            ("the partition %s it kept " ^^ fmt)
+            (Ref.string_of partition)
+        in
+        (* one read: the row may be destroyed at any time *)
+        match
+          Db.GPU_partition.get_record_internal ~__context ~self:partition
+        with
+        | exception Db_exn.DBCache_NotFound _ ->
+            named "is gone"
+        | {gPU_partition_PGPU= card; _} when Ref.compare card pgpu <> 0 ->
+            named "is on PGPU %s" (Ref.string_of card)
+        | {gPU_partition_state= `present; _} ->
             Ok ()
-        | (`pending | `destroying) as state ->
-            Error
-              (Printf.sprintf "the partition %s it kept is %s"
-                 (Ref.string_of partition)
-                 (API.gpu_partition_state_to_string state)
-              )
+        | {gPU_partition_state= (`pending | `destroying) as state; _} ->
+            named "is %s" (API.gpu_partition_state_to_string state)
       )
-    )
   in
   (* The vGPU is left out of its own reservation of the GPU, which is what is
      being chosen for; its resident partition, if any, still counts, unless it
