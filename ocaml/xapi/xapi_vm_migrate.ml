@@ -472,7 +472,9 @@ exception Destination_instances_unread of string
    read of the booked partition per vGPU, and one of its id when there is
    one. Host.allocate_resources_for_vm has booked them, and the receiving
    xenopsd starts each vGPU on the id this host sends, so a vGPU sent with no
-   id could run on another instance than its booking.
+   id could run on another instance than its booking. A booked partition
+   that the destination's GPU no longer shows (not present) has no instance
+   to send, as a start there would refuse it, so the move is refused.
 
    A destination that does not know partitions (an older one) books none:
    the VM is sent pinned to no instance, and there the driver chooses. Any
@@ -488,11 +490,26 @@ let destination_instance_ids ~(rpc : Rpc.call -> Rpc.response) ~session_id vm =
     if partition = API.Ref.null then
       None
     else
-      Some
-        ( XenAPI.VGPU.get_device ~rpc ~session_id ~self:vgpu
-        , XenAPI.GPU_partition.get_vendor_slot_id ~rpc ~session_id
-            ~self:partition
-        )
+      match XenAPI.GPU_partition.get_state ~rpc ~session_id ~self:partition with
+      | `present ->
+          Some
+            ( XenAPI.VGPU.get_device ~rpc ~session_id ~self:vgpu
+            , XenAPI.GPU_partition.get_vendor_slot_id ~rpc ~session_id
+                ~self:partition
+            )
+      | (`pending | `destroying) as state ->
+          raise
+            (Destination_instances_unread
+               (Printf.sprintf "the partition booked for VGPU %s is %s"
+                  (Ref.string_of vgpu)
+                  ( match state with
+                  | `pending ->
+                      "pending"
+                  | `destroying ->
+                      "destroying"
+                  )
+               )
+            )
   in
   try
     Xapi_xenops.Xenopsd_metadata.Other_pool
@@ -505,6 +522,8 @@ let destination_instance_ids ~(rpc : Rpc.call -> Rpc.response) ~session_id vm =
          its vGPUs pinned to no GPU instance"
         __FUNCTION__ (Ref.string_of vm) ;
       Xapi_xenops.Xenopsd_metadata.Other_pool []
+  | Destination_instances_unread _ as e ->
+      raise e
   | e ->
       raise (Destination_instances_unread (Printexc.to_string e))
 

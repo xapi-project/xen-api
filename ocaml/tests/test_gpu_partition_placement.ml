@@ -610,6 +610,13 @@ module Sender = struct
             (API.rpc_of_string
                (Db.VGPU.get_device ~__context ~self:(API.ref_VGPU_of_rpc self))
             )
+      | "GPU_partition.get_state", [_; self] ->
+          ok
+            (API.rpc_of_gpu_partition_state
+               (Db.GPU_partition.get_state ~__context
+                  ~self:(API.ref_GPU_partition_of_rpc self)
+               )
+            )
       | "GPU_partition.get_vendor_slot_id", [_; self] ->
           ok
             (API.rpc_of_int64
@@ -625,10 +632,10 @@ module Sender = struct
   (* The destination, with the VM's record booked on instance 4 *)
   let booked_destination () =
     let __context, group, vgpu_type, host = Placed.setup () in
-    let _ = Placed.gpu ~__context ~host ~group ~vgpu_type [4L] in
+    let _, rows = Placed.gpu ~__context ~host ~group ~vgpu_type [4L] in
     let vm, vgpu = Placed.vm_with_vgpu ~__context ~group ~vgpu_type () in
     F.Host.allocate_resources_for_vm ~__context ~self:host ~vm ~live:true ;
-    (__context, vm, Db.VGPU.get_device ~__context ~self:vgpu)
+    (__context, vm, Db.VGPU.get_device ~__context ~self:vgpu, first_row rows)
 
   let ids = function
     | Md.Other_pool ids ->
@@ -649,7 +656,7 @@ module Sender = struct
      partition and not its instance id, or keys the id by another field than
      the device the metadata is keyed by *)
   let test_reads_the_instance_booked_at_the_destination () =
-    let __context, vm, device = booked_destination () in
+    let __context, vm, device, _ = booked_destination () in
     let rpc, session_id = client ~__context in
     Alcotest.check instance_ids "the booked instance, by device"
       [(device, 4L)]
@@ -659,7 +666,7 @@ module Sender = struct
      every migration of a VM with a vGPU, or leaves the source's instance
      id in *)
   let test_a_destination_that_cannot_book_sends_the_vm_unpinned () =
-    let __context, vm, _ = booked_destination () in
+    let __context, vm, _, _ = booked_destination () in
     let rpc, session_id = client ~__context in
     let rpc =
       failing ~call:"VGPU.get_scheduled_to_be_resident_on_partition"
@@ -672,7 +679,7 @@ module Sender = struct
      so the VM is sent unpinned to a destination that booked an instance,
      and the driver may run it on another one *)
   let test_a_failed_read_refuses_the_move () =
-    let __context, vm, _ = booked_destination () in
+    let __context, vm, _, _ = booked_destination () in
     let rpc, session_id = client ~__context in
     let rpc =
       failing ~call:"GPU_partition.get_vendor_slot_id"
@@ -683,6 +690,24 @@ module Sender = struct
         Alcotest.fail "the move was not refused"
     | exception Xapi_vm_migrate.Destination_instances_unread _ ->
         ()
+
+  (* Fault: the id of a booked partition that the destination's GPU no
+     longer shows is sent, so the vGPU daemon there is given an instance
+     that is gone, or a placeholder id *)
+  let test_a_booked_partition_no_longer_shown_refuses_the_move () =
+    let __context, vm, _, partition = booked_destination () in
+    let rpc, session_id = client ~__context in
+    List.iter
+      (fun state ->
+        Db.GPU_partition.set_state ~__context ~self:partition ~value:state ;
+        match Xapi_vm_migrate.destination_instance_ids ~rpc ~session_id vm with
+        | _ ->
+            Alcotest.failf "a %s partition was sent"
+              (Rpc.to_string (API.rpc_of_gpu_partition_state state))
+        | exception Xapi_vm_migrate.Destination_instances_unread _ ->
+            ()
+      )
+      [`pending; `destroying]
 end
 
 (* -- a start that fails after its booking ----------------------------------
@@ -980,6 +1005,10 @@ let test =
   ; ( "sender: a failed read refuses the move"
     , `Quick
     , Sender.test_a_failed_read_refuses_the_move
+    )
+  ; ( "sender: a booked partition no longer shown refuses the move"
+    , `Quick
+    , Sender.test_a_booked_partition_no_longer_shown_refuses_the_move
     )
   ; ( "placed: a migration books the destination"
     , `Quick
