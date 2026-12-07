@@ -16,11 +16,18 @@ type vfs_disabled = [`Vfs_disabled]
 
 type vfs_enabled = [`Vfs_enabled]
 
+type holding = [`Holding]
+
 type undivided = [`Undivided]
 
 type divided = [`Divided]
 
-type ('c, 'd) step = Vf_enable | Divide of 'c | Destroy of 'd | Undivide of 'd
+type ('c, 'd) step =
+  | Vf_enable
+  | Divide of 'c
+  | Restore of 'c
+  | Destroy of 'd
+  | Undivide of 'd
 
 (* Newest first, so that each builder adds one step *)
 type ('c, 'd, 'state) plan = ('c, 'd) step list
@@ -34,6 +41,7 @@ type ('c, 'd, 'v) by_division =
 type ('c, 'd) observed =
   | Vfs_disabled of ('c, 'd, vfs_disabled) by_division
   | Vfs_enabled of ('c, 'd, vfs_enabled) by_division
+  | Holding of ('c, 'd, holding * divided) plan
 
 type partitions = Present | Absent | Unreadable
 
@@ -49,8 +57,42 @@ type refusal =
 
 let string_of_refusal = show_refusal
 
+let reason_of_refusal = function
+  | No_sriov ->
+      "no_sriov"
+  | Mode_unreadable ->
+      "mode_unreadable"
+  | Not_divisible ->
+      "not_divisible"
+  | Mode_pending ->
+      "mode_pending"
+  | Partitions_without_vfs ->
+      "partitions_without_vfs"
+  | Partitions_unreadable ->
+      "partitions_unreadable"
+  | Contradiction ->
+      "contradiction"
+
+let message_of_refusal = function
+  | No_sriov ->
+      "the GPU does not support SR-IOV"
+  | Mode_unreadable ->
+      "the GPU's partition mode could not be read"
+  | Not_divisible ->
+      "the GPU cannot be divided"
+  | Mode_pending ->
+      "the partition mode changes at the GPU's next reset; reset it first"
+  | Partitions_without_vfs ->
+      "the GPU shows partitions while its VFs are disabled"
+  | Partitions_unreadable ->
+      "the GPU's partitions could not be read; try again"
+  | Contradiction ->
+      "two reads of the GPU disagree (for example its VF count changed between \
+       them); try again"
+
 (* Partitions exist only on a divided GPU, so an undivided GPU has none, read
-   or not; a divided GPU must have none before its VFs are enabled *)
+   or not; a divided GPU that has partitions and no VFs holds them: they can
+   be destroyed, and nothing else is planned until it is observed again *)
 let observe ~vfs ~(mode : Partition_mode.mode option) found =
   match vfs with
   | None ->
@@ -73,7 +115,7 @@ let observe ~vfs ~(mode : Partition_mode.mode option) found =
     | Some Disabled, (Absent | Unreadable) ->
         Ok (Vfs_enabled (Undivided []))
     | Some Enabled, Present when count = 0 ->
-        Error Partitions_without_vfs
+        Ok (Holding [])
     | Some Enabled, Unreadable ->
         Error Partitions_unreadable
     | Some Enabled, Absent when count = 0 ->
@@ -83,6 +125,8 @@ let observe ~vfs ~(mode : Partition_mode.mode option) found =
   )
 
 let vf_enable before = Vf_enable :: before
+
+let restore c before = Restore c :: before
 
 let divide c before = Divide c :: before
 

@@ -31,10 +31,12 @@ val start_sync : sync_result option Atomic.t
     either runs, as while xapi's start-up GPU sync is switched off *)
 
 val scan :
-     apply:(__context:Context.t -> timeout:Mtime.Span.t -> unit)
+     apply:
+       (__context:Context.t -> timeout:Mtime.Span.t -> pgpu:API.ref_PGPU -> unit)
   -> __context:Context.t
   -> host:API.ref_host
   -> with_gpu_partitioning:API.pgpu_scan_partitioning
+  -> pgpu:API.ref_PGPU
   -> unit
 (** Syncs this host's GPUs as {!sync_gpus} does, reading known GPUs' dom0
     access from the database. Calls that wait for the sync's lock share the
@@ -45,7 +47,9 @@ val scan :
     {!Xapi_globs.gpu_partitioning_apply_timeout}.
 
     Unless [with_gpu_partitioning] is [`no], it then calls [apply] with the
-    time left of that limit. [apply] asks for an evaluation of the host's GPU
+    time left of that limit and [pgpu]: the null reference for every GPU of
+    the host, otherwise the one GPU that the setting is applied to; the sync
+    stays host-wide. [apply] asks for an evaluation of the host's GPU
     partitioning and waits at most that long for one that covers the call; its
     error reaches the caller. A GPU partitioning run must not call [scan], as
     it takes the locks that [apply] takes. {!Xapi_pgpu} cannot name
@@ -59,9 +63,45 @@ val gpu_partitioning_enabled : __context:Context.t -> bool
     coordinator whose version has no setting, and a value this version does
     not know, all read as not enabled *)
 
-val assert_gpu_partitioning_can_be_enabled : __context:Context.t -> unit
-(** Raises NOT_SUPPORTED_DURING_UPGRADE while a rolling pool upgrade is marked
-    or the hosts' versions differ *)
+val card_can_be_divided : __context:Context.t -> self:API.ref_PGPU -> bool
+(** Whether the GPU can be divided at all: false only when its partition_mode
+    is [`not_supported] *)
+
+val assert_card_can_be_divided :
+  __context:Context.t -> self:API.ref_PGPU -> unit
+(** Raises GPU_PARTITION_REQUEST_REFUSED with the reason not_divisible, when
+    {!card_can_be_divided} is false *)
+
+val assert_pgpu_is_of_host :
+  __context:Context.t -> host:API.ref_host -> pgpu:API.ref_PGPU -> unit
+(** Raises INVALID_VALUE with the parameter "pgpu" and the GPU's uuid, when
+    [pgpu] is not null and is not a GPU of [host] *)
+
+val passthrough_users :
+  __context:Context.t -> self:API.ref_PGPU -> API.ref_VM list
+(** The VMs that have the whole GPU: those its PCI device is attached to, and
+    those with a vGPU resident on the GPU or scheduled to it whose type needs
+    the whole function passed through *)
+
+val assert_not_passed_through : __context:Context.t -> self:API.ref_PGPU -> unit
+(** Raises PGPU_IN_USE_BY_VM naming {!passthrough_users}, when there are any *)
+
+val set_partition_mode_intent :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> value:API.partition_mode_intent
+  -> unit
+(** Raises VALUE_NOT_SUPPORTED for a value this release does not accept
+    ([`adopted] among them), and NOT_SUPPORTED_DURING_UPGRADE as
+    {!Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled} does.
+    When {!Xapi_partition_mode_intent.turns_on} holds for the value and the
+    GPU, it also raises the errors of
+    {!Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_turned_on} and
+    GPU_PARTITION_REQUEST_REFUSED with the reason [not_divisible] for a GPU
+    whose partition_mode is [`not_supported]; a request that does not turn
+    partitioning on needs neither. Then it writes a new fence into the GPU's
+    partition_last_write and calls the GPU's host to store the value, naming
+    the GPU, the value and the fence *)
 
 val add_enabled_VGPU_types :
   __context:Context.t -> self:API.ref_PGPU -> value:API.ref_VGPU_type -> unit
@@ -80,7 +120,39 @@ val set_enabled_VGPU_types :
 
 val set_GPU_group :
   __context:Context.t -> self:API.ref_PGPU -> value:API.ref_GPU_group -> unit
-(** Move the PGPU to a new GPU group. *)
+(** Move the PGPU to a new GPU group. Where GPU partitioning is wanted, it then
+    asks the PGPU's host to run the request stored on the PGPU, outside the
+    mutex of the move, and what that run raises is the call's answer: the PGPU
+    is in its new group in every case. Nothing is run for a PGPU that had no
+    group, while the pool is being updated, without the GPU feature, for a PGPU
+    that cannot be divided, or when its host is not live. A move to the PGPU's
+    own group runs it too. *)
+
+(** Why a move of a GPU to a group runs nothing on the GPU's host *)
+type move_skip =
+  | Partitioning_off
+  | New_card
+  | Pool_updating
+  | Restricted
+  | Not_divisible
+  | Host_not_live
+
+type move_run = Run | Skip of move_skip
+
+(** What {!decide_move_run} reads, each read taken only when the ones before it
+    did not decide *)
+type move_reads = {
+    partitioning_enabled: unit -> bool
+  ; had_a_group: unit -> bool
+  ; pool_updating: unit -> bool
+  ; gpu_feature: unit -> bool
+  ; divisible: unit -> bool
+  ; host_live: unit -> bool
+}
+
+val decide_move_run : move_reads -> move_run
+(** Whether a move runs the GPU's stored request on its host: the first read,
+    in the order of the fields, that says it must not decides which {!Skip} *)
 
 (* Return the number of VGPUs of the specified type for which capacity
  * remains on the PGPU. *)
@@ -124,9 +196,65 @@ val gpu_lock : Gpu_lock.t
 val gpu_lock_engaged : unit -> bool
 (** Whether VF enables take the host GPU lock *)
 
+val nvidia_vf_setup_within :
+     timeout:Mtime.Span.t
+  -> __context:Context.t
+  -> pf:API.ref_PCI
+  -> enable:bool
+  -> [`Ran | `Busy]
+(** As {!nvidia_vf_setup}, but the wait for the card's VF set-up mutex is
+    bounded by [timeout], counted from the first wait; [`Busy] when it was not
+    taken, and nothing ran *)
+
+val nvidia_vf_setup_mutex : Mutex.t
+(** The host's VF set-up mutex, taken while the GPU lock is not engaged *)
+
+val card_vf_setup_mutex : Xcp_pci.address -> Mutex.t
+(** The mutex of a card's VF set-up, taken while the GPU lock is engaged; made
+    when first asked for *)
+
+val take_within : Clock.Timer.t -> Mutex.t -> (unit -> 'a) -> ('a, unit) result
+(** Runs the function holding the mutex, waiting for it no longer than what
+    the timer has left: one timer serves any number of mutexes *)
+
+val with_every_card_vf_setup_mutex :
+     take:(Mutex.t -> (unit -> ('a, 'e) result) -> (('a, 'e) result, 'e) result)
+  -> (Xcp_pci.address list -> 'a)
+  -> ('a, 'e) result
+(** Runs the function with the mutex of every card held, taken in the order of
+    the PCI addresses by [take]; the function gets the cards, and no card has a
+    mutex made between the last one taken and the function's run. They are all
+    let go once it ends *)
+
+val with_vf_setup_mutex : Xcp_pci.address -> (unit -> 'a) -> 'a
+(** Runs the function holding the VF set-up mutex of the card: one for each
+    card while the GPU lock is engaged, the host's one while it is not. The
+    wait is not bounded *)
+
+val with_vf_setup_mutex_within :
+  timeout:Mtime.Span.t -> Xcp_pci.address -> (unit -> 'a) -> 'a option
+(** As {!with_vf_setup_mutex}, but [None] when the mutex was not taken within
+    [timeout], counted from the first wait, which a change of the mutex to take
+    does not restart *)
+
+(** Whether the function ran when the flag read at the start still held once the
+    mutex was taken *)
+type 'a vf_setup_turn = Ran of 'a | Flag_changed
+
+val with_vf_setup_mutex_using :
+     take:
+       (Mutex.t -> (unit -> 'a vf_setup_turn) -> ('a vf_setup_turn, 'e) result)
+  -> Xcp_pci.address
+  -> (unit -> 'a)
+  -> ('a, 'e) result
+(** {!with_vf_setup_mutex} with the way the mutex is taken as an argument, for
+    tests *)
+
 val set_gpu_lock_engaged : timeout:Mtime.Span.t -> bool -> (bool, string) result
-(** Sets [gpu_lock_engaged] once running VF setups end, waiting for them up
-    to [timeout]; returns its previous value. *)
+(** Sets [gpu_lock_engaged], waiting for running VF setups up to [timeout],
+    counted once from the first wait; returns its previous value. Engaging
+    waits for the host's mutex only. Disengaging also waits for the mutex of
+    every card, and lets them all go together once the flag is set. *)
 
 val has_nvidia_gpu : __context:Context.t -> host:API.ref_host -> bool
 
@@ -142,6 +270,12 @@ val update_partition_mode :
   -> self:API.ref_PGPU
   -> Gpu.Partition_mode.mode option list
   -> unit
+
+val set_possibly_enabled_or :
+  __context:Context.t -> otherwise:API.partition_mode -> API.ref_PGPU -> unit
+(** Sets the partition_mode of a GPU whose division is not known now:
+    [`possibly_enabled] over evidence that it may still be divided, else
+    [otherwise] *)
 
 val partitioning_ended : __context:Context.t -> host:API.ref_host -> unit
 (** Partitioning is not in use on [host] now: its GPUs read [`not_in_use],

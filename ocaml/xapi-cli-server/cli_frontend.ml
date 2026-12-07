@@ -3518,6 +3518,31 @@ let rec cmdtable_data : (string * cmd_spec) list =
       ; flags= []
       }
     )
+  ; ( "gpu-partition-create"
+    , {
+        reqd= ["pgpu-uuid"; "profile"]
+      ; optn= ["placement-start"]
+      ; help=
+          "Make a partition on a pGPU that is divided already, and print its \
+           uuid. The profile is named as the pGPU reports it, for example \
+           \"MIG 1g.5gb\". By default the partition starts at the lowest free \
+           slice; placement-start chooses another valid start."
+      ; implementation= No_fd Cli_operations.gpu_partition_create
+      ; flags= []
+      }
+    )
+  ; ( "gpu-partition-destroy"
+    , {
+        reqd= ["uuid"]
+      ; optn= []
+      ; help=
+          "Delete a GPU partition. If the partition is still on its pGPU, it \
+           is removed from the pGPU first, and then its row is deleted. A \
+           partition on its pGPU that a VM uses is not deleted."
+      ; implementation= No_fd Cli_operations.gpu_partition_destroy
+      ; flags= []
+      }
+    )
   ; ( "vgpu-create"
     , {
         reqd= ["vm-uuid"; "gpu-group-uuid"]
@@ -3575,7 +3600,7 @@ let rec cmdtable_data : (string * cmd_spec) list =
   ; ( "pgpu-scan"
     , {
         reqd= ["host-uuid"]
-      ; optn= ["with-gpu-partitioning"]
+      ; optn= ["with-gpu-partitioning"; "uuid"]
       ; help=
           "Synchronise the host's PGPU records with its GPUs, without a \
            toolstack restart. GPUs added since the toolstack started may need \
@@ -3590,7 +3615,9 @@ let rec cmdtable_data : (string * cmd_spec) list =
            pgpu-param-add uuid=<pgpu-uuid> param-name=enabled-VGPU-types \
            param-key=<vgpu-type-uuid>'. Unless with-gpu-partitioning=no, the \
            scan then applies the stored GPU partitioning setting to the host, \
-           within the same 2 minutes."
+           within the same 2 minutes. With uuid=<pgpu-uuid>, it applies the \
+           setting to that GPU of the host only; the synchronisation stays \
+           host-wide."
       ; implementation= No_fd Cli_operations.pgpu_scan
       ; flags= []
       }

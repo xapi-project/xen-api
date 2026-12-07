@@ -926,7 +926,8 @@ let force_state_reset_keep_current_operations ~__context ~self ~value:state =
     Db.VM.set_scheduled_to_be_resident_on ~__context ~self ~value:Ref.null ;
     Db.VM.set_domid ~__context ~self ~value:(-1L) ;
     (* release vGPUs associated with VM *)
-    Db.VM.get_VGPUs ~__context ~self
+    let vgpus = Db.VM.get_VGPUs ~__context ~self in
+    vgpus
     |> List.iter (fun vgpu ->
         Db.VGPU.set_resident_on ~__context ~self:vgpu ~value:Ref.null ;
         Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self:vgpu
@@ -938,6 +939,15 @@ let force_state_reset_keep_current_operations ~__context ~self ~value:state =
            behaviour, and is made separately. *)
         Xapi_gpu_partition.apply ~__context ~self:vgpu
           Gpu.Gpu_partition_lifecycle.Release_halted
+    ) ;
+    (* A GPU of this host held because this VM used it can now be looked at
+       again. This may also run on the coordinator for a VM of another host;
+       that costs one extra evaluation on the coordinator and is harmless. *)
+    ( match vgpus with
+    | [] ->
+        ()
+    | _ :: _ ->
+        Xapi_gpu_partition.wake_evaluation_if_waiting ~__context
     ) ;
     Db.VM.get_attached_PCIs ~__context ~self
     |> List.iter (fun pci ->

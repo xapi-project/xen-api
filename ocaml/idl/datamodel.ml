@@ -7510,7 +7510,26 @@ module PGPU = struct
 
   let set_GPU_group =
     call ~name:"set_GPU_group"
-      ~lifecycle:[(Published, rel_vgpu_tech_preview, "")]
+      ~lifecycle:
+        [
+          (Published, rel_vgpu_tech_preview, "")
+        ; ( Changed
+          , "26.24.0-next"
+          , "Also asks the host to run the GPU's partitioning request, so that \
+             a GPU moved into a group is divided at once. An error from that \
+             run leaves the GPU in its new group: repeat the call to run it \
+             again"
+          )
+        ]
+      ~errs:
+        [
+          Api_errors.pgpu_in_use_by_vm
+        ; Api_errors.pgpu_not_compatible_with_gpu_group
+        ; Api_errors.gpu_partition_helper_unavailable
+        ; Api_errors.gpu_partition_request_refused
+        ; Api_errors.gpu_partition_operation_incomplete
+        ; Api_errors.other_operation_in_progress
+        ]
       ~versioned_params:
         [
           {
@@ -7656,12 +7675,68 @@ module PGPU = struct
           ; param_release= numbered_release "26.24.0-next"
           ; param_default= Some (VEnum "yes")
           }
+        ; {
+            param_type= Ref _pgpu
+          ; param_name= "pgpu"
+          ; param_doc=
+              "If given, apply the GPU partitioning setting to this GPU of the \
+               host only; the synchronisation stays host-wide. Defaults to \
+               every GPU of the host. The run for this GPU counts as a \
+               request, so if it fails, the evaluation retries it, as after \
+               the setter of the GPU's own request. A GPU that is busy is \
+               named in the error, not the host. Refused with INVALID_VALUE if \
+               the GPU is not a GPU of the host"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= Some (VRef null_ref)
+          }
         ]
       ~errs:
         [
-          Api_errors.not_supported_during_upgrade
+          Api_errors.invalid_value
+        ; Api_errors.not_supported_during_upgrade
         ; Api_errors.other_operation_in_progress
         ; Api_errors.operation_not_allowed
+        ]
+      ~allowed_roles:_R_POOL_OP ()
+
+  let set_partition_mode_intent =
+    call ~name:"set_partition_mode_intent" ~lifecycle:[]
+      ~doc:
+        "Ask for this GPU to be divided into hardware partitions, or to be \
+         taken back to undivided, and make its host carry the request out. The \
+         request is stored; if the GPU cannot be changed now (a VM uses it, \
+         its VFs are down, or the host cannot change it), the change is made \
+         at a later call that names the GPU. Refused during a pool update or \
+         upgrade, also while the hosts' versions differ with no rolling pool \
+         upgrade marked, while a host has not reported its GPU partitioning \
+         status, and, for a request that makes the GPU divided, for a GPU that \
+         cannot be divided. Also needs a pool license that includes GPU \
+         features. A request that does not make the GPU divided ([disabled], \
+         or [inherited] on a GPU with no partitions) is refused only during a \
+         pool update or upgrade. A newer call on the same GPU supersedes an \
+         older one that has not been stored yet."
+      ~params:
+        [
+          (Ref _pgpu, "self", "The GPU")
+        ; ( partition_mode_intent
+          , "value"
+          , "The request. 'enabled', 'disabled' and 'inherited' are accepted; \
+             'inherited' makes the GPU divided while it holds partitions and \
+             leaves it as it is otherwise; to take a GPU back to undivided use \
+             'disabled'"
+          )
+        ]
+      ~errs:
+        [
+          Api_errors.value_not_supported
+        ; Api_errors.not_supported_during_upgrade
+        ; Api_errors.feature_restricted
+        ; Api_errors.gpu_partitioning_status_not_reported
+        ; Api_errors.gpu_partition_request_refused
+        ; Api_errors.gpu_partition_helper_unavailable
+        ; Api_errors.gpu_partition_operation_incomplete
+        ; Api_errors.other_operation_in_progress
+        ; Api_errors.host_offline
         ]
       ~allowed_roles:_R_POOL_OP ()
 
@@ -7679,6 +7754,7 @@ module PGPU = struct
         ; enable_dom0_access
         ; disable_dom0_access
         ; scan
+        ; set_partition_mode_intent
         ]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
@@ -7753,6 +7829,26 @@ module PGPU = struct
             "Whether and how this GPU is divided into hardware partitions. \
              'disabled' means the GPU could be divided but is not; \
              'not_supported' means it cannot be divided at all"
+        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent ~lifecycle:[]
+            ~default_value:(Some (VEnum "inherited")) "partition_mode_intent"
+            "How an administrator asked this GPU to be divided into hardware \
+             partitions, set with set_partition_mode_intent. 'inherited' means \
+             no request on this GPU"
+        ; field ~qualifier:DynamicRO ~ty:Int ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VInt 0L)) "partition_requested"
+            "Counts the requests stored on this GPU that its division has to \
+             follow"
+        ; field ~qualifier:DynamicRO ~ty:Int ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VInt 0L)) "partition_applied"
+            "The value of partition_requested that this GPU's division last \
+             followed. A difference between the two means a change is owed"
+        ; field ~qualifier:DynamicRO ~ty:String ~lifecycle:[] ~persist:false
+            ~internal_only:true ~default_value:(Some (VString ""))
+            "partition_last_write"
+            "Names the request that was last sent to the GPU's host to be \
+             stored. A request that no longer names itself here has been \
+             overtaken by a newer one. Empty after a restart of the pool \
+             coordinator"
         ; field ~qualifier:DynamicRO ~ty:(Set String) ~lifecycle:[]
             ~default_value:(Some (VSet [])) "supported_partition_profiles"
             "The partition profiles this GPU could be divided into when no \
@@ -7845,6 +7941,41 @@ module GPU_group = struct
         )
       ~allowed_roles:_R_READ_ONLY ()
 
+  let set_partition_mode_intent =
+    call ~name:"set_partition_mode_intent" ~lifecycle:[]
+      ~doc:
+        "Store what an administrator asks of the GPUs of this group whose own \
+         request is 'inherited', and make each such GPU's host carry the \
+         request out. Refused during a pool update or upgrade, also while the \
+         hosts' versions differ with no rolling pool upgrade marked. A request \
+         that makes those GPUs divided ('enabled') is also refused while a \
+         host has not reported its GPU partitioning status, and needs a pool \
+         license that includes GPU features. The request is stored first: if a \
+         GPU is used by a VM, it is changed later; a GPU that its host cannot \
+         change raises that GPU's error. The request stays stored, and the \
+         call can be made again"
+      ~params:
+        [
+          (Ref _gpu_group, "self", "The GPU group")
+        ; ( partition_mode_intent
+          , "value"
+          , "The request. 'enabled', 'disabled' and 'inherited' are accepted; \
+             'inherited' asks nothing of the GPUs that follow the group"
+          )
+        ]
+      ~errs:
+        [
+          Api_errors.value_not_supported
+        ; Api_errors.not_supported_during_upgrade
+        ; Api_errors.feature_restricted
+        ; Api_errors.gpu_partitioning_status_not_reported
+        ; Api_errors.other_operation_in_progress
+        ; Api_errors.gpu_partition_request_refused
+        ; Api_errors.gpu_partition_operation_incomplete
+        ; Api_errors.gpu_partition_helper_unavailable
+        ]
+      ~allowed_roles:_R_POOL_OP ()
+
   let allocation_algorithm =
     Enum
       ( "allocation_algorithm"
@@ -7873,6 +8004,7 @@ module GPU_group = struct
         ; update_enabled_VGPU_types
         ; update_supported_VGPU_types
         ; get_remaining_capacity
+        ; set_partition_mode_intent
         ]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
@@ -7911,6 +8043,14 @@ module GPU_group = struct
             ~lifecycle:[(Published, rel_vgpu_productisation, "")]
             "enabled_VGPU_types"
             "vGPU types supported on at least one of the pGPUs in this group"
+        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent ~lifecycle:[]
+            ~default_value:(Some (VEnum "inherited")) "partition_mode_intent"
+            "What an administrator asks of the GPUs of this group whose own \
+             request is 'inherited', set with set_partition_mode_intent. \
+             'inherited' means no request on this group"
+        ; field ~qualifier:DynamicRO ~ty:Bool ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VBool false)) "is_default_for_model"
+            "True for the group that new GPUs of its model join"
         ]
       ()
 end
@@ -8166,19 +8306,134 @@ module VGPU_type = struct
             ~default_value:(Some (VInt 0L)) "partition_max_vgpus"
             "How many VGPUs of this type can share one partition, as given by \
              the driver's manifest. 0 means the manifest gives none"
+        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VInt (-1L))) "partition_profile_id"
+            "The vendor's id of the GPU instance profile that one partition \
+             for this type needs, as a read of a GPU reports it; -1 if not \
+             known"
         ]
       ()
 end
 
+(** What the GPU_partition row says about its partition on the pGPU. A row is
+    destroyed, never moved to another state, once its partition is gone. Lists
+    every state from the first release on: an older xapi fails to read from
+    the database an enum value it does not know. *)
+let gpu_partition_state =
+  Enum
+    ( "gpu_partition_state"
+    , [
+        ( "pending"
+        , "The partition has not been seen on the pGPU: it is to be made, or \
+           the pGPU's last read did not show it"
+        )
+      ; ("present", "The pGPU's last read showed this partition")
+      ; ("destroying", "The partition is being destroyed")
+      ]
+    )
+
+(** Who manages a GPU_partition row. Lists every value from the first release
+    on, like the enum above. *)
+let gpu_partition_managed_by =
+  Enum
+    ( "gpu_partition_managed_by"
+    , [
+        ( "manual"
+        , "An administrator made the partition or the row, and xapi only \
+           records it"
+        )
+      ; ("xapi_managed", "xapi makes and destroys the partition itself")
+      ; ( "delegated"
+        , "Another component makes and destroys the partition, and xapi only \
+           records it"
+        )
+      ]
+    )
+
 (** Partitions of a physical GPU *)
 
 module GPU_partition = struct
+  let create =
+    call ~name:"create" ~lifecycle:[]
+      ~doc:
+        "Record a partition of a pGPU that is divided already, then ask the \
+         pGPU's host to make it: its row is returned, with the state pending \
+         until the pGPU's next read shows the partition. The partition is as \
+         large as the profile and starts at the lowest free slice, or at \
+         placement_start. The pGPU must resolve to partitioned (see \
+         PGPU.set_partition_mode_intent), and no row of the pGPU may be \
+         waiting to be made."
+      ~versioned_params:
+        [
+          {
+            param_type= Ref _pgpu
+          ; param_name= "PGPU"
+          ; param_doc= "The pGPU to partition"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= None
+          }
+        ; {
+            param_type= String
+          ; param_name= "profile"
+          ; param_doc=
+              "The name of the partition's profile, as the pGPU reports it, \
+               for example \"MIG 1g.5gb\""
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= None
+          }
+        ; {
+            param_type= Int
+          ; param_name= "placement_start"
+          ; param_doc=
+              "The start slice of the new partition; one of the profile's \
+               placements. -1, the default, lets xapi choose the lowest free \
+               one"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= Some (VInt (-1L))
+          }
+        ]
+      ~result:(Ref _gpu_partition, "The new partition's row")
+      ~errs:
+        Api_errors.
+          [
+            not_supported_during_upgrade
+          ; feature_restricted
+          ; other_operation_in_progress
+          ; invalid_value
+          ; pgpu_in_use_by_vm
+          ; gpu_partition_helper_unavailable
+          ; gpu_partition_request_refused
+          ; gpu_partition_operation_incomplete
+          ; gpu_partitioning_status_not_reported
+          ; host_offline
+          ]
+      ~allowed_roles:_R_POOL_OP ()
+
+  let destroy =
+    call ~name:"destroy" ~lifecycle:[]
+      ~doc:
+        "Remove the partition from its pGPU if it is there, then delete its \
+         row. Refused while a VM uses the partition."
+      ~params:[(Ref _gpu_partition, "self", "The partition to delete")]
+      ~errs:
+        Api_errors.
+          [
+            not_supported_during_upgrade
+          ; other_operation_in_progress
+          ; gpu_partition_in_use_by_vm
+          ; gpu_partition_helper_unavailable
+          ; gpu_partition_request_refused
+          ; gpu_partition_operation_incomplete
+          ]
+      ~allowed_roles:_R_POOL_OP ()
+
   let t =
     create_obj ~name:_gpu_partition
       ~descr:"A hardware partition of a physical GPU (pGPU)" ~doccomments:[]
       ~gen_constructor_destructor:false ~gen_events:true ~in_db:true
-      ~lifecycle:[] ~messages:[] ~messages_default_allowed_roles:_R_POOL_OP
-      ~persist:PersistEverything ~in_oss_since:None
+      ~lifecycle:[] ~messages:[create; destroy]
+      ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
+      ~in_oss_since:None
       ~contents:
         [
           uid _gpu_partition ~lifecycle:[]
@@ -8210,6 +8465,18 @@ module GPU_partition = struct
             ~default_value:(Some (VInt (-1L))) "placement_size"
             "The length of this partition's placement on the pGPU, in the same \
              units; -1 if not known"
+        ; field ~qualifier:DynamicRO ~ty:gpu_partition_state ~lifecycle:[]
+            ~default_value:(Some (VEnum "present")) "state"
+            "Whether the pGPU's last read showed this partition, or the \
+             partition is being destroyed"
+        ; field ~qualifier:StaticRO ~ty:gpu_partition_managed_by ~lifecycle:[]
+            ~default_value:(Some (VEnum "manual")) "managed_by"
+            "Who manages this partition: an administrator, xapi, or another \
+             component"
+        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[]
+            ~default_value:(Some (VInt (-1L))) "profile_id"
+            "The vendor's id of the partition profile that this partition was \
+             created with; -1 if not known"
         ]
       ()
 end

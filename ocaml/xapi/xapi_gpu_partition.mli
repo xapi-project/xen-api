@@ -63,6 +63,31 @@ val apply :
     to resident is not a new binding, so the recorded generation is kept and a
     reservation made stale before it was confirmed stays stale. *)
 
+val set_evaluation_waker : (unit -> unit) -> unit
+(** Registers what {!wake_evaluation_if_leaving} and
+    {!wake_evaluation_if_waiting} run. Xapi_host sets it to
+    request a GPU partitioning evaluation; tests set their own. *)
+
+val wake_evaluation_if_leaving : __context:Context.t -> unit
+(** Runs the registered wake-up when this host's GPU partitioning status is
+    [leaving], so that a GPU held back because a VM used it is looked at again
+    at once and not at the next retry. Does nothing in any other
+    status, and never raises. Takes no lock itself: do not call it inside
+    [Helpers.with_global_lock]. *)
+
+val card_owed : __context:Context.t -> API.ref_PGPU -> bool
+(** Whether the card's stored request has not been applied yet: it was
+    requested more times than it was applied. Reads the database only. *)
+
+val wake_evaluation_if_waiting : __context:Context.t -> unit
+(** Runs the registered wake-up when a card of this host waits for a converge,
+    or the host is leaving, so that a card held back because a VM used it is
+    finished at once when that VM goes. Every card of the host that the
+    database lists counts, bound to the driver or not, so that a card that
+    cannot be changed may cause one needless evaluation. Does nothing
+    otherwise, and never raises. Takes no lock itself: do not call it inside
+    [Helpers.with_global_lock]. *)
+
 val apply_nolock :
      __context:Context.t
   -> self:API.ref_VGPU
@@ -85,6 +110,17 @@ val apply_nolock :
 type binding =
   | Resident  (** [resident_on_partition] *)
   | Scheduled  (** [scheduled_to_be_resident_on_partition] *)
+
+type location = {
+    card: API.ref_PGPU
+  ; host: API.ref_host
+  ; generation: int64  (** the card's partition_layout_generation *)
+}
+
+val locate : __context:Context.t -> API.ref_GPU_partition -> location option
+(** The card, host and layout generation of a partition. [None] once the
+    partition or its card has been destroyed: either can go between two reads,
+    so this does not test validity first and then read. *)
 
 (** What a VGPU's partition reference means now.
 
@@ -132,6 +168,279 @@ val occupants :
     partition [self] whose reference to it resolves as {!Live} on its host.
     A VGPU whose binding is stale does not occupy the partition, so counting
     it would refuse VMs that fit. Empty if [self] no longer exists. *)
+
+(** {2 Destroying a row} *)
+
+(** Runs a function holding the lock that keeps the GPU's partitions from
+    changing, and answers [`Ran]; or answers [`Busy], without running it, when
+    the lock stays taken for too long. It gives the function a witness that the
+    lock is held, which the card's reads and writes ask for. The witness type
+    is a parameter: this module cannot make one, so its writes run only inside
+    the callback of the hold that makes it. *)
+type 'held hold = ('held -> unit) -> [`Ran | `Busy]
+
+val apply_operation_type : string
+(** The operation that OTHER_OPERATION_IN_PROGRESS names when a caller that
+    waits for the host's GPU partitioning evaluations is refused as busy. *)
+
+val pgpu_busy : [`PGPU] Ref.t -> exn
+(** The error that a caller is refused with, when the evaluation of this GPU's
+    partitioning is busy: OTHER_OPERATION_IN_PROGRESS, naming the GPU and
+    {!apply_operation_type}. *)
+
+val mark_destroying :
+  __context:Context.t -> self:API.ref_GPU_partition -> API.gpu_partition_state
+(** [mark_destroying ~__context ~self] sets the state of the row [self] to
+    [destroying], in one step with checking that no VM uses it, under the lock
+    that bookings of partitions are written under: [GPU_PARTITION_IN_USE_BY_VM]
+    otherwise, and the state is not changed. A row that is [destroying] is
+    marked again. Gives the state the row had. *)
+
+val destroy_marked :
+  __context:Context.t -> self:API.ref_GPU_partition -> (unit -> unit) -> unit
+(** [destroy_marked ~__context ~self forward] marks the row as
+    {!mark_destroying} does, then runs [forward], which sends {!destroy} to the
+    GPU's host: the coordinator does this. A refusal by [forward] that leaves
+    the card as it was gives the mark back, so the row is [present] again, but
+    only when this call found it [present]: a row that was [destroying] stays
+    so. The refusal is raised again. A refusal for a destroy that is partly
+    done, or whose outcome is not known, leaves the row [destroying]. *)
+
+(** Why the helper's command that removes a partition did not remove it *)
+type stopped =
+  | Declined of Gpu_partition_probe.refusal  (** the card is as it was *)
+  | Part_done of string  (** the card changed in part *)
+  | Outcome_unknown of string  (** the card may have changed *)
+
+val exec_step :
+     __context:Context.t
+  -> card:API.ref_PGPU
+  -> write:
+       (   __context:Context.t
+        -> card:API.ref_PGPU
+        -> profile_id:int
+        -> start:int
+        -> Gpu_partition_probe.destroy_outcome
+       )
+  -> ( 'c
+     , Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+     )
+     Gpu.Gpu_partition_order.step
+  -> (unit, stopped) result
+(** Runs one step of the plan that {!destroy} runs. [Destroy] asks [write] to
+    remove the GPU instance, by the profile id and the placement that the GPU
+    itself shows, and is [Ok] when [write] reports it removed. The other steps
+    are not built by {!destroy}, so reaching one is a bug: it raises
+    [INTERNAL_ERROR]. Exposed for testing. *)
+
+val destroy :
+     __context:Context.t
+  -> self:API.ref_GPU_partition
+  -> read:
+       (   held:'held
+        -> __context:Context.t
+        -> card:API.ref_PGPU
+        -> ( ( 'c
+             , Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+             )
+             Gpu_partition_helper.observation
+           , string
+           )
+           result
+       )
+  -> write:
+       (   held:'held
+        -> __context:Context.t
+        -> card:API.ref_PGPU
+        -> profile_id:int
+        -> start:int
+        -> Gpu_partition_probe.destroy_outcome
+       )
+  -> hold:'held hold
+  -> card_occupied:(__context:Context.t -> card:API.ref_PGPU -> bool)
+  -> unit
+(** [destroy ~__context ~self ~read ~write ~hold ~card_occupied] removes the
+    partition of the row [self] from its GPU if it is there, and deletes the
+    row. [read] observes the GPU, and runs inside [hold], with the witness that
+    [hold] gives; an [Error] says why it could not. [write] removes the GPU
+    instance of a profile id that starts at a placement, and runs inside [hold]
+    too.
+    Raises [NOT_SUPPORTED_DURING_UPGRADE]
+    while the pool is being updated or upgraded. If the GPU is gone from the
+    database, the row is deleted and nothing is read. Otherwise, while the
+    host's GPU lock is not engaged, nothing is read or held:
+    [GPU_PARTITION_HELPER_UNAVAILABLE] with the reason [partitioning_not_active]
+    and a message that says to enable the pool's GPU partitioning. With the
+    lock engaged and the GPU observed:
+    - VMs use the row: [GPU_PARTITION_IN_USE_BY_VM];
+    - it does not show the partition: the row is deleted, and the partitions
+      of the read that this row kept from being recorded are recorded now;
+    - it shows the partition, and the observation allows removing it (the GPU
+      is divided, or holds its partitions without VFs), and the write scope is
+      [Whole_card] and [card_occupied] says a VM runs on the GPU:
+      [GPU_PARTITION_REQUEST_REFUSED] with the reason [vgpu_resident]; the row
+      stays, and nothing is written. This is checked under the host's GPU
+      partitioning lock, which a VM start does not take: a VM that starts
+      during the write is not refused;
+    - it shows the partition, and the observation allows removing it, and
+      the write scope is [Targeted] or no VM runs on the GPU: [write] runs. If
+      it reports the partition removed or already gone, the row is deleted,
+      then the GPU is observed again and its partitions recorded, unless that
+      read fails;
+    - it shows the partition, and the observation does not allow removing it
+      (no SR-IOV, a mode that cannot be read or is pending, a GPU that cannot
+      be divided, partitions that cannot be read, or readings that disagree):
+      [GPU_PARTITION_REQUEST_REFUSED] with the reason [no_sriov],
+      [mode_unreadable], [not_divisible], [mode_pending],
+      [partitions_unreadable] or [contradiction], and a message; the row
+      stays, whether a VM runs on the GPU or not;
+    - [write] refuses, having changed nothing: [GPU_PARTITION_REQUEST_REFUSED];
+    - [write] removed part of the partition: [GPU_PARTITION_OPERATION_INCOMPLETE],
+      and the row stays [destroying];
+    - [write] has no known outcome: the GPU is observed again; the row is
+      deleted if that read no longer shows the partition, and otherwise stays
+      [destroying] with [GPU_PARTITION_HELPER_UNAVAILABLE];
+    - the GPU could not be read (its VF count included), or it shows no
+      partition and its observation contradicts itself or cannot tell whether
+      it has partitions: [GPU_PARTITION_HELPER_UNAVAILABLE] with the reason
+      [card_not_read], or the reason the read gives;
+    - the hold stays busy: [OTHER_OPERATION_IN_PROGRESS].
+
+    A call again on a [destroying] row finishes the work. A VGPU's partition
+    reference to the deleted row is not cleared here: it dangles until the
+    garbage collector runs {!clear_destroyed_refs}, and {!resolve_ref} reads it
+    as [Destroyed] meanwhile. *)
+
+(** {2 Creating a row} *)
+
+(** What the run that a new row asked for did *)
+type run_end =
+  | Made  (** the row's partition was made *)
+  | Waiting of string
+      (** the run is owed, for the reason given: the row stays [pending] *)
+  | Declined of exn
+      (** the card is as it was; the exception is the run's own refusal, which
+          {!create} raises after it removed the row *)
+  | Unfinished of exn
+      (** the card may have changed; the row stays, and {!create} raises the
+          exception *)
+
+(** The reasons of GPU_PARTITION_REQUEST_REFUSED that {!create} gives, each
+    raised by one guard below *)
+module Create_reason : sig
+  val wrong_partition_mode : string
+
+  val card_not_enabled : string
+
+  val partitions_not_on_card : string
+
+  val profile_unsupported : string
+
+  val profile_unavailable : string
+
+  val placement_not_valid : string
+
+  val in_use_on_card : string
+
+  val partition_not_present : string
+end
+
+val assert_card_enabled :
+  __context:Context.t -> card:[`PGPU] Ref.t -> enabled:bool -> unit
+(** Refuses with [card_not_enabled] unless [enabled]; the message names the
+    call that sets the GPU's partition mode intent to enabled *)
+
+val assert_profile_supported :
+  card:[`PGPU] Ref.t -> profile:string -> supported:string list -> unit
+(** Refuses with [profile_unsupported] when the profile is not in [supported] *)
+
+val assert_profile_fits :
+  card:[`PGPU] Ref.t -> profile:string -> remaining:string list -> unit
+(** Refuses with [profile_unavailable] when the profile is not in [remaining] *)
+
+val assert_profile_offered :
+     card:[`PGPU] Ref.t
+  -> profile:string
+  -> supported:string list
+  -> remaining:string list
+  -> unit
+(** {!assert_profile_supported}, then {!assert_profile_fits} *)
+
+val start_extra_args :
+     __context:Context.t
+  -> scheduled:API.ref_GPU_partition
+  -> extra_args:string
+  -> string
+(** The arguments that a start hands to xenopsd for a VGPU whose [extra_args]
+    are given and whose scheduled partition is [scheduled]: [extra_args] when
+    [scheduled] is null, else [extra_args] with the partition's GPU-instance
+    id, never stored in the VGPU. Refuses with VALUE_NOT_SUPPORTED an
+    [extra_args] that holds an id of its own *)
+
+val assert_placement :
+     card:[`PGPU] Ref.t
+  -> taken:(int * int) list
+  -> requested:int option
+  -> Gpumon_interface.Partition_helper.V1_0.Geometry.placement list
+  -> Gpumon_interface.Partition_helper.V1_0.Geometry.placement
+(** The place of a new partition among the profile's [placements]: the lowest
+    one that no [taken] (start, size) overlaps when [requested] is [None], or
+    the requested start. Refuses with [profile_unavailable] when no place is
+    free, with [placement_not_valid] when the requested start is not one of the
+    placements, and with [in_use_on_card] when it overlaps a [taken] one *)
+
+val create :
+     __context:Context.t
+  -> pGPU:API.ref_PGPU
+  -> profile:string
+  -> placement_start:int64
+  -> read:
+       (   held:'held
+        -> __context:Context.t
+        -> card:API.ref_PGPU
+        -> ( ( 'c
+             , Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+             )
+             Gpu_partition_helper.observation
+           , string
+           )
+           result
+       )
+  -> hold:'held hold
+  -> run:
+       (   held:'held
+        -> __context:Context.t
+        -> host:API.ref_host
+        -> pgpu:API.ref_PGPU
+        -> run_end
+       )
+  -> resolves_enabled:(__context:Context.t -> pgpu:API.ref_PGPU -> bool)
+  -> API.ref_GPU_partition
+(** [create ~__context ~pGPU ~profile ~placement_start ~read ~hold ~run
+    ~resolves_enabled] inserts a [pending], [manual] row for a partition of
+    [profile] on the GPU and asks for the GPU's run, which makes the partition
+    at the row's place; the next read of the GPU turns the row [present]. It
+    writes no intent field. Everything runs under [hold], on one read of the
+    GPU by [read]. [placement_start] is the start asked for, or below 0 for the
+    lowest free start of the profile. Refusals, each before anything is
+    written, are GPU_PARTITION_REQUEST_REFUSED with the reason:
+    - [wrong_partition_mode]: the GPU is not bound to the nvidia driver, or is
+      not divided;
+    - [card_not_enabled]: [resolves_enabled] says the stored intent does not
+      make the GPU divided;
+    - [partitions_not_on_card]: a row of the GPU is [pending] or [destroying]
+      once the read is recorded;
+    - [profile_unsupported], [profile_unavailable]: the profile against the
+      catalogue of the read, or no place of it is free;
+    - [placement_not_valid]: the start asked for is not a start of the
+      profile;
+    - [in_use_on_card]: the place asked for overlaps a partition or a row;
+
+    or GPU_PARTITION_HELPER_UNAVAILABLE when the GPU or its profiles were not
+    read, or OTHER_OPERATION_IN_PROGRESS when the hold stays busy. Gives the
+    row; it is still [pending] when [run] says it is owed. When [run] ends
+    [Declined] the row is deleted and the exception raised; when [Unfinished]
+    the row stays and the exception is raised. *)
 
 (** {2 Clearing} *)
 

@@ -549,7 +549,15 @@ let pool_migrate ~__context ~vm ~host ~options =
           with _ -> ()
         ) ;
         raise exn
-  )
+  ) ;
+  (* Outside the migration's error handling, so that a failed wake-up is never
+     taken for a failed migration. It may run before the destination records
+     the VM's residency; the evaluation's retry covers that. *)
+  match Db.VM.get_VGPUs ~__context ~self:vm with
+  | [] ->
+      ()
+  | _ :: _ ->
+      Xapi_gpu_partition.wake_evaluation_if_waiting ~__context
 
 (* CA-328075 after a migration of an NVidia SRIOV vGPU the VM still
  * has the previous PCI attached. This code removes all PCI devices
@@ -2118,10 +2126,25 @@ let assert_can_migrate_sender ~__context ~vm ~dest ~live:_ ~vdi_map:_ ~vif_map:_
 
 let migrate_send ~__context ~vm ~dest ~live ~vdi_map ~vif_map ~options ~vgpu_map
     ~vdi_format_map =
-  with_migrate (fun () ->
-      migrate_send' ~__context ~vm ~dest ~live ~vdi_map ~vdi_format_map ~vif_map
-        ~vgpu_map ~options
-  )
+  (* read first: the VM no longer exists here after a migration to another pool *)
+  let had_vgpus =
+    match Db.VM.get_VGPUs ~__context ~self:vm with
+    | [] ->
+        false
+    | _ :: _ ->
+        true
+  in
+  let new_vm =
+    with_migrate (fun () ->
+        migrate_send' ~__context ~vm ~dest ~live ~vdi_map ~vdi_format_map
+          ~vif_map ~vgpu_map ~options
+    )
+  in
+  (* After the migration's error handling, so that a failed wake-up is never
+     taken for a failed migration. A VM moved inside the pool leaves GPUs of
+     this host that may now be looked at again. *)
+  if had_vgpus then Xapi_gpu_partition.wake_evaluation_if_waiting ~__context ;
+  new_vm
 
 let vdi_pool_migrate ~__context ~vdi ~sr ~options =
   let dest_img_format =

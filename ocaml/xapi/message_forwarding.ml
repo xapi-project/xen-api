@@ -4164,6 +4164,30 @@ functor
         let remote_fn = Client.Host.apply_gpu_partitioning ~host in
         do_op_on ~local_fn ~__context ~host ~remote_fn
 
+      let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
+        info
+          "Host.apply_partition_mode_intent: host = '%s' pgpu = '%s' value = \
+           '%s' fence = '%s'"
+          (host_uuid ~__context host)
+          (pgpu_uuid ~__context pgpu)
+          (API.partition_mode_intent_to_string value)
+          fence ;
+        let local_fn =
+          Local.Host.apply_partition_mode_intent ~host ~pgpu ~value ~fence
+        in
+        let remote_fn =
+          Client.Host.apply_partition_mode_intent ~host ~pgpu ~value ~fence
+        in
+        do_op_on ~local_fn ~__context ~host ~remote_fn
+
+      let reapply_partition_mode_intent ~__context ~host ~pgpu =
+        info "Host.reapply_partition_mode_intent: host = '%s' pgpu = '%s'"
+          (host_uuid ~__context host)
+          (pgpu_uuid ~__context pgpu) ;
+        let local_fn = Local.Host.reapply_partition_mode_intent ~host ~pgpu in
+        let remote_fn = Client.Host.reapply_partition_mode_intent ~host ~pgpu in
+        do_op_on ~local_fn ~__context ~host ~remote_fn
+
       let mxgpu_vf_setup ~__context ~host =
         info "Host.mxgpu_vf_setup: host = '%s'" (host_uuid ~__context host) ;
         let local_fn = Local.Host.mxgpu_vf_setup ~host in
@@ -6266,6 +6290,12 @@ functor
         let remote_fn = Client.PGPU.enable_dom0_access ~self in
         do_op_on ~__context ~local_fn ~host ~remote_fn
 
+      let set_partition_mode_intent ~__context ~self ~value =
+        info "PGPU.set_partition_mode_intent: pgpu = '%s'; value = '%s'"
+          (pgpu_uuid ~__context self)
+          (API.partition_mode_intent_to_string value) ;
+        Local.PGPU.set_partition_mode_intent ~__context ~self ~value
+
       let disable_dom0_access ~__context ~self =
         info "PGPU.disable_dom0_access: pgpu = '%s'" (pgpu_uuid ~__context self) ;
         let host = Db.PGPU.get_host ~__context ~self in
@@ -6273,12 +6303,18 @@ functor
         let remote_fn = Client.PGPU.disable_dom0_access ~self in
         do_op_on ~__context ~local_fn ~host ~remote_fn
 
-      let scan ~__context ~host ~with_gpu_partitioning =
-        info "PGPU.scan: host = '%s'; with_gpu_partitioning = '%s'"
+      let scan ~__context ~host ~with_gpu_partitioning ~pgpu =
+        Xapi_pgpu.assert_pgpu_is_of_host ~__context ~host ~pgpu ;
+        info "PGPU.scan: host = '%s'; with_gpu_partitioning = '%s'; pgpu = '%s'"
           (host_uuid ~__context host)
-          (API.pgpu_scan_partitioning_to_string with_gpu_partitioning) ;
-        let local_fn = Local.PGPU.scan ~host ~with_gpu_partitioning in
-        let remote_fn = Client.PGPU.scan ~host ~with_gpu_partitioning in
+          (API.pgpu_scan_partitioning_to_string with_gpu_partitioning)
+          ( if Ref.compare pgpu Ref.null = 0 then
+              ""
+            else
+              pgpu_uuid ~__context pgpu
+          ) ;
+        let local_fn = Local.PGPU.scan ~host ~with_gpu_partitioning ~pgpu in
+        let remote_fn = Client.PGPU.scan ~host ~with_gpu_partitioning ~pgpu in
         do_op_on ~local_fn ~__context ~host ~remote_fn
     end
 
@@ -6296,6 +6332,13 @@ functor
         Helpers.with_global_lock (fun () ->
             Local.GPU_group.destroy ~__context ~self
         )
+
+      let set_partition_mode_intent ~__context ~self ~value =
+        info
+          "GPU_group.set_partition_mode_intent: gpu_group = '%s'; value = '%s'"
+          (gpu_group_uuid ~__context self)
+          (API.partition_mode_intent_to_string value) ;
+        Local.GPU_group.set_partition_mode_intent ~__context ~self ~value
 
       let update_enabled_VGPU_types ~__context ~self =
         info "GPU_group.update_enabled_VGPU_types: gpu_group = '%s'"
@@ -6417,7 +6460,76 @@ functor
 
     module VGPU_type = struct end
 
-    module GPU_partition = struct end
+    module GPU_partition = struct
+      include Local.GPU_partition
+
+      (* A row whose GPU is gone is a database operation on the coordinator;
+         otherwise the row is marked [destroying] here, under the lock that
+         bookings are written under, and the GPU's host removes the partition
+         and deletes the row. The check that the pool is not being updated or
+         upgraded is made here too, so that a refused call is not sent to a
+         host that cannot answer it *)
+      let destroy ~__context ~self =
+        info "GPU_partition.destroy: gpu_partition = '%s'"
+          (Db.GPU_partition.get_uuid ~__context ~self) ;
+        Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled
+          ~__context ;
+        let local_fn = Local.GPU_partition.destroy ~self in
+        match Xapi_gpu_partition.locate ~__context self with
+        | None ->
+            local_fn ~__context
+        | Some {Xapi_gpu_partition.host; _} ->
+            let remote_fn = Client.GPU_partition.destroy ~self in
+            Xapi_gpu_partition.destroy_marked ~__context ~self (fun () ->
+                do_op_on ~local_fn ~__context ~host ~remote_fn
+            )
+
+      (* Every refusal that the coordinator's database can give reliably is
+         given here, before the GPU's host is asked, so that a refused call
+         writes nothing and does not reach the host. The host checks the intent
+         and the profile again against its own read: these are advisory, as
+         those of the per-card setter are. The room left for a profile is not
+         checked here: the stored room is stale after a destroy or a change
+         made by hand, and the host checks room on its own read *)
+      let create ~__context ~pGPU ~profile ~placement_start =
+        info
+          "GPU_partition.create: pgpu = '%s'; profile = '%s'; placement_start \
+           = %Ld"
+          (pgpu_uuid ~__context pGPU)
+          profile placement_start ;
+        Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_turned_on
+          ~__context ;
+        if Int64.compare placement_start (-1L) < 0 then
+          raise
+            Api_errors.(
+              Server_error
+                ( invalid_value
+                , ["placement_start"; Int64.to_string placement_start]
+                )
+            ) ;
+        Xapi_pgpu.assert_card_can_be_divided ~__context ~self:pGPU ;
+        Xapi_pgpu.assert_not_passed_through ~__context ~self:pGPU ;
+        Xapi_gpu_partition.assert_card_enabled ~__context ~card:pGPU
+          ~enabled:(Xapi_gpu_converge.resolves_enabled ~__context ~pgpu:pGPU) ;
+        (* sets that no read has stored yet cannot refuse *)
+        ( match
+            Db.PGPU.get_supported_partition_profiles ~__context ~self:pGPU
+          with
+        | [] ->
+            ()
+        | supported ->
+            Xapi_gpu_partition.assert_profile_supported ~card:pGPU ~profile
+              ~supported
+        ) ;
+        let host = Db.PGPU.get_host ~__context ~self:pGPU in
+        let local_fn =
+          Local.GPU_partition.create ~pGPU ~profile ~placement_start
+        in
+        let remote_fn =
+          Client.GPU_partition.create ~pGPU ~profile ~placement_start
+        in
+        do_op_on ~local_fn ~__context ~host ~remote_fn
+    end
 
     module LVHD = struct end
 

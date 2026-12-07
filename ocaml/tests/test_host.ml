@@ -503,7 +503,7 @@ let evaluate_host ?(start_sync = `Synced) ?(wanted = true)
               )
               key ;
             outcome :=
-              Xapi_host.sync_gpu_partitioning_on ~lock ~retry ~__context
+              Xapi_host.sync_gpu_partitioning_on ~lock ~retry ~__context ()
         )
       )
   in
@@ -678,6 +678,93 @@ let held_gpu_uuid ~__context =
   let self = make_pgpu ~__context ~pCI ~host () in
   (self, Db.PGPU.get_uuid ~__context ~self)
 
+(* The hold on the GPU partitioning lock, as GPU_partition.destroy takes it.
+   Its bound is 30 s: a lock left taken makes the second hold wait that long
+   and answer busy, so these fail rather than pass by being slow *)
+let test_hold_released_after_a_run () =
+  let ran = ref false in
+  let first = Xapi_host.with_gpu_partitioning_hold (fun _ -> ran := true) in
+  Alcotest.(check bool) "the first hold ran its function" true !ran ;
+  Alcotest.(check bool) "the first hold answered Ran" true (first = `Ran) ;
+  Alcotest.(check bool)
+    "the lock is free again: a second hold runs" true
+    (Xapi_host.with_gpu_partitioning_hold ignore = `Ran)
+
+exception Hold_function_failed
+
+let test_hold_released_after_an_exception () =
+  Alcotest.check_raises "the function's exception is raised, not hidden"
+    Hold_function_failed (fun () ->
+      Xapi_host.with_gpu_partitioning_hold (fun _ -> raise Hold_function_failed)
+      |> ignore
+  ) ;
+  Alcotest.(check bool)
+    "the lock is free again: a second hold runs" true
+    (Xapi_host.with_gpu_partitioning_hold ignore = `Ran)
+
+(* [read_gpu] on one card of a host; the helper is a program that fails, and
+   must not run in these cases *)
+let read_one_gpu ~start_sync ~lock () =
+  let __context = make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pCI =
+    make_pci ~__context ~host ~vendor_id:"10de" ~driver_name:"nvidia" ()
+  in
+  let card = make_pgpu ~__context ~pCI ~host () in
+  let helper = !Xapi_globs.gpu_partition_helper in
+  Xapi_globs.gpu_partition_helper := "/bin/false" ;
+  Atomic.set Xapi_pgpu.start_sync start_sync ;
+  Fun.protect
+    ~finally:(fun () ->
+      Xapi_globs.gpu_partition_helper := helper ;
+      Atomic.set Xapi_pgpu.start_sync None
+    )
+    (fun () ->
+      let answer = ref None in
+      let ran =
+        Xapi_host.with_gpu_partitioning_hold (fun held ->
+            answer := Some (Xapi_host.read_gpu ~held ~__context ~lock ~card)
+        )
+      in
+      match (ran, !answer) with
+      | `Ran, Some read ->
+          read
+      | `Ran, None ->
+          Alcotest.fail "the hold ran without making the read"
+      | `Busy, (None | Some _) ->
+          Alcotest.fail "the hold was busy and did not run the read"
+    )
+
+let unused_gpu_lock () =
+  Gpu_lock.create
+    ~dir:(Test_common.unused_path ())
+    ~engaged:Xapi_pgpu.gpu_lock_engaged ()
+
+let check_not_read msg = function
+  | Error (_ : string) ->
+      ()
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
+      Alcotest.fail (msg ^ ": the GPU was read")
+
+let test_read_gpu_start_sync_held_back () =
+  read_one_gpu ~start_sync:(Some `Held_back) ~lock:(unused_gpu_lock ()) ()
+  |> check_not_read "this start's GPU sync was held back"
+
+let test_read_gpu_start_sync_not_run () =
+  read_one_gpu ~start_sync:None ~lock:(unused_gpu_lock ()) ()
+  |> check_not_read "this start's GPU sync has not run"
+
+let test_read_gpu_lock_not_engaged () =
+  match
+    read_one_gpu ~start_sync:(Some `Synced) ~lock:(unused_gpu_lock ()) ()
+  with
+  | Error message ->
+      Alcotest.(check bool)
+        "the error says the GPU lock is not engaged" true
+        (String.starts_with ~prefix:"the GPU lock is not engaged: " message)
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
+      Alcotest.fail "a GPU was read with the lock not engaged"
+
 let test_scan_answer_held_names_the_gpu () =
   let __context = make_test_database () in
   let self, uuid = held_gpu_uuid ~__context in
@@ -755,7 +842,7 @@ let test_apply_leg_evaluation_still_running () =
       Thread.create
         (fun () ->
           let (_ : Xapi_host.gpu_partitioning_outcome) =
-            Xapi_host.sync_gpu_partitioning_on ~lock ~retry:ignore ~__context
+            Xapi_host.sync_gpu_partitioning_on ~lock ~retry:ignore ~__context ()
           in
           ()
         )
@@ -1059,7 +1146,7 @@ let gpu_partitioning_tests =
         let (_ : Xapi_host.gpu_partitioning_outcome) =
           Xapi_host.sync_gpu_partitioning_on ~lock
             ~retry:(fun () -> incr retries)
-            ~__context
+            ~__context ()
         in
         Alcotest.(check int) "retries" 1 !retries
     )
@@ -1098,7 +1185,7 @@ let gpu_partitioning_tests =
             ~engaged:Xapi_pgpu.gpu_lock_engaged ()
         in
         outcome :=
-          Xapi_host.sync_gpu_partitioning_on ~lock ~retry:ignore ~__context
+          Xapi_host.sync_gpu_partitioning_on ~lock ~retry:ignore ~__context ()
     )
   ; ( "apply: a failed evaluation answers OTHER_OPERATION_IN_PROGRESS, naming \
        the failure"
@@ -1119,6 +1206,26 @@ let gpu_partitioning_tests =
        names no task"
     , `Quick
     , test_apply_leg_evaluation_still_running
+    )
+  ; ( "hold: the lock is released after the function ran"
+    , `Quick
+    , test_hold_released_after_a_run
+    )
+  ; ( "hold: the lock is released after the function raised"
+    , `Quick
+    , test_hold_released_after_an_exception
+    )
+  ; ( "read GPU: refused while the start's GPU sync was held back"
+    , `Quick
+    , test_read_gpu_start_sync_held_back
+    )
+  ; ( "read GPU: refused while the start's GPU sync has not run"
+    , `Quick
+    , test_read_gpu_start_sync_not_run
+    )
+  ; ( "read GPU: refused while the GPU lock is not engaged"
+    , `Quick
+    , test_read_gpu_lock_not_engaged
     )
   ; ("scan answer: done is success", `Quick, test_scan_answer_done)
   ; ( "scan answer: a leave held by a GPU names it"
@@ -1178,6 +1285,804 @@ let gpu_partitioning_tests =
     , test_emergency_disable_before_start_step
     )
   ]
+
+(* The evaluation's converge of the cards that owe a request. The host has
+   NVIDIA GPUs whose lock is fully on, so the evaluation only reads them (the
+   helper program fails, which leaves the mode unknown), and the converges are
+   the tests' own: [converge] and [turn_off] stand in for the host's, and answer
+   what the test says *)
+let owed_card ~__context ?(pci_id = "0000:01:00.0") ?(requested = 2L)
+    ?(applied = 1L) ?(intent = `enabled) () =
+  let host = Helpers.get_localhost ~__context in
+  let pCI =
+    make_pci ~__context ~host ~vendor_id:"10de" ~driver_name:"nvidia" ~pci_id ()
+  in
+  let pgpu = make_pgpu ~__context ~pCI ~host ~partition_mode:`disabled () in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:intent ;
+  Db.PGPU.set_partition_requested ~__context ~self:pgpu ~value:requested ;
+  Db.PGPU.set_partition_applied ~__context ~self:pgpu ~value:applied ;
+  pgpu
+
+let owed_setup () =
+  (* The flag is global: an earlier test may have left it set *)
+  Atomic.set Xapi_host.every_card_requested false ;
+  let __context = make_test_database () in
+  Db.Pool.set_gpu_partitioning ~__context
+    ~self:(Helpers.get_pool ~__context)
+    ~value:`enabled ;
+  __context
+
+let evaluate_owed ?(start_sync = `Synced) ?(retry = ignore) ?read ~__context
+    ~converge ~turn_off () =
+  let lock =
+    Gpu_lock.create
+      ~dir:(Test_common.unused_path ())
+      ~engaged:Xapi_pgpu.gpu_lock_engaged ()
+  in
+  let helper = !Xapi_globs.gpu_partition_helper in
+  Xapi_globs.gpu_partition_helper := "/bin/false" ;
+  Atomic.set Xapi_pgpu.start_sync (Some start_sync) ;
+  let (_ : bool) =
+    Fun.protect
+      ~finally:(fun () ->
+        Xapi_globs.gpu_partition_helper := helper ;
+        Atomic.set Xapi_pgpu.start_sync None
+      )
+      (fun () ->
+        with_gpu_lock_engaged ~engaged:true ~exists:true (fun () ->
+            Gpu_lock.Gate.set_key lock ~timeout:Mtime.Span.(5 * s) Gpu_lock.On
+            |> Result.iter_error (fun r -> Alcotest.fail (Gpu_lock.describe r)) ;
+            Xapi_host.sync_gpu_partitioning_on ?read ~converge ~turn_off ~lock
+              ~retry ~__context ()
+            |> ignore
+        )
+      )
+  in
+  ()
+
+let counted answer =
+  let calls = ref 0 in
+  ((fun ~held:_ ~pgpu:_ -> incr calls ; answer), calls)
+
+let not_called name ~held:_ ~pgpu:_ = Alcotest.failf "%s was called" name
+
+let applied ~__context pgpu =
+  Db.PGPU.get_partition_applied ~__context ~self:pgpu
+
+let the_evaluation_converges_a_card_whose_request_is_owed () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context () in
+  let converge, calls = counted Xapi_gpu_converge.Done in
+  evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int) "converged once" 1 !calls ;
+  Alcotest.(check int64) "applied caught up" 2L (applied ~__context pgpu)
+
+let the_evaluation_leaves_a_card_whose_request_is_applied_alone () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~requested:2L ~applied:2L () in
+  let converge, calls = counted Xapi_gpu_converge.Done in
+  evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int) "not converged" 0 !calls ;
+  Alcotest.(check int64) "applied as before" 2L (applied ~__context pgpu)
+
+let the_evaluation_turns_off_an_owed_card_whose_intent_is_disabled () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~intent:`disabled () in
+  let turn_off, turned_off = counted Xapi_gpu_converge.Done in
+  evaluate_owed ~__context ~converge:(not_called "converge") ~turn_off () ;
+  Alcotest.(check int) "turned off once" 1 !turned_off ;
+  Alcotest.(check int64) "applied caught up" 2L (applied ~__context pgpu)
+
+(* Runs [n] evaluations, counting the retries that they ask *)
+let failing_passes ~__context ~converge ~retries n =
+  for _ = 1 to n do
+    evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off")
+      ~retry:(fun () -> incr retries)
+      ()
+  done
+
+let a_card_that_keeps_failing_is_converged_at_most_cap_times_then_held () =
+  let cap = Xapi_host.gpu_drain_attempt_cap in
+  let __context = owed_setup () in
+  let (_ : API.ref_PGPU) = owed_card ~__context () in
+  let converge, calls = counted Xapi_gpu_converge.(Failed (Not_read "x")) in
+  let retries = ref 0 in
+  failing_passes ~__context ~converge ~retries cap ;
+  Alcotest.(check int) "converged cap times" cap !calls ;
+  Alcotest.(check int) "retried until the cap pass" (cap - 1) !retries ;
+  failing_passes ~__context ~converge ~retries 1 ;
+  Alcotest.(check int) "the next pass does not converge" cap !calls ;
+  Alcotest.(check int) "and asks for no retry" (cap - 1) !retries
+
+let a_new_request_on_a_held_card_counts_again_from_none () =
+  let cap = Xapi_host.gpu_drain_attempt_cap in
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context () in
+  let converge, calls = counted Xapi_gpu_converge.(Failed (Not_read "x")) in
+  let retries = ref 0 in
+  failing_passes ~__context ~converge ~retries (cap + 1) ;
+  Alcotest.(check int) "held at the cap" cap !calls ;
+  Db.PGPU.set_partition_requested ~__context ~self:pgpu ~value:3L ;
+  failing_passes ~__context ~converge ~retries 1 ;
+  Alcotest.(check int) "converged again" (cap + 1) !calls ;
+  Alcotest.(check int) "and asked for a retry" cap !retries
+
+(* A pass that asks for no retry (a [Refused] answer) resets the count: one
+   fewer than the cap of [Not_read] passes, one of [Refused], and one fewer
+   than the cap of [Not_read] passes again leave the card converged, asking a
+   retry on each of those last passes. Planted fault: the
+   [Owed_counts.remove] in [converge_owed_cards] is deleted; the last passes
+   then reach the cap early and the card is held *)
+let a_pass_that_asks_no_retry_resets_the_count () =
+  let cap = Xapi_host.gpu_drain_attempt_cap in
+  let __context = owed_setup () in
+  let (_ : API.ref_PGPU) = owed_card ~__context () in
+  let answer = ref Xapi_gpu_converge.(Failed (Not_read "x")) in
+  let calls = ref 0 in
+  let converge ~held:_ ~pgpu:_ = incr calls ; !answer in
+  let retries = ref 0 in
+  failing_passes ~__context ~converge ~retries (cap - 1) ;
+  (answer :=
+     Xapi_gpu_converge.(Failed (Refused Gpu.Gpu_partition_order.No_sriov))
+  ) ;
+  failing_passes ~__context ~converge ~retries 1 ;
+  Alcotest.(check int) "the pass that asks no retry ran" cap !calls ;
+  Alcotest.(check int) "and asked none" (cap - 1) !retries ;
+  (answer := Xapi_gpu_converge.(Failed (Not_read "x"))) ;
+  failing_passes ~__context ~converge ~retries (cap - 1) ;
+  Alcotest.(check int) "the last passes all converge" ((2 * cap) - 1) !calls ;
+  Alcotest.(check int) "and each asks a retry" ((2 * cap) - 2) !retries
+
+(* Planted fault: the evaluation's call of [converge_by_intent] gives
+   [~nothing:(C.Owed C.Occupied)] in place of [C.Done], so the request is never
+   marked applied and stays owed on every evaluation *)
+let a_request_with_nothing_to_apply_is_not_owed () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~intent:`adopted () in
+  let retries = ref 0 in
+  let evaluate () =
+    evaluate_owed ~__context ~converge:(not_called "converge")
+      ~turn_off:(not_called "turn_off")
+      ~retry:(fun () -> incr retries)
+      ()
+  in
+  evaluate () ;
+  Alcotest.(check int64) "applied caught up" 2L (applied ~__context pgpu) ;
+  evaluate () ;
+  Alcotest.(check int64) "and stays" 2L (applied ~__context pgpu) ;
+  Alcotest.(check int) "no evaluation asked a retry" 0 !retries
+
+(* Planted fault: [converge_by_intent] reads [`inherited] as [`disabled]
+   whatever the card's rows, so that the card is not converged *)
+let inherited_on_a_card_with_rows_converges_it_divided () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~intent:`inherited () in
+  let (_ : API.ref_GPU_partition) =
+    make_gpu_partition ~__context ~pGPU:pgpu ()
+  in
+  let converge, calls = counted Xapi_gpu_converge.Done in
+  evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int) "converged once" 1 !calls ;
+  Alcotest.(check int64) "applied caught up" 2L (applied ~__context pgpu)
+
+(* Planted fault: [converge_by_intent] turns a card off when [`inherited]
+   resolves to [`disabled], so that a hand-divided card is torn down *)
+let inherited_on_a_card_with_no_rows_is_left_as_it_is () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~intent:`inherited () in
+  evaluate_owed ~__context ~converge:(not_called "converge")
+    ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int64) "applied caught up" 2L (applied ~__context pgpu)
+
+(* Planted fault: the loop stops at the first card that raises; the card met
+   second is then not applied. Whichever card is met first raises *)
+let one_cards_exception_does_not_stop_the_next_card () =
+  let __context = owed_setup () in
+  let one = owed_card ~__context ~pci_id:"0000:01:00.0" () in
+  let two = owed_card ~__context ~pci_id:"0000:02:00.0" () in
+  let met = ref [] in
+  let converge ~held:_ ~pgpu =
+    met := pgpu :: !met ;
+    if Option.is_none (List.nth_opt !met 1) then failwith "a card's crash" ;
+    Xapi_gpu_converge.Done
+  in
+  evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") () ;
+  match List.rev !met with
+  | [failing; _] ->
+      let other =
+        if Int.equal (Ref.compare failing one) 0 then
+          two
+        else
+          one
+      in
+      Alcotest.(check int64)
+        "the other card is applied" 2L (applied ~__context other) ;
+      Alcotest.(check int64)
+        "the failing card is still owed" 1L
+        (applied ~__context failing)
+  | _ ->
+      Alcotest.fail "both cards must be met once"
+
+let raising calls ~held:_ ~pgpu:_ = incr calls ; failwith "a card's crash"
+
+(* Planted fault: the exception is dropped without a count or a retry *)
+let a_card_whose_converge_raises_counts_as_a_failed_pass () =
+  let __context = owed_setup () in
+  let (_ : API.ref_PGPU) = owed_card ~__context () in
+  let calls = ref 0 in
+  let retries = ref 0 in
+  failing_passes ~__context ~converge:(raising calls) ~retries 1 ;
+  Alcotest.(check int) "converged once" 1 !calls ;
+  Alcotest.(check int) "the pass asked for a retry" 1 !retries
+
+(* Planted fault: the count does not stop the retries of a card that raises *)
+let the_cap_stops_the_retries_of_a_card_whose_converge_raises () =
+  let cap = Xapi_host.gpu_drain_attempt_cap in
+  let __context = owed_setup () in
+  let (_ : API.ref_PGPU) = owed_card ~__context () in
+  let calls = ref 0 in
+  let retries = ref 0 in
+  failing_passes ~__context ~converge:(raising calls) ~retries cap ;
+  Alcotest.(check int) "converged cap times" cap !calls ;
+  Alcotest.(check int) "retried until the cap pass" (cap - 1) !retries ;
+  failing_passes ~__context ~converge:(raising calls) ~retries 1 ;
+  Alcotest.(check int) "the next pass does not converge" cap !calls ;
+  Alcotest.(check int) "and asks for no retry" (cap - 1) !retries
+
+let the_shared_loop_runs_every_card_and_answers_the_first_failure () =
+  let __context = owed_setup () in
+  let cards =
+    List.map
+      (fun pci_id ->
+        let pgpu = owed_card ~__context ~pci_id () in
+        let pci = Db.PGPU.get_PCI ~__context ~self:pgpu in
+        (pgpu, Db.PCI.get_record ~__context ~self:pci)
+      )
+      ["0000:01:00.0"; "0000:02:00.0"; "0000:03:00.0"]
+  in
+  let ran = ref [] in
+  let run pgpu =
+    ran := pgpu :: !ran ;
+    failwith (Ref.string_of pgpu)
+  in
+  let failures = Xapi_host.converge_cards ~__context ~cards ~run in
+  Alcotest.(check int) "every card ran" 3 (List.length !ran) ;
+  Alcotest.(check int) "every failure answered" 3 (List.length failures) ;
+  match (failures, cards) with
+  | (_, Failure message, _) :: _, (pgpu, _) :: _ ->
+      Alcotest.(check string) "the first failure" (Ref.string_of pgpu) message
+  | (_, e, _) :: _, _ ->
+      Alcotest.failf "another exception: %s" (Printexc.to_string e)
+  | [], _ ->
+      Alcotest.fail "no failure answered"
+
+(* Planted fault: the evaluation converges the cards though none was read *)
+let an_evaluation_that_read_no_gpu_converges_no_card () =
+  let __context = owed_setup () in
+  let (_ : API.ref_PGPU) = owed_card ~__context () in
+  let converge, converged = counted Xapi_gpu_converge.Done in
+  let turn_off, turned_off = counted Xapi_gpu_converge.Done in
+  evaluate_owed ~start_sync:`Held_back ~__context ~converge ~turn_off () ;
+  Alcotest.(check int) "converged no card" 0 !converged ;
+  Alcotest.(check int) "turned off no card" 0 !turned_off
+
+(* The evaluation's read leaves a GPU unread, as when the GPU lock stays busy
+   for it: the arm that asks for a retry, with nothing converged. Planted
+   fault: the evaluation converges the cards in this arm *)
+let an_evaluation_that_left_a_gpu_unread_converges_no_card () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context () in
+  let read ~__context:_ ~host:_ ~read_card:_ = [pgpu] in
+  let retries = ref 0 in
+  let converge, converged = counted Xapi_gpu_converge.Done in
+  let turn_off, turned_off = counted Xapi_gpu_converge.Done in
+  evaluate_owed ~read ~__context ~converge ~turn_off
+    ~retry:(fun () -> incr retries)
+    () ;
+  Alcotest.(check int) "converged no card" 0 !converged ;
+  Alcotest.(check int) "turned off no card" 0 !turned_off ;
+  Alcotest.(check int) "the evaluation asks for a retry" 1 !retries ;
+  Alcotest.(check int64) "applied as before" 1L (applied ~__context pgpu)
+
+(* A second host that is at a newer version than this one: this host is behind
+   the pool's newest version *)
+let make_this_host_behind ~__context =
+  let this = Helpers.get_localhost ~__context in
+  let other = make_host ~__context () in
+  List.iter
+    (fun host ->
+      set_host_version ~__context ~host ~key:Xapi_globs._platform_version
+        "1.0.0" ;
+      set_host_version ~__context ~host ~key:Xapi_globs._xapi_version "1.0"
+    )
+    [this; other] ;
+  set_host_version ~__context ~host:other ~key:Xapi_globs._xapi_version "99.0"
+
+(* Planted fault: the check of the host's version in [converge_by_intent] is
+   deleted; the card is then converged *)
+let a_converge_on_a_host_behind_the_newest_version_reads_nothing_and_runs_no_step
+    () =
+  let __context = owed_setup () in
+  make_this_host_behind ~__context ;
+  let pgpu = owed_card ~__context ~intent:`enabled () in
+  let retries = ref 0 in
+  evaluate_owed ~__context ~converge:(not_called "converge")
+    ~turn_off:(not_called "turn_off")
+    ~retry:(fun () -> incr retries)
+    () ;
+  Alcotest.(check int64) "still owed" 1L (applied ~__context pgpu) ;
+  Alcotest.(check int) "asks no retry" 0 !retries
+
+(* Planted fault: the answer is [Failed], or the update check is deleted *)
+let a_tear_down_on_the_newest_host_during_an_update_runs_no_step_and_asks_a_retry
+    () =
+  let __context = owed_setup () in
+  mark_rolling_upgrade ~__context ;
+  let pgpu = owed_card ~__context ~intent:`disabled () in
+  let retries = ref 0 in
+  evaluate_owed ~__context ~converge:(not_called "converge")
+    ~turn_off:(not_called "turn_off")
+    ~retry:(fun () -> incr retries)
+    () ;
+  Alcotest.(check int64) "still owed" 1L (applied ~__context pgpu) ;
+  Alcotest.(check int) "asks a retry" 1 !retries
+
+(* Planted fault: [asks_retry] answers true for the owed case, so that the cap
+   holds the card after its passes *)
+let a_tear_down_owed_during_an_update_is_not_held_by_the_attempt_cap () =
+  let cap = Xapi_host.gpu_drain_attempt_cap in
+  let __context = owed_setup () in
+  mark_rolling_upgrade ~__context ;
+  let (_ : API.ref_PGPU) = owed_card ~__context ~intent:`disabled () in
+  let retries = ref 0 in
+  for _ = 1 to cap + 1 do
+    evaluate_owed ~__context ~converge:(not_called "converge")
+      ~turn_off:(not_called "turn_off")
+      ~retry:(fun () -> incr retries)
+      ()
+  done ;
+  Alcotest.(check int) "every pass asks a retry" (cap + 1) !retries
+
+(* Planted fault: the update check is applied to [enabled] requests too *)
+let an_enabled_card_on_the_newest_host_converges_during_an_update () =
+  let __context = owed_setup () in
+  mark_rolling_upgrade ~__context ;
+  let pgpu = owed_card ~__context ~intent:`enabled () in
+  let converge, calls = counted Xapi_gpu_converge.Done in
+  evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int) "converged once" 1 !calls ;
+  Alcotest.(check int64) "applied caught up" 2L (applied ~__context pgpu)
+
+(* The cards that an evaluation converged, in the order met *)
+let converged_cards () =
+  let met = ref [] in
+  ( (fun ~held:_ ~pgpu ->
+      met := pgpu :: !met ;
+      Xapi_gpu_converge.Done
+    )
+  , fun () -> List.rev !met
+  )
+
+let a_card_not_bound_to_nvidia ~__context =
+  let host = Helpers.get_localhost ~__context in
+  let pCI =
+    make_pci ~__context ~host ~vendor_id:"10de" ~driver_name:"vfio-pci"
+      ~pci_id:"0000:09:00.0" ()
+  in
+  let pgpu = make_pgpu ~__context ~pCI ~host () in
+  Db.PGPU.set_partition_requested ~__context ~self:pgpu ~value:2L ;
+  Db.PGPU.set_partition_applied ~__context ~self:pgpu ~value:2L ;
+  pgpu
+
+(* Planted fault: the cards that [take_request_for_every_card] counts are all
+   of the host's, not those bound to the driver *)
+let a_request_for_every_card_requests_every_card_bound_to_the_nvidia_driver () =
+  let __context = owed_setup () in
+  let one = owed_card ~__context ~pci_id:"0000:01:00.0" ~applied:2L () in
+  let two = owed_card ~__context ~pci_id:"0000:02:00.0" ~applied:2L () in
+  let other = a_card_not_bound_to_nvidia ~__context in
+  Atomic.set Xapi_host.every_card_requested true ;
+  let converge, met = converged_cards () in
+  evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check (list int64))
+    "the requests of the bound cards, and the other card's" [3L; 3L; 2L]
+    (List.map
+       (fun self -> Db.PGPU.get_partition_requested ~__context ~self)
+       [one; two; other]
+    ) ;
+  Alcotest.(check int) "both bound cards converged" 2 (List.length (met ()))
+
+(* Planted fault: the flag is not cleared when the evaluation takes it *)
+let a_second_request_for_every_card_requests_every_card_again () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~applied:2L () in
+  let converge, calls = counted Xapi_gpu_converge.Done in
+  let evaluate () =
+    Atomic.set Xapi_host.every_card_requested true ;
+    evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") ()
+  in
+  evaluate () ;
+  evaluate () ;
+  Alcotest.(check int) "converged each time" 2 !calls ;
+  Alcotest.(check int64)
+    "requested twice" 4L
+    (Db.PGPU.get_partition_requested ~__context ~self:pgpu)
+
+(* Planted fault: the request is taken before a successful read, so that an
+   evaluation that could not read loses it *)
+let the_request_for_every_card_survives_an_evaluation_that_could_not_read_the_gpus
+    () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~applied:2L () in
+  Atomic.set Xapi_host.every_card_requested true ;
+  let read ~__context:_ ~host:_ ~read_card:_ = [pgpu] in
+  evaluate_owed ~read ~__context ~converge:(not_called "converge")
+    ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int64)
+    "requested although unread" 3L
+    (Db.PGPU.get_partition_requested ~__context ~self:pgpu) ;
+  let converge, calls = counted Xapi_gpu_converge.Done in
+  evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int) "converged by the next evaluation" 1 !calls ;
+  Alcotest.(check int64) "applied caught up" 3L (applied ~__context pgpu)
+
+(* A host that cannot apply now, for example for a missing helper, keeps the
+   request for the evaluation that can. Planted fault: the evaluation takes the
+   flag in its switch-off arm, and counts the cards or clears the flag *)
+let a_switch_off_requests_no_card_and_keeps_the_request_for_a_later_switch_on ()
+    =
+  let __context = make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  Atomic.set Xapi_host.every_card_requested true ;
+  let (_ : string) =
+    nvidia_host_reason ~__context (fun () ->
+        Xapi_host.apply_gpu_partitioning ~__context ~host
+    )
+  in
+  Alcotest.(check (list int64))
+    "no card was requested" [0L]
+    (List.map
+       (fun self -> Db.PGPU.get_partition_requested ~__context ~self)
+       (Db.Host.get_PGPUs ~__context ~self:host)
+    ) ;
+  Alcotest.(check bool)
+    "the request waits for a later switch-on" true
+    (Atomic.exchange Xapi_host.every_card_requested false)
+
+(* Planted fault: [~nothing] gives an owed answer, so that the request is never
+   marked applied *)
+let a_card_with_nothing_to_apply_is_not_owed_after_a_switch_on () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~intent:`adopted ~applied:2L () in
+  Atomic.set Xapi_host.every_card_requested true ;
+  evaluate_owed ~__context ~converge:(not_called "converge")
+    ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int64) "applied caught up" 3L (applied ~__context pgpu)
+
+(* Planted fault: [sync_gpu_partitioning] asks for an evaluation without the
+   request for every card, as it did before the start made every card owed *)
+let xapis_start_requests_every_card () =
+  let __context = make_test_database () in
+  Atomic.set Xapi_host.every_card_requested false ;
+  Xapi_host.sync_gpu_partitioning ~__context ;
+  Alcotest.(check bool)
+    "every card is requested" true
+    (Atomic.exchange Xapi_host.every_card_requested false)
+
+(* Planted fault: [apply_gpu_partitioning] asks for an evaluation without the
+   request for every card *)
+let the_pools_switch_on_requests_every_card () =
+  let __context = make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  Atomic.set Xapi_host.every_card_requested false ;
+  let (_ : string) =
+    nvidia_host_reason ~__context (fun () ->
+        Xapi_host.apply_gpu_partitioning ~__context ~host
+    )
+  in
+  Alcotest.(check bool)
+    "every card is requested" true
+    (Atomic.exchange Xapi_host.every_card_requested false)
+
+(* Planted fault: the version check is after the start-sync refusal, so the
+   card is answered as failed, and counted toward the cap *)
+let a_converge_on_a_host_held_back_at_its_start_is_owed_not_failed () =
+  let __context = owed_setup () in
+  make_this_host_behind ~__context ;
+  let pgpu = owed_card ~__context ~intent:`enabled () in
+  let retries = ref 0 in
+  evaluate_owed ~start_sync:`Held_back ~__context
+    ~converge:(not_called "converge") ~turn_off:(not_called "turn_off")
+    ~retry:(fun () -> incr retries)
+    () ;
+  Alcotest.(check int64) "still owed" 1L (applied ~__context pgpu) ;
+  Alcotest.(check int) "asks no retry" 0 !retries
+
+(* The card is held during an update, as a behind host holds it, and converges
+   at the start of the host once it is at the newest version. Planted fault:
+   the start's request is not made, so that the card stays owed *)
+let an_upgraded_hosts_start_converges_a_card_held_during_the_update () =
+  let __context = owed_setup () in
+  make_this_host_behind ~__context ;
+  let pgpu = owed_card ~__context ~applied:2L () in
+  Atomic.set Xapi_host.every_card_requested true ;
+  evaluate_owed ~__context ~converge:(not_called "converge")
+    ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int64) "owed while behind" 2L (applied ~__context pgpu) ;
+  let this = Helpers.get_localhost ~__context in
+  set_host_version ~__context ~host:this ~key:Xapi_globs._xapi_version "99.0" ;
+  Atomic.set Xapi_host.every_card_requested true ;
+  let converge, calls = counted Xapi_gpu_converge.Done in
+  evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int) "converged at the newest version" 1 !calls ;
+  Alcotest.(check int64) "applied caught up" 4L (applied ~__context pgpu)
+
+(* The alerts that [f] sends: the message name and the body of each *)
+let alerts_sent f =
+  let sent = ref [] in
+  let saved = !Xapi_host.send_alert in
+  (Xapi_host.send_alert :=
+     fun ~msg:(name, (_ : int64)) ~cls ~obj_uuid ~body ->
+       if cls <> `Host then Alcotest.fail "the alert is not on the host" ;
+       sent := (name, obj_uuid, body) :: !sent
+  ) ;
+  Fun.protect ~finally:(fun () -> Xapi_host.send_alert := saved) f ;
+  List.rev !sent
+
+let passes ~__context ~converge n =
+  for _ = 1 to n do
+    evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") ()
+  done
+
+let the_message = "GPU_PARTITIONING_NOT_CONVERGED"
+
+(* Planted fault: the card is told on every pass that finds it held *)
+let a_card_held_at_the_attempt_cap_is_told_in_one_host_message () =
+  let cap = Xapi_host.gpu_drain_attempt_cap in
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context () in
+  let converge, (_ : int ref) =
+    counted Xapi_gpu_converge.(Failed (Not_read "x"))
+  in
+  let sent = alerts_sent (fun () -> passes ~__context ~converge cap) in
+  match sent with
+  | [(name, obj_uuid, body)] ->
+      Alcotest.(check string) "the message" the_message name ;
+      Alcotest.(check string)
+        "on this host"
+        (Db.Host.get_uuid ~__context ~self:(Helpers.get_localhost ~__context))
+        obj_uuid ;
+      Alcotest.(check bool)
+        "it names the GPU and the helper's error" true
+        (Astring.String.is_infix
+           ~affix:(Db.PGPU.get_uuid ~__context ~self:pgpu)
+           body
+        && Astring.String.is_infix
+             ~affix:Api_errors.gpu_partition_helper_unavailable body
+        )
+  | _ ->
+      Alcotest.failf "expected one message, got %d" (List.length sent)
+
+(* Planted fault: the message is sent for each card *)
+let two_cards_held_in_one_pass_are_told_in_one_message () =
+  let cap = Xapi_host.gpu_drain_attempt_cap in
+  let __context = owed_setup () in
+  let one = owed_card ~__context ~pci_id:"0000:01:00.0" () in
+  let two = owed_card ~__context ~pci_id:"0000:02:00.0" () in
+  let converge, (_ : int ref) =
+    counted Xapi_gpu_converge.(Failed (Not_read "x"))
+  in
+  let sent = alerts_sent (fun () -> passes ~__context ~converge cap) in
+  match sent with
+  | [(_, _, body)] ->
+      List.iter
+        (fun pgpu ->
+          Alcotest.(check bool)
+            "the message names the GPU" true
+            (Astring.String.is_infix
+               ~affix:(Db.PGPU.get_uuid ~__context ~self:pgpu)
+               body
+            )
+        )
+        [one; two]
+  | _ ->
+      Alcotest.failf "expected one message, got %d" (List.length sent)
+
+(* Planted fault: the card is told at its first failed pass *)
+let a_card_being_retried_is_not_told () =
+  let cap = Xapi_host.gpu_drain_attempt_cap in
+  let __context = owed_setup () in
+  let (_ : API.ref_PGPU) = owed_card ~__context () in
+  let converge, (_ : int ref) =
+    counted Xapi_gpu_converge.(Failed (Not_read "x"))
+  in
+  let sent = alerts_sent (fun () -> passes ~__context ~converge (cap - 1)) in
+  Alcotest.(check int) "no message" 0 (List.length sent)
+
+(* Planted fault: [asks_retry] answers true for a busy VF set-up *)
+let a_busy_card_is_not_told () =
+  let cap = Xapi_host.gpu_drain_attempt_cap in
+  let __context = owed_setup () in
+  let (_ : API.ref_PGPU) = owed_card ~__context () in
+  let converge, (_ : int ref) =
+    counted Xapi_gpu_converge.(Failed (Vfs_not_enabled Vf_busy))
+  in
+  let sent = alerts_sent (fun () -> passes ~__context ~converge (cap + 1)) in
+  Alcotest.(check int) "no message" 0 (List.length sent)
+
+(* Planted fault: the told card is forgotten when the count is kept *)
+let a_held_card_is_told_once_per_request () =
+  let cap = Xapi_host.gpu_drain_attempt_cap in
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context () in
+  let converge, (_ : int ref) =
+    counted Xapi_gpu_converge.(Failed (Not_read "x"))
+  in
+  let sent = alerts_sent (fun () -> passes ~__context ~converge (cap + 3)) in
+  Alcotest.(check int) "told once" 1 (List.length sent) ;
+  Db.PGPU.set_partition_requested ~__context ~self:pgpu ~value:3L ;
+  let sent = alerts_sent (fun () -> passes ~__context ~converge cap) in
+  Alcotest.(check int) "told again for the new request" 1 (List.length sent)
+
+(* A card whose request is owed while a VM with a vGPU uses it: the evaluation
+   finds the card occupied. The VM then halts, and the wake that the halt
+   causes runs the evaluation again, which now finds the card free. Gives the
+   card's applied count after the first evaluation and after the halt *)
+let applied_before_and_after_the_vm_stops ~__context ~pgpu =
+  let vm = make_vm ~__context () in
+  let gPU_group = make_gpu_group ~__context () in
+  let _type = make_vgpu_type ~__context ~implementation:`nvidia () in
+  let (_ : API.ref_VGPU) = make_vgpu ~__context ~vM:vm ~gPU_group ~_type () in
+  let occupied = ref true in
+  let converge ~held:_ ~pgpu:_ =
+    if !occupied then
+      Xapi_gpu_converge.(Owed Occupied)
+    else
+      Xapi_gpu_converge.Done
+  in
+  let evaluate () =
+    evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") ()
+  in
+  evaluate () ;
+  let before = applied ~__context pgpu in
+  Xapi_gpu_partition.set_evaluation_waker evaluate ;
+  Fun.protect
+    ~finally:(fun () -> Xapi_gpu_partition.set_evaluation_waker ignore)
+    (fun () ->
+      occupied := false ;
+      Xapi_vm_lifecycle.force_state_reset ~__context ~self:vm ~value:`Halted
+    ) ;
+  (before, applied ~__context pgpu)
+
+(* Planted fault: the call in the release block is removed, or wakes only a
+   leaving host; the card then stays owed after the VM stops *)
+let a_card_deferred_for_a_vm_converges_at_the_wake_after_the_vm_stops () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context () in
+  Alcotest.(check (pair int64 int64))
+    "applied while the VM runs, and after it stops" (1L, 2L)
+    (applied_before_and_after_the_vm_stops ~__context ~pgpu)
+
+(* Planted fault: the same as above, and the card with partition rows is
+   read as one with nothing to make *)
+let a_partition_created_while_a_vm_used_the_card_is_made_after_the_vm_stops () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~intent:`inherited () in
+  let (_ : API.ref_GPU_partition) =
+    make_gpu_partition ~__context ~pGPU:pgpu ()
+  in
+  Alcotest.(check (pair int64 int64))
+    "applied while the VM runs, and after it stops" (1L, 2L)
+    (applied_before_and_after_the_vm_stops ~__context ~pgpu)
+
+let owed_request_tests =
+  List.map
+    (fun (name, test) -> (name, `Quick, test))
+    [
+      ( "a card deferred for a VM converges at the wake after the VM stops"
+      , a_card_deferred_for_a_vm_converges_at_the_wake_after_the_vm_stops
+      )
+    ; ( "a partition created while a VM used the card is made after the VM stops"
+      , a_partition_created_while_a_vm_used_the_card_is_made_after_the_vm_stops
+      )
+    ; ( "the evaluation converges a card whose request is owed"
+      , the_evaluation_converges_a_card_whose_request_is_owed
+      )
+    ; ( "the evaluation leaves a card whose request is applied alone"
+      , the_evaluation_leaves_a_card_whose_request_is_applied_alone
+      )
+    ; ( "the evaluation turns off an owed card whose intent is disabled"
+      , the_evaluation_turns_off_an_owed_card_whose_intent_is_disabled
+      )
+    ; ( "a card that keeps failing is converged at most cap times, then held"
+      , a_card_that_keeps_failing_is_converged_at_most_cap_times_then_held
+      )
+    ; ( "a new request on a held card counts again from none"
+      , a_new_request_on_a_held_card_counts_again_from_none
+      )
+    ; ( "a pass that asks no retry resets the count"
+      , a_pass_that_asks_no_retry_resets_the_count
+      )
+    ; ( "a request with nothing to apply is not owed"
+      , a_request_with_nothing_to_apply_is_not_owed
+      )
+    ; ( "inherited on a card with rows converges it divided"
+      , inherited_on_a_card_with_rows_converges_it_divided
+      )
+    ; ( "inherited on a card with no rows is left as it is"
+      , inherited_on_a_card_with_no_rows_is_left_as_it_is
+      )
+    ; ( "one card's exception does not stop the next card"
+      , one_cards_exception_does_not_stop_the_next_card
+      )
+    ; ( "a card whose converge raises counts as a failed pass"
+      , a_card_whose_converge_raises_counts_as_a_failed_pass
+      )
+    ; ( "the cap stops the retries of a card whose converge raises"
+      , the_cap_stops_the_retries_of_a_card_whose_converge_raises
+      )
+    ; ( "the shared loop runs every card and answers the first failure"
+      , the_shared_loop_runs_every_card_and_answers_the_first_failure
+      )
+    ; ( "an evaluation that read no GPU converges no card"
+      , an_evaluation_that_read_no_gpu_converges_no_card
+      )
+    ; ( "an evaluation that left a GPU unread converges no card"
+      , an_evaluation_that_left_a_gpu_unread_converges_no_card
+      )
+    ; ( "a converge on a host behind the newest version reads nothing and runs \
+         no step"
+      , a_converge_on_a_host_behind_the_newest_version_reads_nothing_and_runs_no_step
+      )
+    ; ( "a tear-down on the newest host during an update runs no step and asks \
+         a retry"
+      , a_tear_down_on_the_newest_host_during_an_update_runs_no_step_and_asks_a_retry
+      )
+    ; ( "a tear-down owed during an update is not held by the attempt cap"
+      , a_tear_down_owed_during_an_update_is_not_held_by_the_attempt_cap
+      )
+    ; ( "an enabled card on the newest host converges during an update"
+      , an_enabled_card_on_the_newest_host_converges_during_an_update
+      )
+    ; ( "a request for every card requests every card bound to the nvidia driver"
+      , a_request_for_every_card_requests_every_card_bound_to_the_nvidia_driver
+      )
+    ; ( "a repeated switch-on requests every card again"
+      , a_second_request_for_every_card_requests_every_card_again
+      )
+    ; ("xapi's start requests every card", xapis_start_requests_every_card)
+    ; ( "the pool's switch-on requests every card"
+      , the_pools_switch_on_requests_every_card
+      )
+    ; ( "a converge on a host held back at its start is owed, not failed"
+      , a_converge_on_a_host_held_back_at_its_start_is_owed_not_failed
+      )
+    ; ( "a switch-off requests no card and keeps the request for a later \
+         switch-on"
+      , a_switch_off_requests_no_card_and_keeps_the_request_for_a_later_switch_on
+      )
+    ; ( "the request for every card survives an evaluation that could not read \
+         the GPUs"
+      , the_request_for_every_card_survives_an_evaluation_that_could_not_read_the_gpus
+      )
+    ; ( "a card with nothing to apply is not owed after a switch-on"
+      , a_card_with_nothing_to_apply_is_not_owed_after_a_switch_on
+      )
+    ; ( "an upgraded host's start converges a card held during the update"
+      , an_upgraded_hosts_start_converges_a_card_held_during_the_update
+      )
+    ; ( "a card held at the attempt cap is told in one host message"
+      , a_card_held_at_the_attempt_cap_is_told_in_one_host_message
+      )
+    ; ( "two cards held in one pass are told in one message"
+      , two_cards_held_in_one_pass_are_told_in_one_message
+      )
+    ; ("a card being retried is not told", a_card_being_retried_is_not_told)
+    ; ("a busy card is not told", a_busy_card_is_not_told)
+    ; ( "a held card is told once per request"
+      , a_held_card_is_told_once_per_request
+      )
+    ]
 
 let test =
   ("test_host_join_restriction", `Quick, test_host_join_restriction)
@@ -1369,3 +2274,4 @@ let test =
       ; ("start: no engaged file, so xapi does not take the lock", false)
       ]
   @ gpu_partitioning_tests
+  @ owed_request_tests

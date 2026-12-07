@@ -181,7 +181,7 @@ let rec replaced path value rpc =
 let not_declared (r : Probe.reply) =
   ["command"]
   :: Option.fold ~none:[]
-       ~some:(fun _ -> [["data"; "geometry"; "profiles"]])
+       ~some:(fun _ -> [["data"; "geometry"; "type_profiles"]])
        r.data.geometry
 
 (* The members that a page after the first keeps: those of the envelope's
@@ -416,6 +416,12 @@ let decoding =
       ^ "\n"
       )
       (helper_said (Known Schema_unsupported))
+  ; reads "a card with none carved that lists a GPU instance is refused"
+      [
+        with_geometry Wire.Geometry.Profiles_status.Ok (Value [gpu_instance])
+          mig_on_none_carved
+      ]
+      refused
   ; reads "a reply for another card is refused" ~asked:"0000:27:00.0"
       [partitions] refused
   ; reads "partitions without a GPU instance are refused" [later_page] refused
@@ -819,6 +825,7 @@ let the_start_up_read_records_the_partitions_it_reads () =
   let __context = Test_common.make_test_database () in
   let host = Helpers.get_localhost ~__context in
   let self = gpu ~__context ~host card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`enabled ;
   let run _ = Ok {exit= Some 0; stdout= lines [partitions]} in
   let (_ : API.ref_PGPU list) =
     Gpu_partition_helper.(
@@ -861,6 +868,252 @@ let a_read_refused_at_the_lock_wait_writes_nothing_and_is_reported () =
     , Db.PGPU.get_partition_mode ~__context ~self:middle
       |> API.partition_mode_to_string
     )
+
+(* One GPU of the host, bound to nvidia, asking [request] and holding [rows]
+   partition rows, read once with the helper answering [reply]. The alerts sent
+   are collected instead of sent *)
+let read_asking ?(rows = 0) ~request reply f =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let self = gpu ~__context ~host card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:request ;
+  for _ = 1 to rows do
+    let (_ : API.ref_GPU_partition) =
+      Test_common.make_gpu_partition ~__context ~pGPU:self ()
+    in
+    ()
+  done ;
+  let sent = ref [] in
+  let send ~msg:(name, _) ~cls:_ ~obj_uuid:_ ~body =
+    sent := (name, body) :: !sent
+  in
+  let read ?(answer = reply) () =
+    let run _ = Ok {exit= Some 0; stdout= lines [answer]} in
+    Gpu_partition_helper.(
+      read_cards_at_start ~__context ~host
+        ~read_card:(read_card ~run ~lock_args:no_lock_args)
+    )
+  in
+  let saved = !Gpu_partition_helper.send_alert in
+  Gpu_partition_helper.send_alert := send ;
+  Fun.protect
+    ~finally:(fun () -> Gpu_partition_helper.send_alert := saved)
+    (fun () -> f ~__context ~self ~read ~sent)
+
+let profiles_of ~__context self =
+  Db.PGPU.get_partitions ~__context ~self
+  |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
+
+let states_of ~__context self =
+  Db.PGPU.get_partitions ~__context ~self
+  |> List.map (fun self ->
+      API.gpu_partition_state_to_string
+        (Db.GPU_partition.get_state ~__context ~self)
+  )
+
+let read_once ~request ?rows reply f =
+  read_asking ?rows ~request reply (fun ~__context ~self ~read ~sent ->
+      let (_ : API.ref_PGPU list) = read () in
+      f ~__context ~self ~sent:!sent
+  )
+
+(* Planted fault: [new_rows_for] gives [`Record] for [`disabled] *)
+let a_read_of_a_card_whose_request_is_disabled_records_no_hand_made_partition ()
+    =
+  read_once ~request:`disabled partitions (fun ~__context ~self ~sent:_ ->
+      Alcotest.(check (list string))
+        "the GPU's rows" []
+        (profiles_of ~__context self)
+  )
+
+(* Planted fault: [new_rows_for] gives [`Record] for [`inherited] whatever the
+   card's rows, as the read did before it looked at the request *)
+let a_read_of_an_inherited_card_with_no_rows_records_no_hand_made_partition () =
+  read_once ~request:`inherited partitions (fun ~__context ~self ~sent:_ ->
+      Alcotest.(check (list string))
+        "the GPU's rows" []
+        (profiles_of ~__context self)
+  )
+
+(* Planted fault: [apply_manual] returns before its state updates when it is
+   asked to withhold, so that the existing row stays present *)
+let a_read_still_marks_the_existing_rows_of_a_card_whose_request_is_disabled ()
+    =
+  read_once ~request:`disabled ~rows:1 none_carved
+    (fun ~__context ~self ~sent:_ ->
+      Alcotest.(check (list string))
+        "the row's state" ["pending"]
+        (states_of ~__context self)
+  )
+
+(* Planted fault: [tell_not_recorded] sends at every read, without comparing
+   with what it told before *)
+let a_withheld_partition_is_told_once_in_a_message () =
+  read_asking ~request:`disabled partitions
+  @@ fun ~__context ~self ~read ~sent ->
+  let (_ : API.ref_PGPU list) = read () in
+  let (_ : API.ref_PGPU list) = read () in
+  let uuid = Db.PGPU.get_uuid ~__context ~self in
+  Alcotest.(check (list (pair string bool)))
+    "the messages sent, and whether each names the GPU's xe key"
+    [(fst Api_messages.gpu_partitions_not_recorded, true)]
+    (List.map
+       (fun (name, body) ->
+         ( name
+         , String.starts_with
+             ~prefix:
+               (Printf.sprintf
+                  "GPU %s holds partitions that no GPU partition records" uuid
+               )
+             body
+           && Astring.String.is_infix
+                ~affix:
+                  (Printf.sprintf
+                     "xe pgpu-param-set uuid=%s partition-mode-intent=enabled"
+                     uuid
+                  )
+                body
+         )
+       )
+       !sent
+    )
+
+(* The alert sent at a read of a card that shows partitions, under [request] *)
+let alert_body ?rows ~request () =
+  read_asking ?rows ~request partitions
+  @@ fun ~__context:_ ~self:_ ~read ~sent ->
+  let (_ : API.ref_PGPU list) = read () in
+  match !sent with
+  | [(_, body)] ->
+      body
+  | other ->
+      Alcotest.failf "%d alerts were sent, not one" (List.length other)
+
+let names_the_command ?rows ~request intent =
+  let body = alert_body ?rows ~request () in
+  Astring.String.is_infix
+    ~affix:
+      (Printf.sprintf "partition-mode-intent=%s"
+         (API.partition_mode_intent_to_string intent)
+      )
+    body
+
+(* Planted fault: [next_step_of] names only [enabled], as it did before *)
+let the_alert_for_a_disabled_card_offers_enabled_and_adopted () =
+  Alcotest.(check (pair bool bool))
+    "the alert names enabled, and adopted" (true, true)
+    ( names_the_command ~request:`disabled `enabled
+    , names_the_command ~request:`disabled `adopted
+    )
+
+(* Planted fault: [next_step_of] offers [adopted] whether or not the GPU holds
+   rows. The setter refuses [adopted] for a GPU that holds rows *)
+let the_alert_for_a_disabled_card_that_holds_rows_offers_enabled_not_adopted ()
+    =
+  Alcotest.(check (pair bool bool))
+    "the alert names enabled, and not adopted" (true, false)
+    ( names_the_command ~rows:1 ~request:`disabled `enabled
+    , names_the_command ~rows:1 ~request:`disabled `adopted
+    )
+
+(* Planted fault: [next_step_of] names only [enabled] for [`inherited] *)
+let the_alert_for_an_inherited_card_offers_enabled_and_adopted () =
+  Alcotest.(check (pair bool bool))
+    "the alert names enabled, and adopted" (true, true)
+    ( names_the_command ~request:`inherited `enabled
+    , names_the_command ~request:`inherited `adopted
+    )
+
+(* Planted fault: [tell_not_recorded] forgets nothing when a read withholds
+   none, or when the request changes, so that a later withheld partition is not
+   told again *)
+let a_changed_request_tells_the_same_partition_again () =
+  read_asking ~request:`inherited partitions
+  @@ fun ~__context ~self ~read ~sent ->
+  let (_ : API.ref_PGPU list) = read () in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`disabled ;
+  let (_ : API.ref_PGPU list) = read () in
+  Alcotest.(check int) "the messages sent" 2 (List.length !sent)
+
+(* Planted fault: [tell_not_recorded] keeps what it told when a read withholds
+   nothing, so that a partition that is withheld again later is not told *)
+let a_partition_withheld_again_after_a_read_that_withheld_none_is_told_again ()
+    =
+  read_asking ~request:`disabled partitions
+  @@ fun ~__context:_ ~self:_ ~read ~sent ->
+  let (_ : API.ref_PGPU list) = read () in
+  let (_ : API.ref_PGPU list) = read ~answer:none_carved () in
+  let (_ : API.ref_PGPU list) = read () in
+  Alcotest.(check int) "the messages sent" 2 (List.length !sent)
+
+(* Planted fault: [new_rows_for] gives [`Withhold] for [`enabled] *)
+let a_read_of_a_card_whose_request_is_enabled_records_its_hand_made_partitions
+    () =
+  read_once ~request:`enabled partitions (fun ~__context ~self ~sent ->
+      Alcotest.(check (pair (list string) int))
+        "the GPU's rows, and the messages sent" (["MIG 1g.24gb"], 0)
+        (profiles_of ~__context self, List.length sent)
+  )
+
+(* Planted fault: the read of an [`inherited] card with no rows is made again
+   after the request is set to [`enabled] with [`Withhold], so that the layout
+   is never recorded *)
+let enabled_on_a_hand_divided_card_keeps_its_partitions () =
+  read_asking ~request:`inherited partitions
+  @@ fun ~__context ~self ~read ~sent:_ ->
+  let (_ : API.ref_PGPU list) = read () in
+  let before = profiles_of ~__context self in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`enabled ;
+  let (_ : API.ref_PGPU list) = read () in
+  Alcotest.(check (pair (list string) (list string)))
+    "the rows before and after the request is set to enabled"
+    ([], ["MIG 1g.24gb"])
+    (before, profiles_of ~__context self)
+
+let recording_by_request =
+  Alcotest.
+    [
+      test_case
+        "a read of a card whose request is disabled records no hand-made \
+         partition"
+        `Quick
+        a_read_of_a_card_whose_request_is_disabled_records_no_hand_made_partition
+    ; test_case
+        "a read of an inherited card with no rows records no hand-made \
+         partition"
+        `Quick
+        a_read_of_an_inherited_card_with_no_rows_records_no_hand_made_partition
+    ; test_case
+        "a read still marks the existing rows of a card whose request is \
+         disabled"
+        `Quick
+        a_read_still_marks_the_existing_rows_of_a_card_whose_request_is_disabled
+    ; test_case "a withheld partition is told once in a message" `Quick
+        a_withheld_partition_is_told_once_in_a_message
+    ; test_case "the alert for a disabled card offers enabled and adopted"
+        `Quick the_alert_for_a_disabled_card_offers_enabled_and_adopted
+    ; test_case
+        "the alert for a disabled card that holds rows offers enabled, not \
+         adopted"
+        `Quick
+        the_alert_for_a_disabled_card_that_holds_rows_offers_enabled_not_adopted
+    ; test_case "the alert for an inherited card offers enabled and adopted"
+        `Quick the_alert_for_an_inherited_card_offers_enabled_and_adopted
+    ; test_case "a changed request tells the same partition again" `Quick
+        a_changed_request_tells_the_same_partition_again
+    ; test_case
+        "a partition withheld again after a read that withheld none is told \
+         again"
+        `Quick
+        a_partition_withheld_again_after_a_read_that_withheld_none_is_told_again
+    ; test_case
+        "a read of a card whose request is enabled records its hand-made \
+         partitions"
+        `Quick
+        a_read_of_a_card_whose_request_is_enabled_records_its_hand_made_partitions
+    ; test_case "enabled on a hand-divided card keeps its partitions" `Quick
+        enabled_on_a_hand_divided_card_keeps_its_partitions
+    ]
 
 let starting_up =
   Alcotest.
@@ -999,6 +1252,107 @@ let reads_case_and_creatable name pages expected =
   |> Alcotest.(check (pair reading creatable_view))
        "case, partition mode and creatable vGPU types" expected
 
+(* Fault: the mode view reads the catalogue's member, so a catalogue that
+   cannot be decoded makes the mode unreadable. A page whose [profiles]
+   member is not a list costs only the catalogue *)
+let a_faulty_profiles_costs_only_the_catalogue_not_the_mode_read () =
+  let page =
+    edit_members
+      (fun members ->
+        match List.assoc_opt "data" members with
+        | Some data ->
+            ("data", replaced ["geometry"; "profiles"] (Rpc.Int 1L) data)
+            :: List.remove_assoc "data" members
+        | None ->
+            Alcotest.fail "a page without its data"
+      )
+      partitions
+  in
+  let reply = decoded [page] in
+  Alcotest.(check bool)
+    "the catalogue is not read" true
+    (Option.is_none (ask Catalogue reply)) ;
+  Alcotest.check reading "the mode is still read" partitioned
+    (let probe = ask Mode reply in
+     (probe, Partition_mode.(to_api (of_observations (axes probe))))
+    )
+
+(* A page's members with these items as its slice of the geometry's
+   type_profiles, replacing what the page holds. Passed to edit_members,
+   which applies it after after_the_first, which would drop them *)
+let with_type_profiles_slice items members =
+  let in_geometry = function
+    | Rpc.Dict geometry ->
+        Rpc.Dict
+          (("type_profiles", Rpc.Enum items)
+          :: List.remove_assoc "type_profiles" geometry
+          )
+    | rpc ->
+        rpc
+  in
+  match List.assoc_opt "data" members with
+  | Some (Rpc.Dict data) ->
+      let geometry =
+        Option.value ~default:(Rpc.Dict []) (List.assoc_opt "geometry" data)
+      in
+      ( "data"
+      , Rpc.Dict
+          (("geometry", in_geometry geometry)
+          :: List.remove_assoc "geometry" data
+          )
+      )
+      :: List.remove_assoc "data" members
+  | Some _ | None ->
+      Alcotest.fail "a page without its data"
+
+let profile_entry id =
+  Rpc.Dict [("type_id", Rpc.Int 1561L); ("gi_profile_id", id)]
+
+(* A start-up read whose GPU's reply carries a vGPU type's profile id writes
+   it to the type that the reply names by its type id. Planted fault:
+   read_cards not recording the profiles of a good read *)
+let a_read_records_the_profile_ids_of_the_types () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let (_ : API.ref_PGPU) = gpu ~__context ~host card in
+  let self =
+    Test_common.make_vgpu_type ~__context
+      ~internal_config:[("type_id", "1561")]
+      ~partition_profile_id:(-1L) ()
+  in
+  let reply =
+    edit_members
+      (with_type_profiles_slice [profile_entry (Rpc.Int 47L)])
+      partitions
+  in
+  let run _ = Ok {exit= Some 0; stdout= reply ^ "\n"} in
+  let (_ : API.ref_PGPU list) =
+    Gpu_partition_helper.(
+      read_cards_at_start ~__context ~host
+        ~read_card:(read_card ~run ~lock_args:no_lock_args)
+    )
+  in
+  Alcotest.check Alcotest.int64 "the type's profile id after the start's read"
+    47L
+    (Db.VGPU_type.get_partition_profile_id ~__context ~self)
+
+(* The case and the vGPU types' profile ids that a reply of these pages gives *)
+let reads_case_and_type_profiles name pages expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let reply = decoded pages in
+  let probe = ask Mode reply in
+  ( (probe, Partition_mode.(to_api (of_observations (axes probe))))
+  , List.map
+      (fun (tp : Wire.Geometry.type_profile) ->
+        ( tp.type_id
+        , match tp.gi_profile_id with Value id -> Some id | Null -> None
+        )
+      )
+      (ask Type_profiles reply)
+  )
+  |> Alcotest.(check (pair reading (list (pair int (option int)))))
+       "case, partition mode and the vGPU types' profile ids" expected
+
 let a_decoded_reply_records_its_request () =
   let {bdf; page_size; sections; _} = (decoded [written partitions]).request in
   (bdf, page_size, (sections : Wire.Section_token.t list :> string list))
@@ -1035,6 +1389,35 @@ let answering =
       ; holding [not_an_entry] (page ~count:2 2 later_page)
       ]
       (partitioned, per_gi [(1, Wire.Creatable.(Not_read Section_malformed))])
+  ; (* Planted fault: the profiles bound with let*, so that one bad entry
+       makes the page, and the case with it, unreadable *)
+    reads_case_and_type_profiles
+      "a bad type_profiles entry costs only the profiles, not the read"
+      [
+        edit_members
+          (with_type_profiles_slice [profile_entry (Rpc.String "47")])
+          partitions
+      ]
+      (partitioned, [])
+  ; (* Planted fault: only the first page's profiles taken *)
+    reads_case_and_type_profiles
+      "the profiles of page 2 are added to those of page 1"
+      [
+        edit_members
+          (with_type_profiles_slice [profile_entry (Rpc.Int 47L)])
+          (page ~count:2 1 partitions)
+      ; edit_members
+          (with_type_profiles_slice
+             [
+               Rpc.Dict
+                 [("type_id", Rpc.Int 1562L); ("gi_profile_id", Rpc.Int 48L)]
+             ]
+          )
+          (page ~count:2 2 later_page)
+      ]
+      (partitioned, [(1561, Some 47); (1562, Some 48)])
+  ; Alcotest.test_case "a read records the profile ids of the types" `Quick
+      a_read_records_the_profile_ids_of_the_types
   ; (* A request for another GPU, so the case is not read *)
     creatable_reads "a reply whose case is not read carries no pages"
       ~request:(creatable_request "0000:27:00.0")
@@ -1071,6 +1454,9 @@ let answering =
          (List.map (holding [not_an_entry]) (pages ~count:4 [1; 2; 3; 4]))
       )
       partitioned
+  ; Alcotest.test_case
+      "a faulty profiles costs only the catalogue, not the mode read" `Quick
+      a_faulty_profiles_costs_only_the_catalogue_not_the_mode_read
   ; Alcotest.test_case "a decoded reply records the request it was decoded with"
       `Quick a_decoded_reply_records_its_request
   ; (* A run that asked, from a helper that does not write the section *)
@@ -1084,7 +1470,12 @@ let answering =
    gives for a GPU that could not be read *)
 let summary (seen : (unit, unit) Gpu_partition_helper.observation) =
   ( Result.fold
-      ~ok:(fun _ -> "a start")
+      ~ok:(function
+        | Gpu.Gpu_partition_order.Holding _ ->
+            "a holding start"
+        | Gpu.Gpu_partition_order.(Vfs_disabled _ | Vfs_enabled _) ->
+            "a start"
+        )
       ~error:Gpu.Gpu_partition_order.string_of_refusal seen.state
   , match seen.reply.probe with
     | Unreadable {reason; _} ->
@@ -1093,17 +1484,24 @@ let summary (seen : (unit, unit) Gpu_partition_helper.observation) =
         ""
   )
 
+let ok_or_fail = function
+  | Ok observation ->
+      observation
+  | Error why ->
+      Alcotest.fail why
+
 (* The observation of the GPU at [card] with [vfs] VFs, whose helper writes
    [replies] *)
-let observed ?(exit = 0) ~vfs replies =
-  Gpu_partition_helper.observe_card
-    ~num_vfs:(fun _ -> Ok vfs)
-    ~read_card:(fun bdf ->
-      decode
-        (request ~page_size:4096 bdf)
-        (Ok {exit= Some exit; stdout= lines replies})
-    )
-    (Xcp_pci.address_of_string card)
+let observed ?(exit = 0) ?num_vfs ~vfs replies =
+  ok_or_fail
+  @@ Gpu_partition_helper.observe_card
+       ~num_vfs:(Option.value num_vfs ~default:(fun _ -> Ok vfs))
+       ~read_card:(fun bdf ->
+         decode
+           (request ~page_size:4096 bdf)
+           (Ok {exit= Some exit; stdout= lines replies})
+       )
+       (Xcp_pci.address_of_string card)
 
 let observes name ?exit ~vfs replies expected =
   Alcotest.test_case name `Quick @@ fun () ->
@@ -1111,23 +1509,68 @@ let observes name ?exit ~vfs replies expected =
   |> summary
   |> Alcotest.(check (pair string string)) "state, reason" expected
 
-let a_vf_count_that_cannot_be_read_raises_before_the_gpu_is_read () =
+let a_vf_count_that_cannot_be_read_is_an_error_before_the_gpu_is_read () =
   match
     Gpu_partition_helper.observe_card
       ~num_vfs:(fun _ -> Error "unreadable")
       ~read_card:(fun _ -> Alcotest.fail "the GPU was read")
       (Xcp_pci.address_of_string card)
   with
-  | (_ : (unit, unit) Gpu_partition_helper.observation) ->
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
       Alcotest.fail "the GPU was observed"
-  | exception Api_errors.Server_error (code, _) ->
-      Alcotest.(check string) "error" Api_errors.internal_error code
+  | Error why ->
+      Alcotest.(check string) "text" "the GPU could not be read: unreadable" why
+
+let a_vf_count_that_cannot_be_read_the_second_time_is_an_error () =
+  let counts = ref [Ok (Some 0); Error "unreadable again"] in
+  let num_vfs _ =
+    match !counts with
+    | count :: rest ->
+        counts := rest ;
+        count
+    | [] ->
+        Alcotest.fail "the VF count was read a third time"
+  in
+  match
+    Gpu_partition_helper.observe_card ~num_vfs
+      ~read_card:(fun bdf ->
+        decode
+          (request ~page_size:4096 bdf)
+          (Ok {exit= Some 0; stdout= lines [none_carved]})
+      )
+      (Xcp_pci.address_of_string card)
+  with
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
+      Alcotest.fail "the GPU was observed"
+  | Error why ->
+      Alcotest.(check string)
+        "text" "the GPU could not be read: unreadable again" why
+
+let a_vf_count_that_changes_between_the_reads_is_a_contradiction () =
+  let counts = ref [Some 0; Some 16] in
+  let num_vfs _ =
+    match !counts with
+    | count :: rest ->
+        counts := rest ;
+        Ok count
+    | [] ->
+        Alcotest.fail "the VF count was read a third time"
+  in
+  ok_or_fail
+  @@ Gpu_partition_helper.observe_card ~num_vfs
+       ~read_card:(fun bdf ->
+         decode
+           (request ~page_size:4096 bdf)
+           (Ok {exit= Some 0; stdout= lines [none_carved]})
+       )
+       (Xcp_pci.address_of_string card)
+  |> summary
+  |> Alcotest.(check (pair string string)) "state, reason" ("Contradiction", "")
 
 let observing =
   [
-    observes "a GPU with partitions and no VFs is refused" ~vfs:(Some 0)
-      [partitions]
-      ("Partitions_without_vfs", "")
+    observes "a GPU with partitions and no VFs holds them" ~vfs:(Some 0)
+      [partitions] ("a holding start", "")
   ; observes "a GPU read after a reboot gets a start" ~vfs:(Some 0)
       [none_carved] ("a start", "")
   ; observes "a divided GPU read without VFs or partitions gets a start"
@@ -1141,8 +1584,1004 @@ let observing =
       [failed (Known Lock_timeout)]
       ("Mode_unreadable", "lock_timeout")
   ; Alcotest.test_case
-      "a VF count that cannot be read raises before the GPU is read" `Quick
-      a_vf_count_that_cannot_be_read_raises_before_the_gpu_is_read
+      "a VF count that cannot be read is an error before the GPU is read" `Quick
+      a_vf_count_that_cannot_be_read_is_an_error_before_the_gpu_is_read
+  ; Alcotest.test_case
+      "a VF count that cannot be read the second time is an error" `Quick
+      a_vf_count_that_cannot_be_read_the_second_time_is_an_error
+  ; Alcotest.test_case
+      "a VF count that changes between the reads is a contradiction" `Quick
+      a_vf_count_that_changes_between_the_reads_is_a_contradiction
   ]
 
-let test = starting_up @ decoding @ asking @ answering @ observing
+(* The decision on a read of an [adopted] GPU, as text *)
+let adoption_text = function
+  | Ok Gpu_partition_helper.Adopt ->
+      "adopt"
+  | Ok Gpu_partition_helper.Nothing_to_adopt ->
+      "nothing to adopt"
+  | Error why ->
+      "error: " ^ why
+
+let adoption_of probe =
+  adoption_text (Gpu_partition_helper.adoption_of_probe probe)
+
+(* The probe of a read that shows partitions *)
+let probe_showing_partitions () =
+  (observed ~vfs:(Some 16) [partitions]).Gpu_partition_helper.reply.probe
+
+(* Planted fault: the arms for [Partitions] and [None_carved] are swapped *)
+let a_read_that_shows_partitions_is_adopted () =
+  Alcotest.(check string)
+    "the decision" "adopt"
+    (adoption_of (probe_showing_partitions ()))
+
+(* Planted fault: the arm for [None_carved] gives [Adopt] *)
+let a_read_that_shows_none_adopts_nothing () =
+  Alcotest.(check string)
+    "the decision for a divided GPU with none" "nothing to adopt"
+    (adoption_of (None_carved {mode= Partition_mode.Enabled}))
+
+(* Planted fault: the arm for [Not_applicable] gives [Adopt] *)
+let a_read_of_a_gpu_that_cannot_be_divided_adopts_nothing () =
+  Alcotest.(check string)
+    "the decision for a GPU that cannot be divided" "nothing to adopt"
+    (adoption_of Not_applicable)
+
+(* Planted fault: the arm for [Unreadable] gives [Nothing_to_adopt], or drops
+   the reason *)
+let an_unreadable_read_is_not_adopted () =
+  let reason = Xapi Helper_crashed in
+  Alcotest.(check string)
+    "the decision, with the reason's name"
+    ("error: " ^ string_of_reason reason)
+    (adoption_of (Unreadable {mode= None; reason}))
+
+(* Adopts the helper's reply [reply] on a GPU asking [request], then runs [f]
+   on the GPU *)
+let adopting ~request reply f =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let self = gpu ~__context ~host card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:request ;
+  Gpu_partition_helper.adopt_reply ~__context ~self
+    (observed ~vfs:(Some 16) [reply]).Gpu_partition_helper.reply ;
+  f ~__context ~self
+
+let request_of ~__context self =
+  API.partition_mode_intent_to_string
+    (Db.PGPU.get_partition_mode_intent ~__context ~self)
+
+(* Planted fault: the own request is not set, or the rows are not recorded *)
+let an_adopted_gpu_that_shows_partitions_turns_enabled_with_its_rows () =
+  adopting ~request:`adopted partitions @@ fun ~__context ~self ->
+  Alcotest.(check (pair string (list string)))
+    "the request, and the rows"
+    ("enabled", ["MIG 1g.24gb"])
+    (request_of ~__context self, profiles_of ~__context self)
+
+(* Planted fault: the own request is set to [enabled] in every arm *)
+let an_adopted_gpu_that_shows_no_partitions_stays_adopted () =
+  adopting ~request:`adopted none_carved @@ fun ~__context ~self ->
+  Alcotest.(check (pair string (list string)))
+    "the request, and the rows" ("adopted", [])
+    (request_of ~__context self, profiles_of ~__context self)
+
+(* Planted fault: an [Error] decision sets the own request to [enabled] *)
+let an_adopted_gpu_that_cannot_be_read_stays_adopted () =
+  adopting ~request:`adopted (failed (Known Lock_timeout))
+  @@ fun ~__context ~self ->
+  Alcotest.(check (pair string (list string)))
+    "the request, and the rows" ("adopted", [])
+    (request_of ~__context self, profiles_of ~__context self)
+
+(* Planted fault: [adopt_read] adopts whatever reply it is given, whatever the
+   state of the read *)
+let an_adopted_gpu_whose_read_state_is_refused_stays_adopted () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let self = gpu ~__context ~host card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`adopted ;
+  let counts = ref [Some 0; Some 16] in
+  let num_vfs _ =
+    match !counts with
+    | count :: rest ->
+        counts := rest ;
+        Ok count
+    | [] ->
+        Alcotest.fail "the VF count was read a third time"
+  in
+  let observation = observed ~num_vfs ~vfs:None [partitions] in
+  Alcotest.(check bool)
+    "the read shows partitions, in a refused state" true
+    (Result.is_error observation.Gpu_partition_helper.state) ;
+  Gpu_partition_helper.adopt_read ~__context ~self (Ok observation) ;
+  Alcotest.(check (pair string (list string)))
+    "the request, and the rows" ("adopted", [])
+    (request_of ~__context self, profiles_of ~__context self)
+
+let adoption =
+  [
+    Alcotest.test_case "a read that shows partitions is adopted" `Quick
+      a_read_that_shows_partitions_is_adopted
+  ; Alcotest.test_case "a read that shows none adopts nothing" `Quick
+      a_read_that_shows_none_adopts_nothing
+  ; Alcotest.test_case "a read of a GPU that cannot be divided adopts nothing"
+      `Quick a_read_of_a_gpu_that_cannot_be_divided_adopts_nothing
+  ; Alcotest.test_case "an unreadable read is not adopted" `Quick
+      an_unreadable_read_is_not_adopted
+  ; Alcotest.test_case
+      "an adopted GPU that shows partitions turns enabled, with its partitions \
+       recorded as rows"
+      `Quick an_adopted_gpu_that_shows_partitions_turns_enabled_with_its_rows
+  ; Alcotest.test_case "an adopted GPU that shows no partitions stays adopted"
+      `Quick an_adopted_gpu_that_shows_no_partitions_stays_adopted
+  ; Alcotest.test_case "an adopted GPU that cannot be read stays adopted" `Quick
+      an_adopted_gpu_that_cannot_be_read_stays_adopted
+  ; Alcotest.test_case
+      "an adopted GPU whose read state is refused stays adopted" `Quick
+      an_adopted_gpu_whose_read_state_is_refused_stays_adopted
+  ]
+
+(* The helper's version reply and its reply to the command that removes a
+   partition, as the helper writes them *)
+module Write_wire = Gpumon_interface.Partition_helper.V1_1
+
+let written_by typ r = Rpcmarshal.marshal typ r |> Jsonrpc.to_string
+
+let implementation : Wire.Envelope.implementation =
+  {name= "gpu-partition-helper"; version= "1"; backend= Known Nvml}
+
+let library driver_version : Wire.Envelope.nullable_library =
+  Value {name= "libnvidia-ml"; version= "13"; driver_version}
+
+let destroy_verb = "mig --destroy-instance"
+
+let version_reply ?(verbs = [destroy_verb]) ?max_duration_ms
+    ?(status = Wire.Version.Verb_status.Supported) library : Wire.Version.reply
+    =
+  {
+    schema= "gpu-partition-helper"
+  ; schema_version= Wire.schema_version
+  ; page= None
+  ; implementation
+  ; command= ["--version"]
+  ; status= Known Wire.Envelope.Status.Ok
+  ; error= Null
+  ; library
+  ; device= Null
+  ; lock= Null
+  ; data=
+      Wire.Version.make_data ~schema_versions:[Wire.schema_version]
+        ~verbs:
+          (List.map
+             (fun command ->
+               {Wire.Version.command; status= Known status; max_duration_ms}
+             )
+             verbs
+          )
+        ~page_encodings:["identity"] ()
+  }
+
+let ran ?(exit = 0) stdout : run_result = Ok {exit= Some exit; stdout}
+
+let version_run ?verbs ?max_duration_ms ?status library =
+  ran
+    (written_by Wire.Version.typ_of_reply
+       (version_reply ?verbs ?max_duration_ms ?status library)
+    )
+
+let write_error kind : Write_wire.Write.nullable_error =
+  Value
+    {
+      kind= Known kind
+    ; message= "the helper's words"
+    ; library_call= Null
+    ; symbol= Null
+    ; schema_majors= None
+    }
+
+let write_reply ?(error = Wire.Member.Null) ?report () : Write_wire.Write.reply
+    =
+  {
+    schema= "gpu-partition-helper"
+  ; schema_version= Wire.schema_version
+  ; page= None
+  ; implementation
+  ; command= ["mig"; "--destroy-instance"]
+  ; status= Known Wire.Envelope.Status.Ok
+  ; error
+  ; library= Null
+  ; device= Value (device card)
+  ; lock= Null
+  ; data= {report}
+  }
+
+let report result : Write_wire.Write.report =
+  {
+    result= Known result
+  ; partition= Value {profile_id= 47; placement= {start= 0; size= 1}}
+  ; mig_mode= None
+  ; created= None
+  }
+
+(* The report of the create command: the instances it made *)
+let created_report : Write_wire.Write.report =
+  {
+    result= Known Created
+  ; partition= Null
+  ; mig_mode= None
+  ; created=
+      Some
+        [
+          {
+            profile_id= 47
+          ; placement= {start= 0; size= 1}
+          ; gi_id= 3
+          ; ci_id= Value 0
+          }
+        ]
+  }
+
+(* The report of the mode command: the mode after it *)
+let mode_report result current pending : Write_wire.Write.report =
+  {
+    result= Known result
+  ; partition= Null
+  ; mig_mode= Some (mig_mode current pending)
+  ; created= None
+  }
+
+let mode_run ?exit ?error ?report () =
+  ran ?exit
+    (written_by Write_wire.Write.typ_of_reply
+       {(write_reply ?error ?report ()) with command= ["--multi-instance-gpu"]}
+    )
+
+let destroy_run ?exit ?error ?report () =
+  ran ?exit
+    (written_by Write_wire.Write.typ_of_reply (write_reply ?error ?report ()))
+
+let create_run ?exit ?error ?report () =
+  ran ?exit
+    (written_by Write_wire.Write.typ_of_reply
+       {
+         (write_reply ?error ?report ()) with
+         command= ["mig"; "--create-instances"]
+       }
+    )
+
+let refusal_name = function Ok () -> "ok" | Error r -> refusal_reason r
+
+let checks_write_verb name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "verdict" expected
+    (refusal_name (check_write_verb run))
+
+let destroy_outcome_name = function
+  | Ok Reported ->
+      "reported"
+  | Ok (Refused r) ->
+      "refused " ^ refusal_reason r
+  | Ok (Incomplete _) ->
+      "incomplete"
+  | Ok (Unknown_outcome _) ->
+      "unknown"
+  | Error `Lock_timeout ->
+      "lock_timeout"
+  | Error `Lock_unsafe ->
+      "lock_unsafe"
+
+let checks_mode_verb name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "verdict" expected
+    (refusal_name (check_verb ~command:mode_command run))
+
+let decodes_destroy name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "outcome" expected
+    (destroy_outcome_name (decode_destroy run))
+
+let create_outcome_name = function
+  | Ok Create_done ->
+      "created"
+  | Ok (Create_refused r) ->
+      "refused " ^ refusal_reason r
+  | Ok (Create_partly _) ->
+      "partly"
+  | Ok (Create_unknown _) ->
+      "unknown"
+  | Error `Lock_timeout ->
+      "lock_timeout"
+  | Error `Lock_unsafe ->
+      "lock_unsafe"
+
+let decodes_create name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "outcome" expected
+    (create_outcome_name (decode_create run))
+
+let create_arguments_name_the_card_and_the_pairs () =
+  Alcotest.(check (list string))
+    "arguments"
+    [
+      "mig"
+    ; "--id=" ^ card
+    ; "--create-instances"
+    ; "--instances=47:4,14:0"
+    ; "--schema=0"
+    ]
+    (create_args ~bdf:card ~instances:[(47, 4); (14, 0)])
+
+let mode_text = function
+  | None ->
+      "no mode"
+  | Some (m : Wire.Mig_mode.t) ->
+      let name : Wire.Mig_mode.Mode.nullable -> string = function
+        | Value (Known Enabled) ->
+            "enabled"
+        | Value (Known Disabled) ->
+            "disabled"
+        | Value (Known Unknown) | Value (Unknown _) | Null ->
+            "unknown"
+      in
+      name m.current ^ "/" ^ name m.pending
+
+let mode_outcome_name = function
+  | Ok (Mode_set m) ->
+      "set " ^ mode_text m
+  | Ok (Mode_already m) ->
+      "already " ^ mode_text m
+  | Ok (Mode_refused r) ->
+      "refused " ^ refusal_reason r
+  | Ok (Mode_instances_present _) ->
+      "instances_present"
+  | Ok (Mode_pending _) ->
+      "pending"
+  | Ok (Mode_unknown _) ->
+      "unknown"
+  | Error `Lock_timeout ->
+      "lock_timeout"
+  | Error `Lock_unsafe ->
+      "lock_unsafe"
+
+let decodes_mode name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "outcome" expected
+    (mode_outcome_name (decode_mode run))
+
+let mode_arguments_name_the_card_and_the_target enable value () =
+  Alcotest.(check (list string))
+    "arguments"
+    ["--id=" ^ card; "--multi-instance-gpu=" ^ value; "--schema=0"]
+    (mode_args ~bdf:card ~enable)
+
+(* set_mig_mode_locked, as locked_destroy runs destroy_instance_locked; gives
+   the outcome, the runs made, and the milliseconds each run was allowed *)
+let locked_mode_with_waits ~engaged ~enable replies =
+  let dir = Test_common.unused_path () in
+  let lock = Gpu_lock.create ~dir ~engaged:(Fun.const engaged) () in
+  let left = ref replies and runs = ref 0 and waits = ref [] in
+  let run ~timeout (_ : string list) =
+    incr runs ;
+    waits :=
+      Int64.to_int (Int64.div (Mtime.Span.to_uint64_ns timeout) 1_000_000L)
+      :: !waits ;
+    match !left with
+    | reply :: rest ->
+        left := rest ;
+        reply
+    | [] ->
+        Alcotest.fail "the helper ran more often than expected"
+  in
+  let outcome =
+    Gpu_partition_helper.set_mig_mode_locked ~lock ~run card ~enable
+  in
+  (mode_outcome_name (Ok outcome), !runs, List.rev !waits)
+
+let locked_mode ~engaged ~enable replies =
+  let outcome, runs, _ = locked_mode_with_waits ~engaged ~enable replies in
+  (outcome, runs)
+
+let locked_mode_is name ~engaged ?(enable = false) replies expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check (pair string int))
+    "outcome and runs" expected
+    (locked_mode ~engaged ~enable replies)
+
+(* The version run waits 16 s; the mode run the time that the test names *)
+let locked_mode_waits ?max_duration_ms name ~mode_wait_ms =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let _, _, waits =
+    locked_mode_with_waits ~engaged:true ~enable:false
+      [
+        version_run ~verbs:[mode_command] ?max_duration_ms (library "595.80")
+      ; mode_run ~report:(mode_report Set Disabled Disabled) ()
+      ]
+  in
+  Alcotest.(check (list int))
+    "ms each run was allowed" [16_000; mode_wait_ms] waits
+
+let mode_listed library = version_run ~verbs:[mode_command] library
+
+(* create_instances_locked as locked_mode_with_waits runs set_mig_mode_locked *)
+let locked_create_with_waits ?(engaged = true) replies =
+  let dir = Test_common.unused_path () in
+  let lock = Gpu_lock.create ~dir ~engaged:(Fun.const engaged) () in
+  let left = ref replies and runs = ref 0 and waits = ref [] in
+  let run ~timeout (_ : string list) =
+    incr runs ;
+    waits :=
+      Int64.to_int (Int64.div (Mtime.Span.to_uint64_ns timeout) 1_000_000L)
+      :: !waits ;
+    match !left with
+    | reply :: rest ->
+        left := rest ;
+        reply
+    | [] ->
+        Alcotest.fail "the helper ran more often than expected"
+  in
+  let outcome =
+    Gpu_partition_helper.create_instances_locked ~lock ~run card
+      ~instances:[(47, 0)]
+  in
+  (create_outcome_name (Ok outcome), !runs, List.rev !waits)
+
+let locked_create_is name ?engaged replies expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check (triple string int (list int)))
+    "outcome, runs, and the ms each run was allowed" expected
+    (locked_create_with_waits ?engaged replies)
+
+let create_listed ?max_duration_ms library =
+  version_run ~verbs:[create_command] ?max_duration_ms library
+
+let checks_create_offered name reply expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "verdict" expected
+    (refusal_name
+       (Gpu_partition_helper.check_create_offered ~run:(fun ~timeout:_ _ ->
+            reply
+        )
+       )
+    )
+
+let destroy_arguments_name_the_card_and_the_partition () =
+  Alcotest.(check (list string))
+    "arguments"
+    ["mig"; "--id=" ^ card; "--destroy-instance"; "--expect=47:4"; "--schema=0"]
+    (destroy_args ~bdf:card ~profile_id:47 ~start:4)
+
+(* destroy_instance_locked against a lock and a helper that answers each run
+   with the next of [replies]; gives the outcome and the runs made *)
+let locked_destroy ~engaged replies =
+  let dir = Test_common.unused_path () in
+  let lock = Gpu_lock.create ~dir ~engaged:(Fun.const engaged) () in
+  let left = ref replies and runs = ref 0 in
+  let run (_ : string list) =
+    incr runs ;
+    match !left with
+    | reply :: rest ->
+        left := rest ;
+        reply
+    | [] ->
+        Alcotest.fail "the helper ran more often than expected"
+  in
+  let outcome =
+    Gpu_partition_helper.destroy_instance_locked ~lock ~run card ~profile_id:47
+      ~start:0
+  in
+  (destroy_outcome_name (Ok outcome), !runs)
+
+let locked_destroy_is name ~engaged replies expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check (pair string int))
+    "outcome and runs" expected
+    (locked_destroy ~engaged replies)
+
+let writing =
+  [
+    checks_write_verb "a helper that lists the verb on driver 595.80 may write"
+      (version_run (library "595.80"))
+      "ok"
+  ; checks_write_verb "a later driver may write"
+      (version_run (library "600.1"))
+      "ok"
+  ; checks_write_verb "a driver of three parts at the floor may write"
+      (version_run (library "595.80.1"))
+      "ok"
+  ; checks_write_verb "a driver below the floor is refused"
+      (version_run (library "595.79"))
+      "driver_too_old"
+  ; checks_write_verb "a driver compared as numbers, not as text, is refused"
+      (version_run (library "59.100"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version that is not numbers is refused"
+      (version_run (library "abc"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version in hexadecimal is refused"
+      (version_run (library "0x253.0x50"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version with an underscore is refused"
+      (version_run (library "595.8_0"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version in binary is refused"
+      (version_run (library "0b1001010011.0b1010000"))
+      "driver_too_old"
+  ; checks_write_verb "a reply with no library is refused" (version_run Null)
+      "driver_too_old"
+  ; checks_write_verb "a helper that does not list the verb is refused"
+      (version_run ~verbs:["mig --geometry"] (library "595.80"))
+      "no_write_verb"
+  ; checks_write_verb "a verb that is withdrawn is refused"
+      (version_run ~status:Withdrawn (library "595.80"))
+      "no_write_verb"
+  ; checks_write_verb "a helper that is absent is refused" (Error Helper_absent)
+      "no_write_verb"
+  ; checks_write_verb "a version reply that is not JSON is refused"
+      (ran "not json") "no_write_verb"
+  ; checks_write_verb "a version run that fails is refused" (ran ~exit:1 "")
+      "no_write_verb"
+  ; Alcotest.test_case "the destroy arguments name the card and the partition"
+      `Quick destroy_arguments_name_the_card_and_the_partition
+  ; decodes_destroy "a destroyed partition is reported"
+      (destroy_run ~report:(report Destroyed) ())
+      "reported"
+  ; decodes_destroy "an absent partition is reported"
+      (destroy_run ~report:(report Absent) ())
+      "reported"
+  ; decodes_destroy "an exit of 0 with no report is unknown" (destroy_run ())
+      "unknown"
+  ; decodes_destroy "a refusal for a partition that is not the one named"
+      (destroy_run ~exit:2 ~error:(write_error (Write Expect_mismatch)) ())
+      "refused expect_mismatch"
+  ; decodes_destroy "a refusal for a vGPU on the partition is in use"
+      (destroy_run ~exit:2 ~error:(write_error (Write Vgpu_resident)) ())
+      "refused in_use_on_card"
+  ; decodes_destroy "a busy partition is in use"
+      (destroy_run ~exit:75 ~error:(write_error (Common In_use)) ())
+      "refused in_use_on_card"
+  ; decodes_destroy "a lock timeout is the lock's refusal"
+      (destroy_run ~exit:75 ~error:(write_error (Common Lock_timeout)) ())
+      "lock_timeout"
+  ; decodes_destroy "an unsafe lock is the lock's refusal"
+      (destroy_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ())
+      "lock_unsafe"
+  ; decodes_destroy "a gate key that is not on refuses the write"
+      (destroy_run ~exit:77 ~error:(write_error (Common Gate_key_not_on)) ())
+      "refused no_write_verb"
+  ; decodes_destroy "a missing permission is the helper's refusal"
+      (destroy_run ~exit:77 ~error:(write_error (Common No_permission)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a withdrawn command refuses the write"
+      (destroy_run ~exit:2 ~error:(write_error (Common Withdrawn)) ())
+      "refused no_write_verb"
+  ; decodes_destroy "a compute instance destroyed with its GPU instance kept"
+      (destroy_run ~exit:3 ~error:(write_error (Write Ci_destroyed_gi_kept)) ())
+      "incomplete"
+  ; decodes_destroy
+      "a card that refuses the call, exit 1, is the helper's refusal"
+      (destroy_run ~exit:1 ~error:(write_error (Common Invalid_state)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a usage error, exit 64, is the helper's refusal"
+      (destroy_run ~exit:64 ~error:(write_error (Common Usage)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a library that is absent, exit 69, is the helper's refusal"
+      (destroy_run ~exit:69 ~error:(write_error (Common Library_absent)) ())
+      "refused helper_refused"
+  ; decodes_destroy "an internal error, exit 70, is unknown"
+      (destroy_run ~exit:70 ~error:(write_error (Common Internal)) ())
+      "unknown"
+  ; decodes_destroy "an unusable card, exit 4, is unknown"
+      (destroy_run ~exit:4 ~error:(write_error (Common Gpu_lost)) ())
+      "unknown"
+  ; decodes_destroy "a helper killed by a signal is unknown"
+      (Ok {exit= None; stdout= ""})
+      "unknown"
+  ; decodes_destroy "output that is not JSON after exit 0 is unknown"
+      (ran "not json") "unknown"
+  ; decodes_destroy "a helper that is absent refuses the write"
+      (Error Helper_absent) "refused no_write_verb"
+  ; decodes_destroy "a helper that timed out is unknown" (Error Caller_timeout)
+      "unknown"
+  ; locked_destroy_is "a locked destroy runs the command under the lock"
+      ~engaged:true
+      [
+        version_run (library "595.80"); destroy_run ~report:(report Destroyed) ()
+      ]
+      ("reported", 2)
+  ; locked_destroy_is "a locked destroy repairs a lock the helper found unsafe"
+      ~engaged:true
+      [
+        version_run (library "595.80")
+      ; destroy_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ()
+      ; destroy_run ~report:(report Destroyed) ()
+      ]
+      ("reported", 3)
+  ; locked_destroy_is "a locked destroy with the gate key off is refused"
+      ~engaged:true
+      [
+        version_run (library "595.80")
+      ; destroy_run ~exit:77 ~error:(write_error (Common Gate_key_not_on)) ()
+      ]
+      ("refused no_write_verb", 2)
+  ; locked_destroy_is "a locked destroy without the lock engaged runs nothing"
+      ~engaged:false
+      [version_run (library "595.80")]
+      ("refused gpu_lock_refused", 1)
+  ; locked_destroy_is "a locked destroy is not run when the verb is missing"
+      ~engaged:true
+      [version_run ~verbs:["mig --geometry"] (library "595.80")]
+      ("refused no_write_verb", 1)
+  ; Alcotest.test_case "the create arguments name the card and the pairs" `Quick
+      create_arguments_name_the_card_and_the_pairs
+  ; decodes_create "created instances are reported"
+      (create_run ~report:created_report ())
+      "created"
+  ; decodes_create "an exit of 0 with no report is unknown" (create_run ())
+      "unknown"
+  ; decodes_create "an exit of 0 with the destroy outcome is unknown"
+      (create_run ~report:(report Destroyed) ())
+      "unknown"
+  ; decodes_destroy "an exit of 0 with the create outcome is unknown"
+      (destroy_run ~report:created_report ())
+      "unknown"
+    (* Planted fault: mapping No_vfs to In_use turns this case red *)
+  ; decodes_create "a card whose VFs went down is refused as VFs not enabled"
+      (create_run ~exit:2 ~error:(write_error (Write No_vfs)) ())
+      "refused vfs_not_enabled"
+  ; decodes_create "a place that is taken is refused"
+      (create_run ~exit:2 ~error:(write_error (Write Placement_occupied)) ())
+      "refused in_use_on_card"
+  ; decodes_create "a card without the resources is the helper's refusal"
+      (create_run ~exit:1 ~error:(write_error (Write Insufficient_resources)) ())
+      "refused helper_refused"
+  ; decodes_create "an argument the driver rejects is the helper's refusal"
+      (create_run ~exit:1 ~error:(write_error (Write Invalid_argument)) ())
+      "refused helper_refused"
+  ; decodes_create "a compute instance that failed is partly done"
+      (create_run ~exit:3 ~error:(write_error (Write Ci_create_failed)) ())
+      "partly"
+  ; decodes_create "a rollback that failed is partly done"
+      (create_run ~exit:3 ~error:(write_error (Write Rollback_failed)) ())
+      "partly"
+    (* Planted fault: mapping the kind to In_use at exit 2 turns this red *)
+  ; decodes_create "a rollback that failed at exit 2 is partly done"
+      (create_run ~exit:2 ~error:(write_error (Write Rollback_failed)) ())
+      "partly"
+    (* Planted fault: mapping exit 1 to the helper's refusal turns this red *)
+  ; decodes_create "a compute instance that failed at exit 1 is partly done"
+      (create_run ~exit:1 ~error:(write_error (Write Ci_create_failed)) ())
+      "partly"
+  ; decodes_create "a lock timeout is the lock's refusal"
+      (create_run ~exit:75 ~error:(write_error (Common Lock_timeout)) ())
+      "lock_timeout"
+  ; decodes_create "an unsafe lock is the lock's refusal"
+      (create_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ())
+      "lock_unsafe"
+  ; decodes_create "an internal error, exit 70, is unknown"
+      (create_run ~exit:70 ~error:(write_error (Common Internal)) ())
+      "unknown"
+  ; decodes_create "a helper that is absent refuses the write"
+      (Error Helper_absent) "refused no_write_verb"
+  ; decodes_create "a helper that timed out is unknown" (Error Caller_timeout)
+      "unknown"
+  ; Alcotest.test_case "a kept row without a profile id is refused by name"
+      `Quick (fun () ->
+        let refusal = Row_without_profile_id "the row" in
+        Alcotest.(check (pair string string))
+          "reason and message"
+          ("profile_id_unknown", "the row")
+          (refusal_reason refusal, refusal_message refusal)
+    )
+  ; locked_create_is "a locked create runs the command under the lock"
+      [create_listed (library "595.80"); create_run ~report:created_report ()]
+      ("created", 2, [16_000; 27_000])
+  ; locked_create_is "a locked create without the lock engaged runs nothing"
+      ~engaged:false
+      [create_listed (library "595.80")]
+      ("refused gpu_lock_refused", 1, [16_000])
+  ; locked_create_is "a locked create is not run when the verb is missing"
+      [version_run ~verbs:["mig --geometry"] (library "595.80")]
+      ("refused no_write_verb", 1, [16_000])
+  ; checks_create_offered
+      "a helper that lists the create command on driver 595.80 offers it"
+      (create_listed (library "595.80"))
+      "ok"
+  ; checks_create_offered "a helper that lists no create command does not"
+      (version_run (library "595.80"))
+      "no_write_verb"
+  ; checks_create_offered "a create command below the driver floor is refused"
+      (create_listed (library "595.79"))
+      "driver_too_old"
+  ; checks_mode_verb
+      "a helper that lists the mode command on driver 595.80 may set"
+      (mode_listed (library "595.80"))
+      "ok"
+  ; checks_mode_verb "a helper that lists only the destroy command may not set"
+      (version_run (library "595.80"))
+      "no_write_verb"
+  ; checks_mode_verb "a mode command below the driver floor is refused"
+      (mode_listed (library "595.79"))
+      "driver_too_old"
+  ; Alcotest.test_case "the mode arguments to disable name the card and 0"
+      `Quick
+      (mode_arguments_name_the_card_and_the_target false "0")
+  ; Alcotest.test_case "the mode arguments to enable name the card and 1" `Quick
+      (mode_arguments_name_the_card_and_the_target true "1")
+  ; decodes_mode "a mode that was set is reported with the mode after"
+      (mode_run ~report:(mode_report Set Disabled Disabled) ())
+      "set disabled/disabled"
+  ; decodes_mode "a card already at the mode is reported with its mode"
+      (mode_run ~report:(mode_report Already Enabled Enabled) ())
+      "already enabled/enabled"
+  ; decodes_mode "a set report without a mode is still a set"
+      (mode_run
+         ~report:{(mode_report Set Disabled Disabled) with mig_mode= None}
+         ()
+      )
+      "set no mode"
+  ; decodes_mode "an exit of 0 with no report is unknown" (mode_run ())
+      "unknown"
+  ; decodes_mode "an exit of 0 with the destroy outcome is unknown"
+      (mode_run ~report:(report Destroyed) ())
+      "unknown"
+  ; decodes_mode "an exit of 0 with an outcome of a later minor is unknown"
+      (mode_run
+         ~report:
+           {(mode_report Set Disabled Disabled) with result= Unknown "reduced"}
+         ()
+      )
+      "unknown"
+  ; decodes_mode "a refusal for a vGPU on the card is in use"
+      (mode_run ~exit:2 ~error:(write_error (Write Vgpu_resident)) ())
+      "refused in_use_on_card"
+  ; decodes_mode "a refusal for GPU instances on the card is instances present"
+      (mode_run ~exit:2 ~error:(write_error (Write Instances_present)) ())
+      "instances_present"
+  ; decodes_mode "a card in use by another client is in use"
+      (mode_run ~exit:75 ~error:(write_error (Common In_use)) ())
+      "refused in_use_on_card"
+  ; decodes_mode "a mode left pending, exit 3, is pending"
+      (mode_run ~exit:3 ~error:(write_error (Write Activation_pending)) ())
+      "pending"
+  ; decodes_mode "a lock timeout is the lock's refusal"
+      (mode_run ~exit:75 ~error:(write_error (Common Lock_timeout)) ())
+      "lock_timeout"
+  ; decodes_mode "an unsafe lock is the lock's refusal"
+      (mode_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ())
+      "lock_unsafe"
+  ; decodes_mode "a gate key that is not on refuses the mode change"
+      (mode_run ~exit:77 ~error:(write_error (Common Gate_key_not_on)) ())
+      "refused no_write_verb"
+  ; decodes_mode "a missing permission is the helper's refusal"
+      (mode_run ~exit:77 ~error:(write_error (Common No_permission)) ())
+      "refused helper_refused"
+  ; decodes_mode
+      "a card that is not MIG capable, exit 1, is unknown: exit 1 can follow \
+       the set"
+      (mode_run ~exit:1 ~error:(write_error (Common Not_supported)) ())
+      "unknown"
+  ; decodes_mode
+      "a card that shows neither the mode nor a pending one after the set, \
+       exit 1, is unknown"
+      (mode_run ~exit:1 ~error:(write_error (Common Invalid_state)) ())
+      "unknown"
+  ; decodes_mode "the helper's deadline after the set, exit 75, is unknown"
+      (mode_run ~exit:75 ~error:(write_error (Common Timeout)) ())
+      "unknown"
+  ; decodes_mode "a mode changed under the set, exit 75, is unknown"
+      (mode_run ~exit:75 ~error:(write_error (Common Mode_changed)) ())
+      "unknown"
+  ; decodes_mode "a card not ready, exit 75, is unknown"
+      (mode_run ~exit:75 ~error:(write_error (Common Not_ready)) ())
+      "unknown"
+  ; decodes_mode "an unknown kind at exit 75 is unknown"
+      (mode_run ~exit:75
+         ~error:
+           (Value
+              {
+                kind= Unknown "later"
+              ; message= "the helper's words"
+              ; library_call= Null
+              ; symbol= Null
+              ; schema_majors= None
+              }
+           )
+         ()
+      )
+      "unknown"
+  ; decodes_mode
+      "a kind that is not the pending activation at exit 3 is unknown"
+      (mode_run ~exit:3 ~error:(write_error (Write Ci_destroyed_gi_kept)) ())
+      "unknown"
+  ; decodes_mode "a usage error, exit 64, is the helper's refusal"
+      (mode_run ~exit:64 ~error:(write_error (Common Usage)) ())
+      "refused helper_refused"
+  ; decodes_mode "an unknown kind at exit 2 is in use"
+      (mode_run ~exit:2
+         ~error:
+           (Value
+              {
+                kind= Unknown "later"
+              ; message= "the helper's words"
+              ; library_call= Null
+              ; symbol= Null
+              ; schema_majors= None
+              }
+           )
+         ()
+      )
+      "refused in_use_on_card"
+  ; decodes_mode "an internal error, exit 70, is unknown"
+      (mode_run ~exit:70 ~error:(write_error (Common Internal)) ())
+      "unknown"
+  ; decodes_mode "a lost card, exit 4, is unknown"
+      (mode_run ~exit:4 ~error:(write_error (Common Gpu_lost)) ())
+      "unknown"
+  ; decodes_mode "a helper killed by a signal is unknown"
+      (Ok {exit= None; stdout= ""})
+      "unknown"
+  ; decodes_mode "output that is not JSON after exit 0 is unknown"
+      (ran "not json") "unknown"
+  ; decodes_mode "a helper that is absent refuses the mode change"
+      (Error Helper_absent) "refused no_write_verb"
+  ; decodes_mode "a helper that timed out is unknown" (Error Caller_timeout)
+      "unknown"
+  ; locked_mode_waits "the mode run waits 27 s when the helper lists no maximum"
+      ~mode_wait_ms:27_000
+  ; locked_mode_waits "the mode run waits the lock, the listed maximum and 2 s"
+      ~max_duration_ms:15_000 ~mode_wait_ms:27_000
+  ; locked_mode_waits "a longer listed maximum makes the mode run wait longer"
+      ~max_duration_ms:20_000 ~mode_wait_ms:32_000
+  ; locked_mode_waits "a listed maximum of 0 is not believed" ~max_duration_ms:0
+      ~mode_wait_ms:27_000
+  ; locked_mode_waits "a negative listed maximum is not believed"
+      ~max_duration_ms:(-5) ~mode_wait_ms:27_000
+  ; locked_mode_waits "a listed maximum over 60 s is not believed"
+      ~max_duration_ms:60_001 ~mode_wait_ms:27_000
+  ; locked_mode_is "a locked mode change runs the command under the lock"
+      ~engaged:true
+      [
+        mode_listed (library "595.80")
+      ; mode_run ~report:(mode_report Set Disabled Disabled) ()
+      ]
+      ("set disabled/disabled", 2)
+  ; locked_mode_is "a locked mode change repairs a lock the helper found unsafe"
+      ~engaged:true
+      [
+        mode_listed (library "595.80")
+      ; mode_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ()
+      ; mode_run ~report:(mode_report Set Disabled Disabled) ()
+      ]
+      ("set disabled/disabled", 3)
+  ; locked_mode_is "a locked mode change without the lock engaged runs nothing"
+      ~engaged:false
+      [mode_listed (library "595.80")]
+      ("refused gpu_lock_refused", 1)
+  ; locked_mode_is "a locked mode change is not run when the command is missing"
+      ~engaged:true
+      [version_run (library "595.80")]
+      ("refused no_write_verb", 1)
+  ; locked_mode_is "a locked mode change is not run below the driver floor"
+      ~engaged:true
+      [mode_listed (library "595.79")]
+      ("refused driver_too_old", 1)
+  ]
+
+(* -- run_steps ----------------------------------------------------------- *)
+
+module Order = Gpu.Gpu_partition_order
+
+(* The plan of a divided GPU with VFs and no partition: the one that a
+   destroy of each of [places] extends, the first of them first *)
+let destroying places =
+  match
+    Order.observe ~vfs:(Some 16) ~mode:(Some Partition_mode.Enabled)
+      Order.Absent
+  with
+  | Ok (Order.Vfs_enabled (Order.Divided plan)) ->
+      Order.steps
+        (List.fold_left (fun plan place -> Order.destroy place plan) plan places)
+  | Ok
+      ( Order.Vfs_enabled (Order.Undivided _)
+      | Order.Vfs_disabled (Order.Undivided _ | Order.Divided _)
+      | Order.Holding _ )
+  | Error _ ->
+      Alcotest.fail "the observation was not of a divided GPU with VFs"
+
+let name_of_step : (unit, int) Order.step -> string = function
+  | Order.Vf_enable ->
+      "vf_enable"
+  | Order.Divide () ->
+      "divide"
+  | Order.Restore () ->
+      "restore"
+  | Order.Destroy place ->
+      "destroy " ^ string_of_int place
+  | Order.Undivide place ->
+      "undivide " ^ string_of_int place
+
+(* Runs the steps with an [exec] that fails on the steps that [fails_on]
+   names. Gives what the runner answers, and the steps that [exec] was given *)
+let run_destroying ~fails_on places =
+  let given = ref [] in
+  let exec step =
+    given := name_of_step step :: !given ;
+    if List.exists (String.equal (name_of_step step)) fails_on then
+      Error "failed"
+    else
+      Ok ()
+  in
+  let answer =
+    Gpu_partition_helper.run_steps ~exec (destroying places)
+    |> Result.map_error (fun (step, failure) -> (name_of_step step, failure))
+  in
+  (answer, List.rev !given)
+
+let run_steps_answer = Alcotest.(result unit (pair string string))
+
+let runs_the_steps_in_the_order_they_were_planned () =
+  let answer, given = run_destroying ~fails_on:[] [1; 2; 3] in
+  Alcotest.check run_steps_answer "no failure" (Ok ()) answer ;
+  Alcotest.(check (list string))
+    "the first planned step first"
+    ["destroy 1"; "destroy 2"; "destroy 3"]
+    given
+
+let runs_nothing_for_a_plan_with_no_step () =
+  let answer, given = run_destroying ~fails_on:[] [] in
+  Alcotest.check run_steps_answer "no failure" (Ok ()) answer ;
+  Alcotest.(check (list string)) "no step was run" [] given
+
+let stops_at_the_first_failure_and_names_the_first_step () =
+  let answer, given = run_destroying ~fails_on:["destroy 1"] [1; 2; 3] in
+  Alcotest.check run_steps_answer "the failed step and its failure"
+    (Error ("destroy 1", "failed"))
+    answer ;
+  Alcotest.(check (list string)) "no later step was run" ["destroy 1"] given
+
+let names_a_later_step_that_fails_after_the_earlier_ones_ran () =
+  let answer, given = run_destroying ~fails_on:["destroy 2"] [1; 2; 3] in
+  Alcotest.check run_steps_answer "the failed step and its failure"
+    (Error ("destroy 2", "failed"))
+    answer ;
+  Alcotest.(check (list string))
+    "the steps up to the failed one were run" ["destroy 1"; "destroy 2"] given
+
+let running =
+  [
+    Alcotest.test_case "run_steps runs the steps in the planned order" `Quick
+      runs_the_steps_in_the_order_they_were_planned
+  ; Alcotest.test_case "run_steps runs nothing for a plan with no step" `Quick
+      runs_nothing_for_a_plan_with_no_step
+  ; Alcotest.test_case "run_steps stops at the first failure and names its step"
+      `Quick stops_at_the_first_failure_and_names_the_first_step
+  ; Alcotest.test_case "run_steps names a later step that fails" `Quick
+      names_a_later_step_that_fails_after_the_earlier_ones_ran
+  ]
+
+let test =
+  starting_up
+  @ recording_by_request
+  @ decoding
+  @ asking
+  @ answering
+  @ observing
+  @ adoption
+  @ writing
+  @ running
+
+(* [scope] is the write scope for [f] only *)
+let with_write_scope scope f =
+  let before = !Xapi_globs.gpu_partitioning_write_scope in
+  Xapi_globs.gpu_partitioning_write_scope := scope ;
+  Fun.protect
+    ~finally:(fun () -> Xapi_globs.gpu_partitioning_write_scope := before)
+    f

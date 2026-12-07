@@ -103,6 +103,150 @@ type _ question =
       (** each GPU instance's creatable vGPU types, read with the sections
           the request asked for; [None] when the case was not read, and
           [Mode] says why *)
+  | Catalogue :
+      Gpumon_interface.Partition_helper.V1_0.Geometry.profile list option
+      question
+      (** the card's catalogue of profiles, from every page's geometry
+          section, whatever its MIG mode; [None] when the case was not read,
+          when the helper did not read the catalogue, or when any page's
+          section could not be decoded: a catalogue that is only partly known
+          is not a catalogue *)
+  | Type_profiles :
+      Gpumon_interface.Partition_helper.V1_0.Geometry.type_profile list question
+      (** the GPU instance profile of each vGPU type, from every page in order;
+          empty when the case was not read or the reply gives none. A page's
+          profiles that cannot be decoded are logged and left out, and never
+          make the read unreadable *)
 
 val ask : 'a question -> reply -> 'a
 (** The answer to a question about a decoded reply *)
+
+(** Why the helper declines to remove a partition, before it changes the card
+    or because it could not *)
+type refusal =
+  | No_write_verb  (** the helper does not list the command *)
+  | Driver_too_old of string  (** the driver version, when reported *)
+  | In_use of string  (** a vGPU or another user holds the partition *)
+  | Expect_mismatch of string  (** the card's partition is not the one named *)
+  | Lock_refused of string  (** the host GPU lock was not got *)
+  | Helper_refused of string
+      (** the helper refused before it touched the card: it may not act, or
+          the card or library refused the call *)
+  | Row_without_profile_id of string
+      (** a kept partition cannot be made again, as its row stores no profile
+          id; the message names the row. Nothing ran *)
+  | No_vfs_on_card of string
+      (** the helper found no virtual functions enabled on the card *)
+
+val refusal_reason : refusal -> string
+(** The reason as the error [GPU_PARTITION_REQUEST_REFUSED] names it *)
+
+val refusal_message : refusal -> string
+
+(** What a run of the remove command did *)
+type destroy_outcome =
+  | Reported  (** the helper reports the partition removed or absent *)
+  | Refused of refusal  (** it changed nothing *)
+  | Incomplete of string
+      (** it removed the partition's compute instance and kept the GPU
+          instance; the message says so *)
+  | Unknown_outcome of string
+      (** it may or may not have changed the card: no answer, or one that is
+          not understood *)
+
+(** What a run of the create command did *)
+type create_outcome =
+  | Create_done  (** the helper reports the instances created *)
+  | Create_refused of refusal  (** it changed nothing *)
+  | Create_partly of string
+      (** a create failed and the rollback did not finish: instances that this
+          call made remain on the card; the message says so *)
+  | Create_unknown of string
+      (** it may or may not have changed the card: no answer, or one that is
+          not understood *)
+
+(** What a run of the MIG mode command did *)
+type mode_outcome =
+  | Mode_set of Gpumon_interface.Partition_helper.V1_0.Mig_mode.t option
+      (** the helper set the mode, and reports the card's mode after *)
+  | Mode_already of Gpumon_interface.Partition_helper.V1_0.Mig_mode.t option
+      (** the card was at the mode: no set call was made *)
+  | Mode_refused of refusal  (** it changed nothing *)
+  | Mode_instances_present of string
+      (** disabling was refused because GPU instances are on the card; it
+          changed nothing *)
+  | Mode_pending of string
+      (** the set call was made and the mode takes effect later *)
+  | Mode_unknown of string
+      (** it may or may not have changed the card: no answer, or one that is
+          not understood *)
+
+val version_args : string list
+(** The helper's arguments to list its commands and its library *)
+
+val destroy_args : bdf:string -> profile_id:int -> start:int -> string list
+(** The helper's arguments to remove the GPU instance of a profile that starts
+    at a placement; the lock arguments follow *)
+
+val create_command : string
+(** The name under which the helper lists the command that creates GPU
+    instances *)
+
+val create_args : bdf:string -> instances:(int * int) list -> string list
+(** The helper's arguments to create, on the GPU at [bdf], the GPU instance of
+    each [(profile id, placement start)] pair, in that order; the lock
+    arguments follow *)
+
+val check_write_verb : run_result -> (unit, refusal) result
+(** From a run of [version_args]: the helper lists the remove command as
+    supported, and the NVIDIA driver is 595.80 or later. A reply that does not
+    say so is a refusal *)
+
+val driver_floor_text : string
+(** The lowest driver version that the commands that change the card are allowed
+    under, as dotted text *)
+
+val mode_command : string
+(** The name under which the helper lists the MIG mode command *)
+
+val check_verb : command:string -> run_result -> (unit, refusal) result
+(** As {!check_write_verb}, for the command the helper lists as [command]. The
+    same 595.80 driver floor gates the mode command *)
+
+val check_verb_budget :
+  command:string -> run_result -> (int option, refusal) result
+(** As {!check_verb}; gives the maximum duration in milliseconds that the helper
+    lists for the command, if it lists one *)
+
+val mode_args : bdf:string -> enable:bool -> string list
+(** The helper's arguments to set the MIG mode of the GPU at [bdf]; the lock
+    arguments follow *)
+
+val decode_mode :
+  run_result -> (mode_outcome, [`Lock_timeout | `Lock_unsafe]) result
+(** The outcome of a run of the mode command. The error is the host GPU lock's
+    own refusal, which the caller words. After any outcome but [Mode_set] and
+    [Mode_already] the caller reads the card before it records its mode. Exit 2
+    and 77 are refusals before the card is touched, and so are 64 and 69. Exit
+    75 is a refusal only for a card in use, and a lock the caller words; its
+    other kinds (the helper's deadline, a card not ready, a mode changed) can
+    come after the set call ran, as can exit 1 (a failed read after the set),
+    and these are [Mode_unknown]. Exit 3 is [Mode_pending] only for a pending
+    activation. *)
+
+val decode_destroy :
+  run_result -> (destroy_outcome, [`Lock_timeout | `Lock_unsafe]) result
+(** The outcome of a run of the remove command. The error is the host GPU
+    lock's own refusal, which the caller words *)
+
+val decode_create :
+  run_result -> (create_outcome, [`Lock_timeout | `Lock_unsafe]) result
+(** The outcome of a run of the create command, with the exits of
+    {!decode_destroy}: a refusal before the card is touched is
+    [Create_refused], and so is a refusal by the card, after which the helper
+    has destroyed again what the call made; exit 3, a rollback that did not
+    finish, is [Create_partly], and so is a create or rollback that failed,
+    at any exit code, when it may have changed the card. The error side is
+    the case where the host GPU lock was not got, by a timeout
+    ([`Lock_timeout]) or as unsafe ([`Lock_unsafe]), so the command did not
+    run; the caller words it *)

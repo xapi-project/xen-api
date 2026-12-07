@@ -472,7 +472,9 @@ let make_pgpu ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
     ?(partition_layout_generation = 0L) () =
   Db.PGPU.create ~__context ~ref ~uuid ~pCI ~gPU_group ~host ~other_config ~size
     ~supported_VGPU_max_capacities ~dom0_access ~is_system_display_device
-    ~compatibility_metadata:[] ~partition_mode ~supported_partition_profiles:[]
+    ~partition_mode_intent:`inherited ~partition_requested:0L
+    ~partition_applied:0L ~partition_last_write:"" ~compatibility_metadata:[]
+    ~partition_mode ~supported_partition_profiles:[]
     ~remaining_partition_profiles:[] ~partition_layout_generation
     ~requires_reset:false ;
   Db.PGPU.set_supported_VGPU_types ~__context ~self:ref
@@ -482,9 +484,11 @@ let make_pgpu ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
 
 let make_gpu_group ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
     ?(name_label = "") ?(name_description = "") ?(gPU_types = [])
-    ?(other_config = []) ?(allocation_algorithm = `depth_first) () =
+    ?(other_config = []) ?(allocation_algorithm = `depth_first)
+    ?(partition_mode_intent = `inherited) ?(is_default_for_model = false) () =
   Db.GPU_group.create ~__context ~ref ~uuid ~name_label ~name_description
-    ~gPU_types ~other_config ~allocation_algorithm ;
+    ~gPU_types ~other_config ~allocation_algorithm ~partition_mode_intent
+    ~is_default_for_model ;
   ref
 
 let make_vgpu ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
@@ -504,9 +508,10 @@ let make_vgpu ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
 
 let make_gpu_partition ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
     ?(pGPU = Ref.null) ?(profile = "") ?(vendor_slot_id = 0L)
-    ?(placement_start = -1L) ?(placement_size = -1L) () =
+    ?(placement_start = -1L) ?(placement_size = -1L) ?(state = `present)
+    ?(managed_by = `manual) ?(profile_id = -1L) () =
   Db.GPU_partition.create ~__context ~ref ~uuid ~pGPU ~profile ~vendor_slot_id
-    ~placement_start ~placement_size ;
+    ~placement_start ~placement_size ~state ~managed_by ~profile_id ;
   ref
 
 let make_vgpu_type ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
@@ -515,14 +520,15 @@ let make_vgpu_type ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
     ?(size = 0L) ?(internal_config = []) ?(implementation = `passthrough)
     ?(identifier = "") ?(experimental = false)
     ?(compatible_model_names_in_vm = []) ?(compatible_model_names_on_pgpu = [])
-    ?(partition_slices = 0L) ?(partition_max_vgpus = 0L) () =
+    ?(partition_slices = 0L) ?(partition_max_vgpus = 0L)
+    ?(partition_profile_id = -1L) () =
   let compatible_types_in_vm = compatible_model_names_in_vm in
   let compatible_types_on_pgpu = compatible_model_names_on_pgpu in
   Db.VGPU_type.create ~__context ~ref ~uuid ~vendor_name ~model_name
     ~framebuffer_size ~max_heads ~max_resolution_x ~max_resolution_y ~size
     ~internal_config ~implementation ~identifier ~experimental
     ~compatible_types_in_vm ~compatible_types_on_pgpu ~partition_slices
-    ~partition_max_vgpus ;
+    ~partition_max_vgpus ~partition_profile_id ;
   ref
 
 let make_pvs_site ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())

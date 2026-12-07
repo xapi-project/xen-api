@@ -4557,6 +4557,27 @@ let pgpu_record rpc session_id pgpu =
       ; make_field ~name:"resident-VGPUs"
           ~get:(fun () -> get_uuids_from_refs (x ()).API.pGPU_resident_VGPUs)
           ()
+      ; make_field ~name:"partitions"
+          ~get:(fun () -> get_uuids_from_refs (x ()).API.pGPU_partitions)
+          ~get_set:(fun () ->
+            List.map get_uuid_from_ref (x ()).API.pGPU_partitions
+          )
+          ()
+      ; make_field ~name:"partition-mode"
+          ~get:(fun () ->
+            Record_util.partition_mode_to_string (x ()).API.pGPU_partition_mode
+          )
+          ()
+      ; make_field ~name:"partition-mode-intent"
+          ~get:(fun () ->
+            Record_util.partition_mode_intent_to_string
+              (x ()).API.pGPU_partition_mode_intent
+          )
+          ~set:(fun v ->
+            Client.PGPU.set_partition_mode_intent ~rpc ~session_id ~self:!_ref
+              ~value:(Record_util.partition_mode_intent_of_string v)
+          )
+          ()
       ]
   }
 
@@ -4652,6 +4673,17 @@ let gpu_group_record rpc session_id gpu_group =
               ~value:(Record_util.allocation_algorithm_of_string ty)
           )
           ()
+      ; make_field ~name:"partition-mode-intent"
+          ~get:(fun () ->
+            Record_util.partition_mode_intent_to_string
+              (x ()).API.gPU_group_partition_mode_intent
+          )
+          ~set:(fun v ->
+            Client.GPU_group.set_partition_mode_intent ~rpc ~session_id
+              ~self:gpu_group
+              ~value:(Record_util.partition_mode_intent_of_string v)
+          )
+          ()
       ]
   }
 
@@ -4730,6 +4762,20 @@ let vgpu_record rpc session_id vgpu =
             try get_uuid_from_ref (x ()).API.vGPU_resident_on with _ -> nid
           )
           ()
+      ; make_field ~name:"resident-on-partition"
+          ~get:(fun () ->
+            try get_uuid_from_ref (x ()).API.vGPU_resident_on_partition
+            with _ -> nid
+          )
+          ()
+      ; make_field ~name:"scheduled-to-be-resident-on-partition"
+          ~get:(fun () ->
+            try
+              get_uuid_from_ref
+                (x ()).API.vGPU_scheduled_to_be_resident_on_partition
+            with _ -> nid
+          )
+          ()
       ; make_field ~name:"compatibility-metadata"
           ~get:(fun () ->
             map_and_concat
@@ -4745,6 +4791,66 @@ let vgpu_record rpc session_id vgpu =
           ()
       ; make_field ~name:"pci"
           ~get:(fun () -> try (xp ()).API.pCI_pci_id with _ -> nid)
+          ()
+      ]
+  }
+
+let gpu_partition_record rpc session_id gpu_partition =
+  let _ref = ref gpu_partition in
+  let empty_record =
+    ToGet
+      (fun () -> Client.GPU_partition.get_record ~rpc ~session_id ~self:!_ref)
+  in
+  let record = ref empty_record in
+  let x () = lzy_get record in
+  {
+    setref=
+      (fun r ->
+        _ref := r ;
+        record := empty_record
+      )
+  ; setrefrec=
+      (fun (a, b) ->
+        _ref := a ;
+        record := Got b
+      )
+  ; record= x
+  ; getref= (fun () -> !_ref)
+  ; fields=
+      [
+        make_field ~name:"uuid" ~get:(fun () -> (x ()).API.gPU_partition_uuid) ()
+      ; make_field ~name:"pgpu-uuid"
+          ~get:(fun () -> get_uuid_from_ref (x ()).API.gPU_partition_PGPU)
+          ()
+      ; make_field ~name:"profile"
+          ~get:(fun () -> (x ()).API.gPU_partition_profile)
+          ()
+      ; make_field ~name:"vendor-slot-id"
+          ~get:(fun () ->
+            Int64.to_string (x ()).API.gPU_partition_vendor_slot_id
+          )
+          ()
+      ; make_field ~name:"state"
+          ~get:(fun () ->
+            Record_util.gpu_partition_state_to_string
+              (x ()).API.gPU_partition_state
+          )
+          ()
+      ; make_field ~name:"managed-by"
+          ~get:(fun () ->
+            Record_util.gpu_partition_managed_by_to_string
+              (x ()).API.gPU_partition_managed_by
+          )
+          ()
+      ; make_field ~name:"resident-VGPUs"
+          ~get:(fun () ->
+            get_uuids_from_refs (x ()).API.gPU_partition_resident_VGPUs
+          )
+          ()
+      ; make_field ~name:"scheduled-VGPUs"
+          ~get:(fun () ->
+            get_uuids_from_refs (x ()).API.gPU_partition_scheduled_VGPUs
+          )
           ()
       ]
   }

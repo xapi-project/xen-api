@@ -1191,6 +1191,12 @@ let gen_cmds rpc session_id =
           ["uuid"; "vendor-name"; "model-name"; "max-resolution"; "max-heads"]
           rpc session_id
       )
+    ; Client.GPU_partition.(
+        mk get_all_records_where get_by_uuid gpu_partition_record
+          "gpu-partition" []
+          ["uuid"; "pgpu-uuid"; "profile"; "vendor-slot-id"; "state"]
+          rpc session_id
+      )
     ; Client.DR_task.(
         mk get_all_records_where get_by_uuid dr_task_record "drtask" [] [] rpc
           session_id
@@ -7718,6 +7724,33 @@ let gpu_group_get_remaining_capacity printer rpc session_id params =
   in
   printer (Cli_printer.PMsg (Int64.to_string result))
 
+let gpu_partition_create printer rpc session_id params =
+  let pGPU =
+    Client.PGPU.get_by_uuid ~rpc ~session_id
+      ~uuid:(Cli_args.get "pgpu-uuid" params)
+  in
+  let profile = Cli_args.get "profile" params in
+  (* -1 asks the server to choose the start, as the call's default does *)
+  let placement_start =
+    match Cli_args.get_opt "placement-start" params with
+    | Some start ->
+        Int64.of_string start
+    | None ->
+        -1L
+  in
+  let partition =
+    Client.GPU_partition.create ~rpc ~session_id ~pGPU ~profile ~placement_start
+  in
+  printer
+    (Cli_printer.PList
+       [Client.GPU_partition.get_uuid ~rpc ~session_id ~self:partition]
+    )
+
+let gpu_partition_destroy _printer rpc session_id params =
+  let uuid = Cli_args.get "uuid" params in
+  let self = Client.GPU_partition.get_by_uuid ~rpc ~session_id ~uuid in
+  Client.GPU_partition.destroy ~rpc ~session_id ~self
+
 let vgpu_create printer rpc session_id params =
   let device =
     if Cli_args.exists "device" params then
@@ -7789,7 +7822,14 @@ let pgpu_scan _printer rpc session_id params =
     Record_util.pgpu_scan_partitioning_of_string
       (Cli_args.get_default "with-gpu-partitioning" params "yes")
   in
-  Client.PGPU.scan ~rpc ~session_id ~host ~with_gpu_partitioning
+  let pgpu =
+    match Cli_args.get_opt "uuid" params with
+    | Some uuid ->
+        Client.PGPU.get_by_uuid ~rpc ~session_id ~uuid
+    | None ->
+        Ref.null
+  in
+  Client.PGPU.scan ~rpc ~session_id ~host ~with_gpu_partitioning ~pgpu
 
 let lvhd_enable_thin_provisioning _printer rpc session_id params =
   let sr_uuid = Cli_args.get "sr-uuid" params in

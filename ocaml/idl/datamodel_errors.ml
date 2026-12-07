@@ -2256,6 +2256,35 @@ let _ =
        set again."
     () ;
 
+  error Api_errors.gpu_partition_in_use_by_vm ["partition"; "VMs"]
+    ~doc:
+      "The GPU partition cannot be changed because VMs use it. The arguments \
+       are the partition, then the VMs that use it, one per argument."
+    () ;
+
+  error Api_errors.gpu_partition_helper_unavailable
+    ["host"; "reason"; "message"]
+    ~doc:
+      "The host could not read the GPU's partitions, so the request was not \
+       carried out. The reason says why, and the message says it in words."
+    () ;
+
+  error Api_errors.gpu_partition_request_refused
+    ["pgpu"; "reason"; "message"]
+    ~doc:
+      "The request on the GPU's partitions was refused. The reason says why, \
+       and the message says it in words."
+    () ;
+
+  error Api_errors.gpu_partition_operation_incomplete
+    ["pgpu"; "reason"; "message"]
+    ~doc:
+      "The request changed the GPU's partitions only in part, or its outcome \
+       is not known yet. The reason says how far it went, and the message says \
+       it in words. Making the request again, or a later scan of the GPUs, \
+       tries to finish it."
+    () ;
+
   error Api_errors.gpu_partitioning_status_not_reported ["hosts"]
     ~doc:
       "GPU partitioning cannot be enabled while these hosts have not reported \

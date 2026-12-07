@@ -926,6 +926,40 @@ let gpu_lock_engaged_file =
 let gpu_partitioning_forced_off_file =
   ref "/var/xapi/gpu-partitioning-forced-off"
 
+(* What a write to one GPU's partitions needs of the VMs that run on that GPU:
+   [Targeted] only that none uses what the write changes; [Whole_card] that
+   none runs on the GPU at all. The scope applies to writes of a GPU's
+   partitions; the per-card setter is not refused under either scope and defers
+   on a busy GPU. *)
+type gpu_partitioning_write_scope = Targeted | Whole_card
+
+let equal_gpu_partitioning_write_scope a b =
+  match (a, b) with
+  | Targeted, Targeted | Whole_card, Whole_card ->
+      true
+  | Targeted, Whole_card | Whole_card, Targeted ->
+      false
+
+let gpu_partitioning_write_scope = ref Targeted
+
+let gpu_partitioning_write_scope_of_string = function
+  | "targeted" ->
+      Targeted
+  | "whole-card" ->
+      Whole_card
+  | value ->
+      D.error
+        "Unable to parse gpu_partitioning_write_scope=%s (expected targeted or \
+         whole-card): targeted is used"
+        value ;
+      Targeted
+
+let string_of_gpu_partitioning_write_scope = function
+  | Targeted ->
+      "targeted"
+  | Whole_card ->
+      "whole-card"
+
 (* How long a call that stored a GPU partitioning change waits for the run
    that applies it, which can wait tens of seconds for the GPU lock's holders.
    Past it the call fails as busy, and that run still applies the change *)
@@ -1511,6 +1545,18 @@ let other_options =
     , (fun () -> !gpu_partitioning_forced_off_file)
     , "the file that forces GPU partitioning off on this host; an upgrade from \
        the host installer keeps it only at the default path"
+    )
+  ; ( "gpu_partitioning_write_scope"
+    , Arg.String
+        (fun value ->
+          gpu_partitioning_write_scope :=
+            gpu_partitioning_write_scope_of_string value
+        )
+    , (fun () ->
+        string_of_gpu_partitioning_write_scope !gpu_partitioning_write_scope
+      )
+    , "which VMs refuse a write to one GPU's partitions: 'targeted' (a VM that \
+       uses what it changes) or 'whole-card' (any VM that runs on the GPU)"
     )
   ; ( "nowatchdog"
     , Arg.Set nowatchdog

@@ -35,6 +35,10 @@ val assert_VGPU_type_allowed :
  *  the VGPUs already running on the PGPU. For now, we only allow one VGPU_type
  *  to run on a PGPU at any one time. *)
 
+val get_allocated_VGPUs :
+  __context:Context.t -> self:API.ref_PGPU -> API.ref_VGPU list
+(** The vGPUs that are resident on this PGPU or scheduled to be. *)
+
 val assert_no_resident_VGPUs_of_type :
      __context:Context.t
   -> self:API.ref_PGPU
