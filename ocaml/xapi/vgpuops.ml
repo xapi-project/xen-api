@@ -93,8 +93,28 @@ let fail_creation ?(refusals = []) vm vgpu =
           )
   )
 
+(* The line logged when admission found room on [pgpu] but no partition of
+   it could be booked: the placement policy found none, or picked one that
+   could not be bound. The refusal is still VM_REQUIRES_VGPU, which names
+   neither the card nor the profile. *)
+let no_free_partition_line ~__context vm vgpu pgpu =
+  let profile =
+    try
+      Int64.to_string
+        (Db.VGPU_type.get_partition_profile_id ~__context ~self:vgpu.type_ref)
+    with Db_exn.DBCache_NotFound _ -> "unknown"
+  in
+  Printf.sprintf
+    "VM %s: no free partition for VGPU %s of type %s (partition profile %s) on \
+     PGPU %s: no partition of the GPU could be booked for it"
+    (Ref.string_of vm)
+    (Ref.string_of vgpu.vgpu_ref)
+    (Ref.string_of vgpu.type_ref)
+    profile (Ref.string_of pgpu)
+
 let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = [])
-    ?(placement = Xapi_gpu_partition.Unplaced) ~__context vm host vgpu =
+    ?(placement = Xapi_gpu_partition.Unplaced)
+    ?(log = fun line -> info "%s" line) ~__context vm host vgpu =
   (* Get all pGPU from the host *)
   let available_pgpus = Db.Host.get_PGPUs ~__context ~self:host in
   (* Get all pGPU from the required groups *)
@@ -164,6 +184,7 @@ let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = [])
             (* Refused before anything is released: a VGPU being moved still
                holds its source partition, and the caller's clear_reservations
                drops the card-level reservation made above. *)
+            log (no_free_partition_line ~__context vm vgpu hd) ;
             fail_creation vm vgpu
       ) ;
       (vgpu.vgpu_ref, hd) :: pre_allocate_list

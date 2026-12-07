@@ -239,9 +239,93 @@ let test_the_other_reasons_are_not_a_missing_partition () =
       if contains ~sub:"no free partition" why then
         Alcotest.failf "a type of unknown profile: %S" why
 
+(*--- a reservation that finds no free partition ---*)
+
+(* A divided card in a GPU group with one free partition, so that admission
+   gives it room and the placement policy is asked. mxgpu needs no driver
+   compatibility check. *)
+let booking () =
+  let __context = Test_common.make_test_database () in
+  let group = Test_common.make_gpu_group ~__context () in
+  let vgpu_type =
+    Test_common.make_vgpu_type ~__context ~implementation:`mxgpu ~size:1L
+      ~partition_slices:1L ~partition_max_vgpus:1L ~partition_profile_id:profile
+      ()
+  in
+  let host = Test_common.make_host ~__context () in
+  let pgpu =
+    Test_common.make_pgpu ~__context ~host ~gPU_group:group ~size:8L
+      ~supported_VGPU_types:[vgpu_type] ~enabled_VGPU_types:[vgpu_type]
+      ~partition_mode:`enabled ()
+  in
+  let partition = row ~__context ~pgpu 0L in
+  let vm = Test_common.make_vm ~__context () in
+  let vgpu =
+    Test_common.make_vgpu ~__context ~vM:vm ~gPU_group:group ~_type:vgpu_type ()
+  in
+  (__context, host, pgpu, partition, vgpu_type, vm, vgpu)
+
+let book ~__context ~placement host vm vgpu =
+  let lines = ref [] in
+  let result =
+    try
+      let _ =
+        Vgpuops.allocate_vgpu_to_gpu ~placement
+          ~log:(fun line -> lines := line :: !lines)
+          ~__context vm host
+          (Vgpuops.vgpu_of_ref ~__context vgpu)
+      in
+      Ok ()
+    with Api_errors.Server_error (code, _) -> Error code
+  in
+  (result, List.rev !lines)
+
+(* The refusal is unchanged, and the line names what the error does not.
+   Fault: the reservation's refusal is raised with nothing logged, as
+   before *)
+let test_a_reservation_with_no_free_partition_logs_why () =
+  let __context, host, pgpu, _, vgpu_type, vm, vgpu = booking () in
+  let result, lines =
+    book ~__context
+      ~placement:Xapi_gpu_partition.(Placed_by choose_none)
+      host vm vgpu
+  in
+  Alcotest.(check (result unit string))
+    "refused as before" (Error Api_errors.vm_requires_vgpu) result ;
+  check_one_line "no free partition" lines
+    ~names:
+      [
+        "no free partition"
+      ; Ref.string_of vm
+      ; Ref.string_of vgpu
+      ; Ref.string_of vgpu_type
+      ; Ref.string_of pgpu
+      ; "partition profile 47"
+      ]
+
+(* Control: the same card books when the policy picks its partition, and
+   then nothing is logged. Fault: the line is logged on every booking *)
+let test_a_booking_logs_nothing () =
+  let __context, host, _, partition, _, vm, vgpu = booking () in
+  let result, lines =
+    book ~__context
+      ~placement:
+        (Xapi_gpu_partition.Placed_by
+           (fun ~__context:_ ~self:_ -> Some partition)
+        )
+      host vm vgpu
+  in
+  Alcotest.(check (result unit string)) "booked" (Ok ()) result ;
+  Alcotest.(check (list string)) "nothing logged" [] lines
+
 let test =
   [
-    ( "no free partition names the cause"
+    ( "a reservation with no free partition logs why"
+    , `Quick
+    , test_a_reservation_with_no_free_partition_logs_why
+    )
+  ; ("a booking logs nothing", `Quick, test_a_booking_logs_nothing)
+  ; ( "no free partition names the cause"
     , `Quick
     , test_no_free_partition_names_the_cause
     )
