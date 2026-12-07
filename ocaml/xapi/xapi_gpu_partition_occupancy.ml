@@ -107,6 +107,19 @@ let occupancy_of ~__context ?returning partition
         (Ref.string_of vgpu_type) ;
       Capacity.Bound {vgpu_type; occupants= List.length types}
 
+let bound ~__context ~pgpu =
+  Db.PGPU.get_partitions ~__context ~self:pgpu
+  |> List.exists (fun partition ->
+      match Db.GPU_partition.get_record_internal ~__context ~self:partition with
+      | {gPU_partition_resident_VGPUs= []; gPU_partition_scheduled_VGPUs= []; _}
+        ->
+          false
+      | _ ->
+          true
+      | exception Db_exn.DBCache_NotFound _ ->
+          false
+  )
+
 (* The present rows of the GPU, in the vendor's order, then by reference *)
 let present_rows ~__context ~pgpu ?returning () =
   Db.PGPU.get_partitions ~__context ~self:pgpu

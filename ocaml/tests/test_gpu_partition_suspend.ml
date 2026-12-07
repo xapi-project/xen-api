@@ -253,6 +253,31 @@ module Held = struct
     Alcotest.(check bool)
       "by a row the last read showed" true
       (Xapi_gpu_drain.card_occupied_by_shown_rows ~__context ~card:pgpu)
+
+  (* Fault: a whole GPU is passed through to another VM while a suspended
+     VM's partition is on it: the card-level lists, which the passthrough
+     count reads, do not show a vGPU that runs nowhere *)
+  let test_the_gpu_is_not_passed_through () =
+    let __context, _, pgpu, _, vm, _ = suspended () in
+    let whole = T.make_vgpu_type ~__context ~implementation:`passthrough () in
+    Db.PGPU.add_supported_VGPU_types ~__context ~self:pgpu ~value:whole ;
+    Db.PGPU.add_enabled_VGPU_types ~__context ~self:pgpu ~value:whole ;
+    let capacity () =
+      match
+        Xapi_pgpu_helpers.get_remaining_capacity_internal ~__context ~self:pgpu
+          ~vgpu_type:whole ~pre_allocate_list:[]
+      with
+      | Ok n ->
+          Int64.to_string n
+      | Error r ->
+          Vgpu_refusal.to_string r
+    in
+    Alcotest.(check bool)
+      "refused while the partition is kept" true
+      (capacity () <> "1") ;
+    Xapi_vm_lifecycle.force_state_reset ~__context ~self:vm ~value:`Halted ;
+    Alcotest.(check string)
+      "CONTROL: free once the VM is halted" "1" (capacity ())
 end
 
 (* -- the reader, for a vGPU returning to the partition it kept ------------- *)
@@ -651,6 +676,10 @@ let test =
     )
   ; ("held: a destroy is refused", `Quick, Held.test_a_destroy_is_refused)
   ; ("held: the drain waits", `Quick, Held.test_the_drain_waits)
+  ; ( "held: the GPU is not passed through"
+    , `Quick
+    , Held.test_the_gpu_is_not_passed_through
+    )
   ; ( "reader: only the kept partition, without its binding"
     , `Quick
     , Reader.test_only_the_kept_partition_without_its_binding

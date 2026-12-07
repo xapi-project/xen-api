@@ -303,8 +303,13 @@ let remaining_capacity ?placing ?kept ~__context ~self ~vgpu_type
       let pci = Db.PGPU.get_PCI ~__context ~self in
       let scheduled = get_scheduled_VGPUs ~__context ~self <> [] in
       let attached = Db.PCI.get_attached_VMs ~__context ~self:pci <> [] in
+      (* A partition a suspended VM kept is on no list of the card: its vGPU
+         runs nowhere *)
+      let partitions_bound =
+        Xapi_gpu_partition_occupancy.bound ~__context ~pgpu:self
+      in
       convert_capacity
-        ( if scheduled || attached || pre_allocated then
+        ( if scheduled || attached || pre_allocated || partitions_bound then
             0L
           else
             1L
