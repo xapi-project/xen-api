@@ -217,6 +217,20 @@ let test_exception () =
   check_attribute (one T.mode_on_span_name spans) "error" None ;
   check_no_open_spans ()
 
+(* Enabling the VFs changes the card: a converge that only does that is not
+   one with nothing to do *)
+let test_vf_enable_counted () =
+  with_tracing @@ fun () ->
+  let _ =
+    divide (fun steps ->
+        ignore (steps.vf_enable (fun () -> Ok ()) ()) ;
+        C.Done
+    )
+  in
+  let spans = finished () in
+  Alcotest.(check int) "only the parent" 1 (List.length spans) ;
+  check_attribute (one T.span_name spans) "xs.gpu.divide.steps" (Some "1")
+
 let test_owed_without_steps () =
   with_tracing @@ fun () ->
   let _ = divide (fun _ -> C.Owed C.Occupied) in
@@ -372,6 +386,7 @@ let () =
           ; ("a refused mode step", test_mode_refused)
           ; ("a raised failure", test_exception)
           ; ("owed with no step", test_owed_without_steps)
+          ; ("VF enabling is a step", test_vf_enable_counted)
           ; ("a GPU without a row", test_gpu_without_row)
           ; ("tracing off", test_tracing_off)
           ; ("the budget reads the exported spans", test_budget_reads_export)

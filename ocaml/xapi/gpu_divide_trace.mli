@@ -41,6 +41,12 @@ type steps = {
       -> (int * int) list
       -> Gpu_partition_probe.create_outcome
         (** the pairs are of profile id and placement start *)
+  ; vf_enable:
+         (unit -> (unit, Xapi_gpu_converge.vf_failure) result)
+      -> unit
+      -> (unit, Xapi_gpu_converge.vf_failure) result
+        (** counted as a step, as it changes the card, but given no span of
+            its own: its time is in the parent's rest *)
 }
 
 val with_divide :
@@ -51,6 +57,6 @@ val with_divide :
   -> Xapi_gpu_converge.answer
 (** [with_divide ~__context ~host ~pgpu converge] runs [converge] inside the
     GPU's divide span, a child of the context's span, and gives it the steps
-    to wrap. The span records the answer, and how many steps ran: a span with
-    none had nothing to do. With tracing off, no span is made and the steps
-    run as they are *)
+    to wrap. The span records the answer, and how many steps that change the
+    card ran: a span with none had nothing to do. With tracing off, no span is
+    made and the steps run as they are *)

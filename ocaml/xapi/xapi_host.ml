@@ -3282,7 +3282,7 @@ let converge_partition_mode_answer ~held ~__context ~host ~pgpu =
            create_instances_on_gpu ~held ~__context ~lock ~card:pgpu ~instances
        )
       )
-    ~vf_enable:(enable_vfs ~__context ~pgpu)
+    ~vf_enable:(traced.vf_enable (enable_vfs ~__context ~pgpu))
     ~record:(Xapi_gpu_drain.record ~__context ~card:pgpu)
 
 let converge_partition_mode ~held ~__context ~host ~pgpu ~retry =

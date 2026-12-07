@@ -42,6 +42,10 @@ type steps = {
          ((int * int) list -> Probe.create_outcome)
       -> (int * int) list
       -> Probe.create_outcome
+  ; vf_enable:
+         (unit -> (unit, C.vf_failure) result)
+      -> unit
+      -> (unit, C.vf_failure) result
 }
 
 let outcome = "xs.gpu.divide.outcome"
@@ -150,7 +154,7 @@ let failure_type = function
   | C.Vfs_not_enabled _ ->
       "vfs_not_enabled"
 
-let untraced = {mode_on= Fun.id; create_instances= Fun.id}
+let untraced = {mode_on= Fun.id; create_instances= Fun.id; vf_enable= Fun.id}
 
 (* The GPU's uuid for its span. A GPU whose row cannot be read is named by
    its reference: the span must not change what the converge does, and the
@@ -203,6 +207,7 @@ let with_divide ~__context ~host ~pgpu converge =
               ~judge:judge_create
               (fun () -> create instances)
           )
+      ; vf_enable= (fun vf_enable () -> incr steps ; vf_enable ())
       }
     in
     let judge answer =
