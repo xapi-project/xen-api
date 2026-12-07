@@ -549,9 +549,11 @@ module Failed_start = struct
       (Placed.booked ~__context vgpu) ;
     (__context, pgpu, partition, vm, vgpu)
 
-  (* As the [finally] of the start *)
+  (* As the [finally] of a start that failed *)
   let clear ~__context ~vm =
-    Helpers.with_global_lock (fun () -> F.VM.clear_reservations ~__context ~vm)
+    Helpers.with_global_lock (fun () ->
+        F.VM.clear_reservations ~failed:true ~__context ~vm
+    )
 
   let check_released ~__context ~partition ~vgpu =
     Alcotest.(check (pair (ref_t ()) (ref_t ())))
@@ -621,6 +623,22 @@ module Failed_start = struct
     clear ~__context ~vm ;
     Alcotest.(check (pair (ref_t ()) (ref_t ())))
       "still resident on its PGPU and partition" (pgpu, partition)
+      ( Db.VGPU.get_resident_on ~__context ~self:vgpu
+      , Db.VGPU.get_resident_on_partition ~__context ~self:vgpu
+      )
+
+  (* Fault: the release follows the power state alone, which may not read
+     running yet when a start that succeeded clears its reservations, so a
+     VM that runs loses its partition *)
+  let test_a_successful_start_keeps_its_partition () =
+    let __context, pgpu, partition, vm, vgpu = setup () in
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu ;
+        F.VM.clear_reservations ~failed:false ~__context ~vm
+    ) ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "still halted in the database, but resident on its PGPU and partition"
+      (pgpu, partition)
       ( Db.VGPU.get_resident_on ~__context ~self:vgpu
       , Db.VGPU.get_resident_on_partition ~__context ~self:vgpu
       )
@@ -775,5 +793,9 @@ let test =
   ; ( "CONTROL reserved: a cleared reservation frees the partition"
     , `Quick
     , Reserved.test_a_cleared_reservation_frees_the_partition
+    )
+  ; ( "CONTROL failed start: a successful start keeps its partition"
+    , `Quick
+    , Failed_start.test_a_successful_start_keeps_its_partition
     )
   ]
