@@ -38,6 +38,8 @@ let describe = function
       "failed: drain partly: " ^ message
   | C.Failed (C.Rows_not_restored message) ->
       "failed: rows not restored: " ^ message
+  | C.Failed (C.Unsatisfiable unsatisfiable) ->
+      "failed: unsatisfiable: " ^ R.string_of_unsatisfiable unsatisfiable
   | C.Failed (C.Vfs_not_enabled C.Vf_busy) ->
       "failed: VFs not enabled: busy"
   | C.Failed (C.Vfs_not_enabled (C.Vf_misconfigured _)) ->
@@ -69,12 +71,29 @@ let vf_enable_ok () = Ok ()
 let kept ?(profile_id = Some 47) start : R.kept =
   {uuid= Printf.sprintf "row-%d" start; profile_id; start}
 
+(* A kept row that a partition of the read is in the way of *)
+let taken start : R.unsatisfiable =
+  [
+    ( kept start
+    , R.Place_taken
+        {
+          gi_id= 9
+        ; profile_id= 47
+        ; profile_name= "MIG 1g.24gb"
+        ; name_status= None
+        ; placement= {start; size= 1}
+        ; compute_instances= []
+        }
+    )
+  ]
+
 (* The converge with each effect standing in: the answer and what ran, in
    order. [observations] are what the successive observes give; [restores] are
-   what the successive restores give, each noted as it runs, and with none
-   given nothing is missing and no restore is noted *)
+   the kept rows that the successive restores find missing, and [verdicts]
+   their whole answers, which may refuse, given instead; each is noted as it
+   runs, and with neither given nothing is missing and no restore is noted *)
 let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
-    ?(mode_on = mode_on_ok) ?restores ?(create_instances = create_ok)
+    ?(mode_on = mode_on_ok) ?restores ?verdicts ?(create_instances = create_ok)
     ?(vf_enable = vf_enable_ok) observations =
   let calls = ref [] in
   let note call = calls := call :: !calls in
@@ -88,11 +107,18 @@ let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
     | [] ->
         Alcotest.fail "the GPU was observed more often than expected"
   in
-  let missing = ref (Option.value ~default:[] restores) in
-  let restore (_ : Probe.t) =
-    match (restores, !missing) with
+  let verdicts =
+    match (verdicts, restores) with
+    | Some _, _ ->
+        verdicts
+    | None, restores ->
+        Option.map (List.map Result.ok) restores
+  in
+  let missing = ref (Option.value ~default:[] verdicts) in
+  let restore (_ : Probe.reply) =
+    match (verdicts, !missing) with
     | None, _ | Some _, [] ->
-        []
+        Ok []
     | Some _, next :: rest ->
         note "restore" ;
         missing := rest ;
@@ -117,11 +143,11 @@ let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
   in
   (answer, List.rev !calls)
 
-let case name ?gate ?occupied ?create_offered ?mode_on ?restores
+let case name ?gate ?occupied ?create_offered ?mode_on ?restores ?verdicts
     ?create_instances ?vf_enable observations ~answer ~calls =
   Alcotest.test_case name `Quick @@ fun () ->
   let got, ran =
-    converge ?gate ?occupied ?create_offered ?mode_on ?restores
+    converge ?gate ?occupied ?create_offered ?mode_on ?restores ?verdicts
       ?create_instances ?vf_enable observations
   in
   Alcotest.(check string) "answer" answer (describe got) ;
@@ -269,6 +295,63 @@ let unseen_row_without_profile_id =
       Alcotest.failf "unexpected answer: %s" (describe got)
   ) ;
   Alcotest.(check (list string)) "the card is untouched" read_restore ran
+
+(* The answer to a kept row at 0 that a partition holds *)
+let unsatisfiable_at_0 =
+  "failed: unsatisfiable: row-0 at 0: the partition \"MIG 1g.24gb\" at 0:1 \
+   holds its place"
+
+(* Runs the converge of a GPU twice, as two passes would: each pass reads the
+   GPU and plans from that read alone *)
+let a_converged_gpu_needs_no_step_twice () =
+  let pass () = converge ~verdicts:[Ok []] [divided] in
+  let first = pass () in
+  let second = pass () in
+  Alcotest.(check (pair (pair string (list string)) (pair string (list string))))
+    "both passes: the answer and what ran"
+    (("done", read_restore), ("done", read_restore))
+    ((describe (fst first), snd first), (describe (fst second), snd second))
+
+let unsatisfiable =
+  [
+    (* Planted fault: deciding the [Vfs_enabled] [Undivided] arm before the
+       verdict turns the mode on for rows that cannot be made *)
+    case "a free GPU whose kept row cannot be made again runs no step"
+      ~verdicts:[Error (taken 0)]
+      [undivided] ~answer:unsatisfiable_at_0 ~calls:read_restore
+    (* Planted fault: deciding the [Vfs_disabled] [Undivided] arm before the
+       verdict enables the VFs: the calls gain "vf enable" *)
+  ; case "a GPU with its VFs down whose kept row cannot be made gets no VFs"
+      ~verdicts:[Error (taken 0)]
+      [vfs_down] ~answer:unsatisfiable_at_0 ~calls:read_restore
+  ; case
+      "a divided GPU with its VFs down whose kept row cannot be made gets no \
+       VFs"
+      ~verdicts:[Error (taken 0)]
+      [sees ~vfs:(Some 0) [H.mig_on_none_carved]]
+      ~answer:unsatisfiable_at_0 ~calls:read_restore
+    (* Planted fault: the restore of the rows that fit, which the base ran,
+       gives "create 47:2" and "done" *)
+  ; case "a divided GPU is not restored in part"
+      ~verdicts:[Error (taken 0)]
+      [divided] ~answer:unsatisfiable_at_0 ~calls:read_restore
+  ; case "a busy GPU whose kept row cannot be made is refused, not owed"
+      ~occupied:true
+      ~verdicts:[Error (taken 0)]
+      [divided] ~answer:unsatisfiable_at_0 ~calls:read_restore
+    (* Planted fault: mapping the re-read's verdict to [Incomplete], as for a
+       card the step left off, hides the rows *)
+  ; case "a re-read after the step that finds a row unfit answers it"
+      ~verdicts:[Ok [kept 2]; Error (taken 0)]
+      [undivided; divided] ~answer:unsatisfiable_at_0
+      ~calls:(read_restore @ ["mode on"; "create 47:2"] @ read_restore)
+  ; case "a card with no start is refused for that, before the rows"
+      ~verdicts:[Error (taken 0)]
+      [sees ~vfs:None [H.none_carved]]
+      ~answer:"failed: refused No_sriov" ~calls:read_restore
+  ; Alcotest.test_case "a converged GPU needs no step, twice" `Quick
+      a_converged_gpu_needs_no_step_twice
+  ]
 
 let restoring =
   [
@@ -774,6 +857,10 @@ let answers =
       (C.Failed (C.Rows_not_restored "m"))
   ; writes_nothing "a mode that turns off at a reset writes nothing"
       (C.Owed (C.Reset_needed_off "m"))
+    (* Planted fault: writing applied for it, as for [Done], says the card
+       is rebuilt when none of it is *)
+  ; writes_nothing "kept rows that cannot be made again write nothing"
+      (C.Failed (C.Unsatisfiable (taken 0)))
   ]
 
 (* How many times the host's GPUs were asked to be read again for an answer *)
@@ -815,6 +902,11 @@ let retries =
   ; retries_after (C.Failed (C.Vfs_not_enabled (C.Vf_misconfigured "m"))) 0
       "a misconfigured card queues no re-read"
   ; retries_after (C.Owed C.Occupied) 0 "an owed run queues no re-read"
+    (* Planted fault: retrying it reads the card every minute for a layout
+       that only a person can free *)
+  ; retries_after
+      (C.Failed (C.Unsatisfiable (taken 0)))
+      0 "kept rows that cannot be made again queue no re-read"
   ; retries_after C.Done 0 "a good run queues no re-read"
   ]
 
@@ -877,6 +969,10 @@ let raises =
   ; raise_case "kept rows still missing are answered as incomplete"
       (C.Rows_not_restored "m") ~reason:"partitions_not_restored"
       ~code:Api_errors.gpu_partition_operation_incomplete
+  ; raise_case "kept rows that cannot be made again are refused"
+      (C.Unsatisfiable (taken 0))
+      ~reason:"partitions_unsatisfiable"
+      ~code:Api_errors.gpu_partition_request_refused
   ; raise_case "a stuck drain is refused" (C.Drain_stuck "m")
       ~reason:"drain_stuck" ~code:Api_errors.gpu_partition_request_refused
   ; raise_case "a drain declined by the helper is refused"
@@ -1624,6 +1720,7 @@ let adopting =
 let test =
   converges
   @ restoring
+  @ unsatisfiable
   @ turn_offs
   @ raises
   @ gates

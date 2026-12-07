@@ -165,26 +165,6 @@ let being_destroyed ((_, r) : row) =
   | `pending | `present ->
       false
 
-let restorable ~rows read =
-  let held_by_a_live_partition row =
-    match read with
-    | Gpu_partition_probe.Partitions {gpu_instances; _} ->
-        List.exists
-          (fun (gi : Geometry.gpu_instance) ->
-            overlap (placement_of row) gi.placement
-          )
-          gpu_instances
-    | None_carved _ | Not_applicable | Unreadable _ ->
-        false
-  in
-  let kept_rows =
-    List.filter
-      (fun row -> not (being_destroyed row))
-      (plan_manual ~rows read).unseen
-  in
-  let blocked, free = List.partition held_by_a_live_partition kept_rows in
-  (List.map kept_of free, blocked)
-
 type unfit =
   | Place_taken of Geometry.gpu_instance
   | Overlaps of string
@@ -449,21 +429,21 @@ let string_of_unsatisfiable unsatisfiable =
        unsatisfiable
     )
 
-let restore ~__context ~self read =
+let restore ~__context ~self (reply : Gpu_partition_probe.reply) =
   let rows = rows_of ~__context ~self in
-  let kept, blocked = restorable ~rows read in
-  ( match blocked with
-  | [] ->
+  let catalogue = Gpu_partition_probe.(ask Catalogue reply) in
+  let verdict = fit ~rows ~catalogue reply.probe in
+  ( match verdict with
+  | Ok _ ->
       ()
-  | _ :: _ ->
-      D.info
-        "%s: GPU %s: rows left out of the restore, as a partition now holds \
-         their place: [%s]"
+  | Error unsatisfiable ->
+      D.warn
+        "%s: GPU %s: no kept partition is made again, as these cannot be: [%s]"
         __FUNCTION__
         (Db.PGPU.get_uuid ~__context ~self)
-        (String.concat "; " (List.map string_of_row blocked))
+        (string_of_unsatisfiable unsatisfiable)
   ) ;
-  kept
+  verdict
 
 let apply_type_profiles ~__context type_profiles =
   let rows =

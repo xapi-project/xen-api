@@ -143,17 +143,14 @@ val fit :
 val string_of_unsatisfiable : unsatisfiable -> string
 (** The rows that cannot be made again, by uuid and placement start, and why *)
 
-val restorable : rows:row list -> Gpu_partition_probe.t -> kept list * row list
-(** The rows that [plan_manual] does not see in the read, that are not being
-    destroyed, and whose stored placement overlaps no partition of the read,
-    in [plan_manual]'s order; and the rows left out because a partition of the
-    read holds their place *)
-
 val restore :
-  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> kept list
-(** [restorable] for the rows that the database holds for the GPU [self], now:
-    call it after [apply_manual] of the same read. It logs one line naming the
-    rows left out *)
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> Gpu_partition_probe.reply
+  -> (kept list, unsatisfiable) result
+(** [fit] for the rows that the database holds for the GPU [self] now, with
+    the reply's catalogue: call it after [apply_manual] of the same read. It
+    logs one line naming the rows that do not fit *)
 
 (** A vGPU type's row, as the database holds it *)
 type type_row = API.ref_VGPU_type * Db_actions.vGPU_type_t

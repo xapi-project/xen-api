@@ -3921,7 +3921,8 @@ let run_for_new_row ~held ~__context ~host ~pgpu =
       Xapi_gpu_partition.Made
   | C.Owed owed ->
       Xapi_gpu_partition.Waiting (C.describe_owed owed)
-  | C.Failed ((C.Refused _ | C.Step_declined _) as failure) ->
+  | C.Failed ((C.Refused _ | C.Step_declined _ | C.Unsatisfiable _) as failure)
+    ->
       Xapi_gpu_partition.Declined (C.failure_error ~card:pgpu ~host failure)
   | C.Failed
       ( ( C.Not_read _
