@@ -1609,6 +1609,32 @@ let a_gpu_that_follows_an_adopted_group_and_shows_partitions_turns_enabled () =
     , Test_gpu_partition_helper.profiles_of ~__context pgpu
     )
 
+(* Planted fault: the host's read of the GPU records its partitions, as it did
+   before: the GPU then holds a row, resolves [enabled] through its group,
+   and is converged, not adopted, so that its own request stays [inherited] *)
+let a_gpu_that_follows_an_adopted_group_is_adopted_after_the_hosts_read () =
+  let __context, host, pgpu = host_setup () in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`adopted ()
+  in
+  Db.PGPU.set_GPU_group ~__context ~self:pgpu ~value:group ;
+  let observation =
+    Test_gpu_partition_helper.(observed ~vfs:(Some 16) [partitions])
+  in
+  let reply = observation.Gpu_partition_helper.reply in
+  (* the evaluation reads every GPU of the host before it converges them *)
+  Gpu_partition_helper.record_reply ~__context ~self:pgpu reply ;
+  let adopt () = Gpu_partition_helper.adopt_reply ~__context ~self:pgpu reply in
+  let answer = by_intent ~adopt ~__context ~host ~pgpu `inherited in
+  Alcotest.(check (triple (pair string (list string)) string (list string)))
+    "the answer and steps, the GPU's own request, and its rows"
+    (("nothing", ["adopt"]), "enabled", ["MIG 1g.24gb"])
+    ( answer
+    , API.partition_mode_intent_to_string
+        (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+    , Test_gpu_partition_helper.profiles_of ~__context pgpu
+    )
+
 let adopting =
   [
     Alcotest.test_case
@@ -1619,6 +1645,9 @@ let adopting =
       "a GPU that follows an adopted group and shows partitions turns enabled"
       `Quick
       a_gpu_that_follows_an_adopted_group_and_shows_partitions_turns_enabled
+  ; Alcotest.test_case
+      "a GPU that follows an adopted group is adopted after the host's read"
+      `Quick a_gpu_that_follows_an_adopted_group_is_adopted_after_the_hosts_read
   ]
 
 let test =

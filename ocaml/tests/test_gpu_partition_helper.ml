@@ -1070,6 +1070,30 @@ let enabled_on_a_hand_divided_card_keeps_its_partitions () =
     ([], ["MIG 1g.24gb"])
     (before, profiles_of ~__context self)
 
+(* Planted fault: [new_rows_for] gives [`Record] for a GPU that follows
+   [adopted], as it did before *)
+let a_read_of_a_card_waiting_for_adoption_records_no_row_and_sends_nothing () =
+  read_once ~request:`adopted partitions (fun ~__context ~self ~sent ->
+      Alcotest.(check (pair (list string) int))
+        "the GPU's rows, and the messages sent" ([], 0)
+        (profiles_of ~__context self, List.length sent)
+  )
+
+(* Planted fault: [record_probe] alerts for a GPU that follows [adopted], as for
+   one that follows [disabled] *)
+let a_read_of_a_card_that_follows_an_adopted_group_records_no_row_and_sends_nothing
+    () =
+  read_asking ~request:`inherited partitions
+  @@ fun ~__context ~self ~read ~sent ->
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`adopted ()
+  in
+  Db.PGPU.set_GPU_group ~__context ~self ~value:group ;
+  let (_ : API.ref_PGPU list) = read () in
+  Alcotest.(check (pair (list string) int))
+    "the GPU's rows, and the messages sent" ([], 0)
+    (profiles_of ~__context self, List.length !sent)
+
 let recording_by_request =
   Alcotest.
     [
@@ -1113,6 +1137,15 @@ let recording_by_request =
         a_read_of_a_card_whose_request_is_enabled_records_its_hand_made_partitions
     ; test_case "enabled on a hand-divided card keeps its partitions" `Quick
         enabled_on_a_hand_divided_card_keeps_its_partitions
+    ; test_case
+        "a read of a card waiting for adoption records no row and sends nothing"
+        `Quick
+        a_read_of_a_card_waiting_for_adoption_records_no_row_and_sends_nothing
+    ; test_case
+        "a read of a card that follows an adopted group records no row and \
+         sends nothing"
+        `Quick
+        a_read_of_a_card_that_follows_an_adopted_group_records_no_row_and_sends_nothing
     ]
 
 let starting_up =

@@ -190,21 +190,32 @@ let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host
   |> List.filter (fun (_, pci) -> pci.API.pCI_driver_name = "nvidia")
 
+(* The request that the GPU follows now, with [inherited] given its meaning *)
+let resolved_request ~__context ~self =
+  Xapi_partition_mode_intent.resolve
+    ~has_rows:(fun () ->
+      Xapi_partition_mode_intent.holds_rows ~__context ~pgpu:self
+    )
+    ~group:(fun () -> Xapi_partition_mode_intent.group_request ~__context ~self)
+    (Db.PGPU.get_partition_mode_intent ~__context ~self)
+
 (* Whether a read's new partitions become rows: only on a GPU that follows
-   [enabled] or [adopted], so that a GPU divided by hand gets no row until its
-   administrator asks for one. Every write that records a card's partitions
-   asks this. A destroy that withholds a partition does not alert: the next
-   read of the card does, once *)
-let new_rows_for ~__context ~self : Xapi_gpu_partition_reconcile.new_rows =
-  let request = Db.PGPU.get_partition_mode_intent ~__context ~self in
-  let has_rows () =
-    Xapi_partition_mode_intent.holds_rows ~__context ~pgpu:self
-  in
-  let group () = Xapi_partition_mode_intent.group_request ~__context ~self in
-  if Xapi_partition_mode_intent.turns_on ~value:request ~has_rows ~group then
-    `Record
-  else
-    `Withhold
+   [enabled], so that a GPU divided by hand gets no row until its
+   administrator asks for one. A GPU that follows [adopted] gets its rows from
+   its adoption step only, which sets its own request to [enabled] first: a
+   read that recorded them would adopt a layout in part, or take a GPU that
+   follows an adopted group out of adoption, as its first row resolves it to
+   [enabled]. Every write that records a card's partitions asks this. A destroy
+   that withholds a partition does not alert: the next read of the card does,
+   once *)
+let new_rows_of : _ -> Xapi_gpu_partition_reconcile.new_rows = function
+  | `enabled ->
+      `Record
+  | `adopted | `disabled | `not_checked | `delegated ->
+      `Withhold
+
+let new_rows_for ~__context ~self =
+  new_rows_of (resolved_request ~__context ~self)
 
 (* The xe command that sets a GPU's request *)
 let set_request_command ~uuid request =
@@ -306,12 +317,15 @@ let record_probe ~__context ~self probe =
     (Gpu_partition_probe.axes probe) ;
   try
     let request = Db.PGPU.get_partition_mode_intent ~__context ~self in
-    let new_rows = new_rows_for ~__context ~self in
+    let resolved = resolved_request ~__context ~self in
+    let new_rows = new_rows_of resolved in
+    (* A GPU that follows [adopted] is told by its adoption step, which reads
+       it next: an alert here would ask for the [enabled] that adoption sets *)
     let withheld =
-      match new_rows with
-      | `Record ->
+      match resolved with
+      | `enabled | `adopted ->
           []
-      | `Withhold ->
+      | `disabled | `not_checked | `delegated ->
           Xapi_gpu_partition_reconcile.unrecorded ~__context ~self probe
     in
     Xapi_gpu_partition_reconcile.apply_manual ~new_rows ~__context ~self probe ;
