@@ -26,6 +26,13 @@ module T = Test_common
 
 let ref_t () = Alcotest.testable (Fmt.of_to_string Ref.string_of) ( = )
 
+(* The first partition a fixture made *)
+let first_row = function
+  | partition :: _ ->
+      partition
+  | [] ->
+      Alcotest.fail "the fixture made no partition"
+
 let p1 = 47L
 
 let p2 = 35L
@@ -372,7 +379,7 @@ module Placed = struct
     let vm, vgpu = vm_with_vgpu ~__context ~group ~vgpu_type () in
     F.Host.allocate_resources_for_vm ~__context ~self:host ~vm ~live:true ;
     Alcotest.(check (ref_t ()))
-      "the GPU's partition is booked" (List.hd rows) (booked ~__context vgpu)
+      "the GPU's partition is booked" (first_row rows) (booked ~__context vgpu)
 
   (* Fault: the migration sites book with no policy, so the source's booking
      is never moved and the destination's instance is booked by nothing *)
@@ -389,7 +396,7 @@ module Placed = struct
       () ;
     Alcotest.(check (pair (ref_t ()) (ref_t ())))
       "the source is still held and the destination booked"
-      (source, List.hd rows)
+      (source, first_row rows)
       ( Db.VGPU.get_resident_on_partition ~__context ~self:vgpu
       , booked ~__context vgpu
       )
@@ -402,7 +409,7 @@ module Placed = struct
     let pgpu, rows = gpu ~__context ~host ~group ~vgpu_type [0L] in
     let vm, vgpu =
       vm_with_vgpu ~__context ~group ~vgpu_type ~resident_on:pgpu
-        ~resident_on_partition:(List.hd rows) ()
+        ~resident_on_partition:(first_row rows) ()
     in
     let move () =
       F.VM.allocate_vm_to_host_locked ~placement:F.VM.migration_placement
@@ -416,7 +423,7 @@ module Placed = struct
     Alcotest.(check (ref_t ()))
       "nothing is booked" Ref.null (booked ~__context vgpu) ;
     Alcotest.(check (ref_t ()))
-      "the VM still runs on its partition" (List.hd rows)
+      "the VM still runs on its partition" (first_row rows)
       (Db.VGPU.get_resident_on_partition ~__context ~self:vgpu) ;
     let second = row ~__context ~pgpu 1L in
     ignore
@@ -455,7 +462,7 @@ module Placed = struct
     Alcotest.(check (list (ref_t ())))
       "the first VM keeps its booking"
       (Db.VM.get_VGPUs ~__context ~self:first)
-      (Db.GPU_partition.get_scheduled_VGPUs ~__context ~self:(List.hd rows))
+      (Db.GPU_partition.get_scheduled_VGPUs ~__context ~self:(first_row rows))
 
   (* Fault: the PGPU is chosen before the policy and a policy that finds
      nothing on it refuses the VM although a later PGPU has a partition *)
@@ -471,7 +478,7 @@ module Placed = struct
           let pgpu = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
           asked := pgpu :: !asked ;
           if pgpu = b then
-            Some (List.hd b_rows)
+            Some (first_row b_rows)
           else
             None
         )
@@ -484,7 +491,7 @@ module Placed = struct
       "the policy is asked on each GPU in turn" [a; b] (List.rev !asked) ;
     Alcotest.(check (pair (ref_t ()) (ref_t ())))
       "booked on the second GPU"
-      (b, List.hd b_rows)
+      (b, first_row b_rows)
       ( Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self:vgpu
       , booked ~__context vgpu
       ) ;
@@ -520,7 +527,7 @@ module Failed_start = struct
       ~host
       ~snapshot:(Db.VM.get_record ~__context ~self:vm)
       () ;
-    let partition = List.hd rows in
+    let partition = first_row rows in
     Alcotest.(check (ref_t ()))
       "the start booked the partition" partition
       (Placed.booked ~__context vgpu) ;
@@ -649,7 +656,7 @@ module Reserved = struct
       ~vm ~host
       ~snapshot:(Db.VM.get_record ~__context ~self:vm)
       () ;
-    in_use ~__context ~partition:(List.hd rows) ~vm ;
+    in_use ~__context ~partition:(first_row rows) ~vm ;
     Alcotest.(check bool)
       "and the drain waits for it" true
       (Xapi_gpu_drain.card_occupied ~__context ~card:pgpu)
