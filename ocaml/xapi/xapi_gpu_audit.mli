@@ -102,4 +102,8 @@ module For_test : sig
   (** [capture f] runs [f] with every span recorded in a list instead of being
       traced, and gives how [f] ended and the list in order. The gate
       {!audit_enabled} is not changed. *)
+
+  val with_failing_sink : [`Start | `Finish] -> (unit -> 'a) -> 'a
+  (** [with_failing_sink at f] runs [f] with a sink that raises when a span
+      starts, or when it finishes. *)
 end

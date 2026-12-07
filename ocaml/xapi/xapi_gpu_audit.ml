@@ -32,11 +32,19 @@ let attributes_of_subject subject = subject
 (* A span attribute's value is at most this long *)
 let max_value_length = 4095
 
+(* Cut at the start of a UTF-8 character, so that a long value stays valid
+   UTF-8: back up over the continuation bytes (10xxxxxx) at the cut *)
 let truncate value =
-  if String.length value > max_value_length then
-    String.sub value 0 max_value_length
-  else
+  if String.length value <= max_value_length then
     value
+  else
+    let rec boundary i =
+      if i > 0 && Char.code value.[i] land 0xC0 = 0x80 then
+        boundary (i - 1)
+      else
+        i
+    in
+    String.sub value 0 (boundary max_value_length)
 
 (* One attribute, or none if it cannot be read: an audit record must never
    change how the operation it records ends *)
@@ -213,9 +221,24 @@ let with_span ~__context event subject ?(result = fun _ -> []) f =
     let attributes =
       (purpose_attribute :: subject) @ caller_attributes ~__context
     in
+    (* neither end of the span may change how the call ends *)
+    let warn what e =
+      D.warn "%s: %s not %s: %s" __FUNCTION__ (span_name event) what
+        (Printexc.to_string e)
+    in
     let finish =
-      (Atomic.get sink).start event attributes
-        ~parent:(Context.tracing_of __context)
+      match
+        (Atomic.get sink).start event attributes
+          ~parent:(Context.tracing_of __context)
+      with
+      | finish ->
+          finish
+      | exception e ->
+          warn "started" e ;
+          fun _ _ -> ()
+    in
+    let finish outcome error =
+      try finish outcome error with e -> warn "finished" e
     in
     match f () with
     | value ->
@@ -246,4 +269,15 @@ module For_test = struct
         (fun () -> try Ok (f ()) with e -> Error e)
     in
     (ended, List.rev !records)
+
+  let with_failing_sink at f =
+    let start _ _ ~parent:_ =
+      match at with
+      | `Start ->
+          failwith "the sink failed to start"
+      | `Finish ->
+          fun _ _ -> failwith "the sink failed to finish"
+    in
+    let previous = Atomic.exchange sink {start} in
+    Fun.protect ~finally:(fun () -> Atomic.set sink previous) f
 end

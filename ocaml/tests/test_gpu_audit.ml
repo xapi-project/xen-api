@@ -369,6 +369,54 @@ let test_keys_are_valid () =
     @ List.concat_map A.attributes_of_outcome outcomes
     )
 
+(* Fault: a sink that raises fails the call, or stops the body *)
+let test_a_failing_sink_does_not_change_the_call () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  List.iter
+    (fun at ->
+      let ran = ref false in
+      let n =
+        A.For_test.with_failing_sink at (fun () ->
+            run_body ~__context (empty_subject ~__context) (fun () ->
+                ran := true ;
+                5
+            )
+        )
+      in
+      Alcotest.(check (pair bool int))
+        "the body ran and returned" (true, 5) (!ran, n) ;
+      let error = Api_errors.(Server_error (gpu_partition_in_use_by_vm, [])) in
+      Alcotest.check_raises "the body's error, unchanged" error (fun () ->
+          A.For_test.with_failing_sink at (fun () ->
+              run_body ~__context (empty_subject ~__context) (fun () ->
+                  raise error
+              )
+          )
+      )
+    )
+    [`Start; `Finish]
+
+(* Fault: a long value is cut inside a multi-byte character *)
+let test_a_long_value_stays_utf8 () =
+  let __context = Test_common.make_test_database () in
+  (* 'é' is two bytes, so byte 4095 is the second byte of one *)
+  let profile = String.concat "" (List.init 3000 (fun _ -> "\xc3\xa9")) in
+  let subject =
+    A.of_create ~__context ~card:Ref.null ~profile ~placement_start:0L
+  in
+  match
+    List.assoc_opt "xs.gpu_partition.profile" (A.attributes_of_subject subject)
+  with
+  | Some value ->
+      Alcotest.(check bool) "valid UTF-8" true (String.is_valid_utf_8 value) ;
+      Alcotest.(check bool) "within the limit" true (String.length value = 4094) ;
+      Alcotest.(check bool)
+        "a valid attribute" true
+        (Tracing.validate_attribute ("xs.gpu_partition.profile", value))
+  | None ->
+      Alcotest.fail "the profile was not recorded"
+
 let test =
   [
     ("no observer: no span", `Quick, test_no_observer_no_span)
@@ -390,4 +438,9 @@ let test =
     )
   ; ("outcome attributes", `Quick, test_outcome_attributes)
   ; ("attribute keys are valid", `Quick, test_keys_are_valid)
+  ; ( "a failing sink does not change the call"
+    , `Quick
+    , test_a_failing_sink_does_not_change_the_call
+    )
+  ; ("a long value stays UTF-8", `Quick, test_a_long_value_stays_utf8)
   ]
