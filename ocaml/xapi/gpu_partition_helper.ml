@@ -546,47 +546,51 @@ type adoption = Adopt | Nothing_to_adopt | Unrepresentable of string
 let adoption_of_probe ~rows : Gpu_partition_probe.t -> (adoption, string) result
     = function
   | Partitions {gpu_instances; _} as probe -> (
+      let module Geometry = Gpumon_interface.Partition_helper.V1_0.Geometry in
+      (* sorted, so that the same partitions give the same reason in whatever
+         order a read lists them *)
       let names partitions =
         String.concat "; "
-          (List.map Xapi_gpu_partition_reconcile.string_of_instance partitions)
-      in
-      (* xapi makes a partition again as a GPU instance with one compute
-         instance over all of it, so a GPU instance with none, or with
-         several, would not be made again as it is *)
-      let not_one_compute_instance =
-        List.filter
-          (fun (gi :
-                 Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
-                 ) ->
-            match gi.compute_instances with [_] -> false | [] | _ :: _ -> true
+          (List.sort String.compare
+             (List.map Xapi_gpu_partition_reconcile.string_of_instance
+                partitions
+             )
           )
-          gpu_instances
+      in
+      let those keep = List.filter keep gpu_instances in
+      (* xapi makes a partition again from its profile id, as a GPU instance
+         with one compute instance over all of it: a partition whose id the
+         read does not give, or that holds no compute instance or several,
+         would not be made again as it is *)
+      let refusals =
+        [
+          ( "partitions whose profile id the read does not give, which xapi \
+             needs to make them again"
+          , those (fun (gi : Geometry.gpu_instance) -> gi.profile_id < 0)
+          )
+        ; ( "partitions do not hold exactly one compute instance each, as xapi \
+             makes them"
+          , those (fun (gi : Geometry.gpu_instance) ->
+                match gi.compute_instances with
+                | [_] ->
+                    false
+                | [] | _ :: _ ->
+                    true
+            )
+          )
+        ; ( "partitions overlap a partition that is recorded or shown before \
+             them"
+          , (Xapi_gpu_partition_reconcile.plan_manual ~rows probe).withheld
+          )
+        ]
       in
       match
-        ( not_one_compute_instance
-        , (Xapi_gpu_partition_reconcile.plan_manual ~rows probe).withheld
-        )
+        List.find_opt (fun (_, partitions) -> partitions <> []) refusals
       with
-      | _ :: _, _ ->
-          Ok
-            (Unrepresentable
-               (Printf.sprintf
-                  "partitions do not hold exactly one compute instance each, \
-                   as xapi makes them: %s"
-                  (names not_one_compute_instance)
-               )
-            )
-      | [], [] ->
+      | Some (why, partitions) ->
+          Ok (Unrepresentable (Printf.sprintf "%s: %s" why (names partitions)))
+      | None ->
           Ok Adopt
-      | [], withheld ->
-          Ok
-            (Unrepresentable
-               (Printf.sprintf
-                  "partitions overlap a partition that is recorded or shown \
-                   before them: %s"
-                  (names withheld)
-               )
-            )
     )
   | None_carved _ | Not_applicable ->
       Ok Nothing_to_adopt

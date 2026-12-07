@@ -1973,6 +1973,50 @@ let a_read_under_another_request_forgets_why_adoption_was_refused () =
     ]
     (List.map fst !sent)
 
+(* Planted fault: [adoption_of_probe] does not look at the profile ids *)
+let a_partition_whose_profile_id_is_not_given_cannot_be_adopted () =
+  Alcotest.(check string)
+    "the decision" "unrepresentable"
+    (adoption_of
+       (probe_of
+          (reply ~mig_mode:(mig_mode Enabled Enabled)
+             ~geometry:
+               (geometry Wire.Geometry.Profiles_status.Ok
+                  (Value [{gpu_instance with profile_id= -1}])
+               )
+             (Known Partitions)
+          )
+       )
+    )
+
+(* The reason that [adoption_of_probe] gives for a read that shows
+   [gpu_instances] *)
+let reason_for gpu_instances =
+  match
+    Gpu_partition_helper.adoption_of_probe ~rows:[]
+      (probe_of
+         (reply ~mig_mode:(mig_mode Enabled Enabled)
+            ~geometry:
+              (geometry Wire.Geometry.Profiles_status.Ok (Value gpu_instances))
+            (Known Partitions)
+         )
+      )
+  with
+  | Ok (Unrepresentable why) ->
+      why
+  | Ok Adopt | Ok Nothing_to_adopt | Error _ ->
+      Alcotest.fail "the read was not unrepresentable"
+
+(* Planted fault: the reason names the partitions in the order of the read,
+   so that the same layout read in another order is told again *)
+let the_reason_names_the_partitions_in_the_same_order_whatever_the_read () =
+  let one = {gpu_instance with compute_instances= []} in
+  let other = {(wide_instance ~gi_id:2 ~start:2) with compute_instances= []} in
+  Alcotest.(check string)
+    "the reason for the read's two orders"
+    (reason_for [one; other])
+    (reason_for [other; one])
+
 let adoption =
   [
     Alcotest.test_case "a read that shows partitions is adopted" `Quick
@@ -2013,6 +2057,12 @@ let adoption =
   ; Alcotest.test_case
       "a read under another request forgets why adoption was refused" `Quick
       a_read_under_another_request_forgets_why_adoption_was_refused
+  ; Alcotest.test_case
+      "a partition whose profile id is not given cannot be adopted" `Quick
+      a_partition_whose_profile_id_is_not_given_cannot_be_adopted
+  ; Alcotest.test_case
+      "the reason names the partitions in the same order whatever the read"
+      `Quick the_reason_names_the_partitions_in_the_same_order_whatever_the_read
   ; Alcotest.test_case
       "a partition without exactly one compute instance cannot be adopted"
       `Quick a_partition_without_exactly_one_compute_instance_cannot_be_adopted
