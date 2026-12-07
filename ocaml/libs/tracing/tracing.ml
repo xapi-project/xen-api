@@ -853,7 +853,7 @@ module Tracer = struct
     else
       Some span
 
-  let finish ?error span =
+  let finish ?error ?(attributes = []) span =
     Ok
       (Option.map
          (fun span ->
@@ -864,7 +864,8 @@ module Tracer = struct
              | None ->
                  Span.set_ok span
            in
-           let span = Span.finish ~span () in
+           let attributes = Attributes.of_list attributes in
+           let span = Span.finish ~attributes ~span () in
            Spans.mark_finished span ; span
          )
          span
