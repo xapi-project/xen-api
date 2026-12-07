@@ -168,7 +168,11 @@ let decide ~occupied ~restore ~mode observed =
         ( Order.Vfs_disabled (Order.Divided _ | Order.Undivided _)
         | Order.Vfs_enabled (Order.Divided _ | Order.Undivided _) )
     , Error unsatisfiable ) ->
-      Skip (Unfit unsatisfiable)
+      (* a card that a VM uses is owed before its rows are judged *)
+      if occupied () then
+        Defer
+      else
+        Skip (Unfit unsatisfiable)
   | Ok (Order.Vfs_disabled (Order.Divided plan)), Ok restore ->
       enable_vfs_then_restore ~occupied ~restore plan
   | Ok (Order.Vfs_enabled (Order.Divided plan)), Ok restore ->

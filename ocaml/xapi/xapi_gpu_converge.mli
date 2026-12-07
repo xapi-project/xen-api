@@ -125,7 +125,9 @@ val converge_card :
     [create_instances] taking the pairs of profile id and placement start.
     When [restore] answers, at the first read, that a kept row cannot be made
     again, no step runs, whatever the card's state, and the answer is
-    [Unsatisfiable]: the card is never rebuilt in part. At the read after a
+    [Unsatisfiable], or [Occupied] when [occupied] says a VM uses the card:
+    the card is never rebuilt in part, and a card in use is owed before its
+    rows are judged. At the read after a
     step that changed the card, such rows are rows still missing. A
     GPU whose VFs are down has them enabled by [vf_enable] only when it shows
     no partitions, and is read again before it is divided; once. A kept row

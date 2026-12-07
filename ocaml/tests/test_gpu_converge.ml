@@ -335,10 +335,16 @@ let unsatisfiable =
   ; case "a divided GPU is not restored in part"
       ~verdicts:[Error (taken 0)]
       [divided] ~answer:unsatisfiable_at_0 ~calls:read_restore
-  ; case "a busy GPU whose kept row cannot be made is refused, not owed"
+    (* Planted fault: judging the rows before the card's use answers a card
+       that a VM uses as unsatisfiable, which a person would then act on *)
+  ; case "a busy GPU whose kept row cannot be made is owed, not refused"
       ~occupied:true
       ~verdicts:[Error (taken 0)]
-      [divided] ~answer:unsatisfiable_at_0 ~calls:read_restore
+      [divided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
+  ; case "a busy undivided GPU whose kept row cannot be made is owed"
+      ~occupied:true
+      ~verdicts:[Error (taken 0)]
+      [undivided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
     (* Planted fault: answering the re-read's verdict as [Unsatisfiable] says
        that no step ran after the mode step and the create did, so a create's
        row would be deleted *)
