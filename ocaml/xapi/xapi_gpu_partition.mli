@@ -180,8 +180,21 @@ val kept_partition :
     was suspended: its resident reference, while its VM is [Suspended]. A
     VGPU of a VM in any other state, or of no VM, or that holds no partition,
     kept none. The reference is given as it is: the partition may since have
-    gone, left the host or stopped being [present], and a resume must then be
-    refused, never placed on another one. *)
+    gone or stopped being [present]. *)
+
+val kept_partition_on :
+     __context:Context.t
+  -> self:API.ref_VGPU
+  -> host:API.ref_host
+  -> API.ref_GPU_partition option
+(** [kept_partition_on ~__context ~self ~host] is {!kept_partition} when that
+    partition is on [host]: a resume on [host] books that partition or none.
+    A partition kept on another host, or gone, gives [None]: the VM is tied to
+    no host, and a resume books a partition anew wherever it runs. *)
+
+val kept_host : __context:Context.t -> vm:API.ref_VM -> API.ref_host option
+(** The host of a partition that a VGPU of [vm] kept, if any: the host a
+    resume of [vm] prefers. *)
 
 (** {2 Destroying a row} *)
 
@@ -600,3 +613,12 @@ val with_booking_settled_if_moved :
     destination's Confirm can still run in either order, and if Abort runs
     first the resident reference stays on the source partition while the
     domain runs on the destination. *)
+
+val release_kept_unless_on :
+  __context:Context.t -> vm:API.ref_VM -> host:API.ref_host -> unit
+(** [release_kept_unless_on ~__context ~vm ~host] releases
+    ([Release_halted]) each partition a VGPU of the suspended [vm] kept on
+    another host than [host], or that is gone, and wakes the GPU partitioning
+    evaluation if it released one. For a suspended VM moved to [host] without
+    being started there, as a non-live migration does: its next resume books
+    a partition anew. Takes the global lock. *)

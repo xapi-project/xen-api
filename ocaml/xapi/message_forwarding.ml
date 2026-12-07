@@ -2825,11 +2825,21 @@ functor
               try
                 (* The VM is not running and is not started, so no partition
                    is booked for it *)
-                fst
-                  (forward_to_suitable_host
-                     ~placement:Xapi_gpu_partition.Unplaced ~local_fn ~__context
-                     ~vm ~snapshot ~host_op:`vm_migrate ~remote_fn ()
-                  )
+                let result =
+                  fst
+                    (forward_to_suitable_host
+                       ~placement:Xapi_gpu_partition.Unplaced ~local_fn
+                       ~__context ~vm ~snapshot ~host_op:`vm_migrate ~remote_fn
+                       ()
+                    )
+                in
+                (* A suspended VM moved to another host than the one of the
+                   partitions it kept gives them up: it is booked anew where
+                   it resumes. A VM moved to another pool is destroyed here,
+                   with its vGPUs and their bindings *)
+                if not cross_pool then
+                  Xapi_gpu_partition.release_kept_unless_on ~__context ~vm ~host ;
+                result
               with
               | Api_errors.Server_error (code, _)
               when code = Api_errors.no_hosts_available && cross_pool

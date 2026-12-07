@@ -102,10 +102,13 @@ let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = [])
     Db.GPU_group.get_PGPUs ~__context ~self:vgpu.gpu_group_ref
   in
   let vgpu_type = Db.VGPU.get_type ~__context ~self:vgpu.vgpu_ref in
-  (* A VGPU that kept its partition when its VM was suspended resumes on it or
-     not at all: a PGPU has room for it only if that partition is one of its
-     own, so a VM is not placed on a host whose PGPUs merely have room *)
-  let kept = Xapi_gpu_partition.kept_partition ~__context ~self:vgpu.vgpu_ref in
+  (* A VGPU that kept its partition when its VM was suspended resumes on it,
+     on its host, or not at all: there a PGPU has room for it only if that
+     partition is one of its own. On another host it is placed as any VGPU
+     is, and the partition it kept is given up once it runs there *)
+  let kept =
+    Xapi_gpu_partition.kept_partition_on ~__context ~self:vgpu.vgpu_ref ~host
+  in
   let remaining_capacity ~self =
     match kept with
     | None ->

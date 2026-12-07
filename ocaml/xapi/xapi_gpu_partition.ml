@@ -154,6 +154,26 @@ let kept_partition ~__context ~self =
           None
     )
 
+(* The partition a VM resumed on [host] returns to. A partition kept on
+   another host, or gone, ties the VM to no host: it is booked anew where it
+   resumes *)
+let kept_partition_on ~__context ~self ~host =
+  Option.bind (kept_partition ~__context ~self) (fun partition ->
+      match locate ~__context partition with
+      | Some {host= kept_host; _} when Ref.compare kept_host host = 0 ->
+          Some partition
+      | Some _ | None ->
+          None
+  )
+
+let kept_host ~__context ~vm =
+  Db.VM.get_VGPUs ~__context ~self:vm
+  |> List.find_map (fun self ->
+      Option.bind (kept_partition ~__context ~self) (fun partition ->
+          Option.map (fun {host; _} -> host) (locate ~__context partition)
+      )
+  )
+
 type 'held hold = ('held -> unit) -> [`Ran | `Busy]
 
 (* The operation that the host's evaluations are named by when a caller that
@@ -1389,3 +1409,30 @@ let with_booking_settled_if_moved ?(settle = settle_through_master) ~__context
             (Ref.string_of vm) (Printexc.to_string e')
     ) ;
     raise e
+
+(* A suspended VM moved to [host] without being started there gives up the
+   partitions it kept elsewhere: it is booked anew where it resumes *)
+let release_kept_unless_on ~__context ~vm ~host =
+  let released =
+    Helpers.with_global_lock (fun () ->
+        Db.VM.get_VGPUs ~__context ~self:vm
+        |> List.filter (fun self ->
+            match
+              ( kept_partition ~__context ~self
+              , kept_partition_on ~__context ~self ~host
+              )
+            with
+            | Some partition, None ->
+                info
+                  "VM %s moved to host %s: VGPU %s gives up the partition %s \
+                   it kept"
+                  (Ref.string_of vm) (Ref.string_of host) (Ref.string_of self)
+                  (Ref.string_of partition) ;
+                apply_nolock ~__context ~self Lifecycle.Release_halted ;
+                true
+            | Some _, Some _ | None, _ ->
+                false
+        )
+    )
+  in
+  if released <> [] then wake_evaluation_if_waiting ~__context

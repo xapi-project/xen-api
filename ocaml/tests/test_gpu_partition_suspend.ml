@@ -424,10 +424,6 @@ module Resume = struct
         , fun ~__context ~vgpu_type:_ ~vgpu:_ self ->
             Db.GPU_partition.set_state ~__context ~self ~value:`destroying
         )
-      ; ( "gone"
-        , fun ~__context ~vgpu_type:_ ~vgpu:_ self ->
-            Db.GPU_partition.destroy ~__context ~self
-        )
       ; ( "of another profile"
         , fun ~__context ~vgpu_type:_ ~vgpu:_ self ->
             Db.GPU_partition.set_profile_id ~__context ~self ~value:p2
@@ -436,10 +432,14 @@ module Resume = struct
         , fun ~__context ~vgpu_type:_ ~vgpu:_ self ->
             Db.GPU_partition.set_profile_id ~__context ~self ~value:(-1L)
         )
-      ; ( "on another GPU"
+      ; ( "on another GPU of the host"
         , fun ~__context ~vgpu_type:_ ~vgpu:_ self ->
+            let host =
+              Db.PGPU.get_host ~__context
+                ~self:(Db.GPU_partition.get_PGPU ~__context ~self)
+            in
             Db.GPU_partition.set_PGPU ~__context ~self
-              ~value:(T.make_pgpu ~__context ~partition_mode:`enabled ())
+              ~value:(T.make_pgpu ~__context ~host ~partition_mode:`enabled ())
         )
       ; ( "taken by another vGPU"
         , fun ~__context ~vgpu_type ~vgpu:_ self ->
@@ -588,32 +588,11 @@ module Resume = struct
         , fun ~__context self ->
             Db.GPU_partition.set_state ~__context ~self ~value:`pending
         )
-      ; ( "gone"
-        , fun ~__context self -> Db.GPU_partition.destroy ~__context ~self
+      ; ( "destroying"
+        , fun ~__context self ->
+            Db.GPU_partition.set_state ~__context ~self ~value:`destroying
         )
       ]
-
-  (* Fault: a VM is resumed on a host other than the one its partition is on,
-     where some other partition is free *)
-  let test_a_resume_on_another_host_is_refused () =
-    let __context, (group, vgpu_type, _), _, rows, vm, vgpu = suspended () in
-    let elsewhere = T.make_host ~__context ~name_label:"elsewhere" () in
-    let _ =
-      Placed.gpu ~__context ~host:elsewhere ~group ~vgpu_type ~bus:0x0c [0L]
-    in
-    Alcotest.(check (option string))
-      "the dry run refuses the other host" (Some Api_errors.vm_requires_vgpu)
-      (refused_code (fun () ->
-           Xapi_vm_helpers.assert_gpus_available ~__context ~self:vm
-             ~host:elsewhere
-       )
-      ) ;
-    Alcotest.(check (option string))
-      "and so does the booking" (Some Api_errors.vm_requires_vgpu)
-      (refused_code (resume ~__context ~host:elsewhere vm)) ;
-    check_refs ~__context "the VM still keeps its partition"
-      (first_row rows, Ref.null)
-      vgpu
 
   (* Fault: a resume that fails after the vGPU was confirmed leaves it
      resident on its PGPU, so the vGPU no longer counts as kept and the next
@@ -657,6 +636,126 @@ module Resume = struct
     Alcotest.(check (option (ref_t ())))
       "a running vGPU kept nothing" None
       (P.kept_partition ~__context ~self:vgpu)
+end
+
+(* -- a suspended VM moved to another host ------------------------------- *)
+
+module Move = struct
+  (* A VM suspended on the first row of a GPU of its host, and another host
+     with a GPU of [rows] free partitions of the same profile *)
+  let setup ?(rows = [0L]) () =
+    let ((__context, (group, vgpu_type, _), _, _, _, _) as fixture) =
+      suspended ()
+    in
+    let elsewhere = T.make_host ~__context ~name_label:"elsewhere" () in
+    let target, target_rows =
+      Placed.gpu ~__context ~host:elsewhere ~group ~vgpu_type ~bus:0x0c rows
+    in
+    (fixture, elsewhere, target, target_rows)
+
+  let check_free ~__context msg partition =
+    Alcotest.(check bool)
+      msg true
+      (P.mark_destroying ~__context ~self:partition = `present)
+
+  (* Fault: a resume on another host is refused, as if the VM were tied to
+     the host of its partition, or is booked without the source being given
+     up once it runs there *)
+  let test_another_host_books_anew () =
+    let (__context, _, _, rows, vm, vgpu), elsewhere, target, target_rows =
+      setup ()
+    in
+    Xapi_vm_helpers.assert_gpus_available ~__context ~self:vm ~host:elsewhere ;
+    resume ~__context ~host:elsewhere vm () ;
+    check_refs ~__context "the source held, the target booked"
+      (first_row rows, first_row target_rows)
+      vgpu ;
+    Alcotest.(check string)
+      "the device model is pinned to the target's instance"
+      "mig-gpu-instance-id=0"
+      (P.start_extra_args ~__context ~scheduled:(first_row target_rows)
+         ~resident:(first_row rows) ~extra_args:""
+      ) ;
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu:target
+    ) ;
+    check_refs ~__context "once it runs there, resident on the target"
+      (first_row target_rows, Ref.null)
+      vgpu ;
+    check_free ~__context "the source is given up" (first_row rows)
+
+  (* Fault: a full target is admitted, or its refusal gives up the source *)
+  let test_a_full_target_refuses_and_keeps_the_source () =
+    let ( (__context, (group, vgpu_type, _), _, rows, vm, vgpu)
+        , elsewhere
+        , target
+        , target_rows ) =
+      setup ()
+    in
+    let _, _ =
+      Placed.vm_with_vgpu ~__context ~group ~vgpu_type ~resident_on:target
+        ~resident_on_partition:(first_row target_rows) ()
+    in
+    Alcotest.(check (option string))
+      "the dry run refuses" (Some Api_errors.vm_requires_vgpu)
+      (refused_code (fun () ->
+           Xapi_vm_helpers.assert_gpus_available ~__context ~self:vm
+             ~host:elsewhere
+       )
+      ) ;
+    Alcotest.(check (option string))
+      "and so does the booking" (Some Api_errors.vm_requires_vgpu)
+      (refused_code (resume ~__context ~host:elsewhere vm)) ;
+    check_refs ~__context "the VM keeps its partition"
+      (first_row rows, Ref.null)
+      vgpu ;
+    Alcotest.(check (ref_t ()))
+      "and is scheduled to no GPU" Ref.null
+      (Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self:vgpu)
+
+  (* Fault: a kept partition that is gone still ties the VM to no partition
+     at all, so it can never resume *)
+  let test_a_gone_partition_books_anew () =
+    let __context, (_, _, host), _, rows, vm, vgpu =
+      suspended ~rows:[0L; 1L] ()
+    in
+    Db.GPU_partition.destroy ~__context ~self:(first_row rows) ;
+    resume ~__context ~host vm () ;
+    Alcotest.(check int64)
+      "booked on the free one" 1L
+      (slot_of ~__context
+         (Db.VGPU.get_scheduled_to_be_resident_on_partition ~__context
+            ~self:vgpu
+         )
+      )
+
+  (* Fault: the pool's choice of a host for a resume ignores the host of the
+     kept partition, so a VM moves although its partition is free *)
+  let test_a_resume_prefers_the_host_of_its_partition () =
+    let (__context, (_, _, host), _, _, vm, _), elsewhere, _, _ = setup () in
+    let third = T.make_host ~__context ~name_label:"third" () in
+    let prefer = Xapi_vm_helpers.prefer_kept_host ~__context ~vm in
+    Alcotest.(check (list (list (ref_t ()))))
+      "its host first"
+      [[host]; [elsewhere]; [third]]
+      (prefer [[elsewhere]; [host; third]]) ;
+    Alcotest.(check (list (list (ref_t ()))))
+      "unchanged when its host cannot take it"
+      [[elsewhere; third]]
+      (prefer [[elsewhere; third]])
+
+  (* Fault: a suspended VM moved without being started keeps the partition
+     it kept on its old host, or one on its new host gives it up *)
+  let test_a_move_gives_up_a_partition_kept_elsewhere () =
+    let (__context, (_, _, host), _, rows, vm, vgpu), elsewhere, _, _ =
+      setup ()
+    in
+    P.release_kept_unless_on ~__context ~vm ~host ;
+    check_refs ~__context "kept on its own host" (first_row rows, Ref.null) vgpu ;
+    P.release_kept_unless_on ~__context ~vm ~host:elsewhere ;
+    check_refs ~__context "given up when moved elsewhere" (Ref.null, Ref.null)
+      vgpu ;
+    check_free ~__context "the partition is free" (first_row rows)
 end
 
 let test =
@@ -737,10 +836,6 @@ let test =
     , `Quick
     , Resume.test_a_resume_is_refused_before_anything_runs
     )
-  ; ( "resume: on another host is refused"
-    , `Quick
-    , Resume.test_a_resume_on_another_host_is_refused
-    )
   ; ( "resume: a failed resume keeps the partition"
     , `Quick
     , Resume.test_a_failed_resume_keeps_the_partition
@@ -748,6 +843,23 @@ let test =
   ; ( "CONTROL resume: a resumed VM runs on it"
     , `Quick
     , Resume.test_a_resumed_vm_runs_on_it
+    )
+  ; ("move: another host books anew", `Quick, Move.test_another_host_books_anew)
+  ; ( "move: a full target refuses and keeps the source"
+    , `Quick
+    , Move.test_a_full_target_refuses_and_keeps_the_source
+    )
+  ; ( "move: a gone partition books anew"
+    , `Quick
+    , Move.test_a_gone_partition_books_anew
+    )
+  ; ( "move: a resume prefers the host of its partition"
+    , `Quick
+    , Move.test_a_resume_prefers_the_host_of_its_partition
+    )
+  ; ( "move: a move gives up a partition kept elsewhere"
+    , `Quick
+    , Move.test_a_move_gives_up_a_partition_kept_elsewhere
     )
   ; ("held: the GPU keeps its group", `Quick, Held.test_the_gpu_keeps_its_group)
   ]

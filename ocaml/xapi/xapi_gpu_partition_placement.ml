@@ -20,6 +20,14 @@ module Capacity = Gpu.Gpu_capacity
 
 let ( let* ) = Result.bind
 
+(* The partition the vGPU kept, if it resumes on the host of [pgpu] *)
+let kept_on_its_gpus_host ~__context ~self ~pgpu =
+  match Db.PGPU.get_host ~__context ~self:pgpu with
+  | host ->
+      Xapi_gpu_partition.kept_partition_on ~__context ~self ~host
+  | exception Db_exn.DBCache_NotFound _ ->
+      None
+
 let choice ~__context ~self =
   let pgpu = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
   let* () =
@@ -30,10 +38,11 @@ let choice ~__context ~self =
   in
   let vgpu_type = Db.VGPU.get_type ~__context ~self in
   let* request = Occupancy.request_of ~__context ~vgpu_type in
-  (* A vGPU whose VM was suspended resumes on the partition it kept, or is
-     refused: it is the only one offered, and its own binding to it takes no
-     slot of it *)
-  let kept = Xapi_gpu_partition.kept_partition ~__context ~self in
+  (* A vGPU whose VM was suspended resumes on the host of the partition it
+     kept on that partition, or is refused: it is the only one offered, and
+     its own binding to it takes no slot of it. On another host it gets the
+     best fit, as any vGPU does *)
+  let kept = kept_on_its_gpus_host ~__context ~self ~pgpu in
   let* () =
     match kept with
     | None ->
@@ -96,7 +105,7 @@ let choose_by_policy : Xapi_gpu_partition.chooser =
  fun ~__context ~self ->
   let pgpu = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
   let how =
-    match Xapi_gpu_partition.kept_partition ~__context ~self with
+    match kept_on_its_gpus_host ~__context ~self ~pgpu with
     | Some _ ->
         "kept"
     | None ->

@@ -22,8 +22,9 @@
     gets the best fit, {!Gpu.Gpu_capacity.choose_instance}.
 
     A vGPU whose VM was suspended kept its partition
-    ({!Xapi_gpu_partition.kept_partition}), and resumes on that one or on
-    none: no other partition is offered to it, even with room.
+    ({!Xapi_gpu_partition.kept_partition}). On that partition's host it
+    resumes on that one or on none: no other partition is offered to it,
+    even with room. On another host it gets the best fit, as any vGPU does.
 
     @group Graphics *)
 

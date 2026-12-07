@@ -1093,6 +1093,19 @@ let rec select_host_from_ranked_lists ~vm ~host_selector ~ranked_host_lists =
           ~ranked_host_lists:less_optimal_groups_of_hosts
     )
 
+(* A suspended VM that kept GPU partitions resumes first on their host, where
+   it gets them back; it moves to another host only if it cannot resume
+   there *)
+let prefer_kept_host ~__context ~vm host_lists =
+  match Xapi_gpu_partition.kept_host ~__context ~vm with
+  | Some host when List.exists (List.mem host) host_lists ->
+      [host]
+      :: (List.map (List.filter (fun h -> h <> host)) host_lists
+         |> List.filter (fun hosts -> hosts <> [])
+         )
+  | Some _ | None ->
+      host_lists
+
 (* Selects a single host from the set of all hosts on which the given [vm] can boot.
    Raises [Api_errors.no_hosts_available] if no such host exists.
    1.Take anti-affinity, or VGPU, or Network SR-IOV as a group_key for group all hosts into host list list
@@ -1121,6 +1134,7 @@ let choose_host_for_vm_no_wlb ~__context ~vm ~snapshot =
         all_hosts
         |> List.filter (fun self -> can_host_vm ~__context self vm)
         |> rank_hosts_by_best_vgpu ~__context vgpu
+        |> prefer_kept_host ~__context ~vm
     | `Netsriov network ->
         let host_group =
           Xapi_network_sriov_helpers.group_hosts_by_best_sriov ~__context
