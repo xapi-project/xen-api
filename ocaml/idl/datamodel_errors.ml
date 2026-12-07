@@ -439,7 +439,7 @@ let _ =
       "The VGPU type's definition has not been read from the graphics driver \
        on this host yet, so its size is not known. This is not a capacity \
        problem: the definition is read when the toolstack starts on a host \
-       whose driver provides the type."
+       whose driver provides a type with the same identifier."
     () ;
   error Api_errors.vgpu_type_not_compatible_with_running_type
     ["pgpu"; "type"; "running_type"]
