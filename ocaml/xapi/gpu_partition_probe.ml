@@ -675,6 +675,7 @@ type _ question =
   | Type_profiles : Wire.Geometry.type_profile list question
   | Vgpus : Wire.Vgpu.entry list option question
   | Backend : Wire.Envelope.Backend.t option question
+  | Type_map : Wire.Geometry.type_profile list option question
 
 let ask : type a. a question -> reply -> a =
  fun question reply ->
@@ -706,6 +707,17 @@ let ask : type a. a question -> reply -> a =
       Option.bind reply.pages vgpus
   | Backend ->
       Option.bind reply.pages (fun {first; _} -> Result.to_option first.backend)
+  | Type_map ->
+      (* Unlike [Type_profiles], a page whose profiles could not be read
+         leaves the whole map unread *)
+      Option.bind reply.pages (fun {first; next} ->
+          Xapi_stdext_std.Listext.List.try_map Fun.id
+            (first.type_profiles
+            :: List.map (fun (p : next_page) -> p.type_profiles) next
+            )
+          |> Result.to_option
+          |> Option.map List.concat
+      )
 
 (* The write verbs are the helper's minor version 1.1 *)
 module Write_wire = Gpumon_interface.Partition_helper.V1_1

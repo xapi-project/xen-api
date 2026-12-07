@@ -129,6 +129,13 @@ type _ question =
       Gpumon_interface.Partition_helper.V1_0.Envelope.Backend.t option question
       (** what the helper read the card with, as page 1 names it; [None] when
           the case was not read or page 1 does not name it readably *)
+  | Type_map :
+      Gpumon_interface.Partition_helper.V1_0.Geometry.type_profile list option
+      question
+      (** [Type_profiles] read whole: [None] when the case was not read or
+          when any page's profiles cannot be decoded, as a map with a part
+          missing would show a profile as used by no vGPU type that one uses.
+          A page that gives none adds none *)
 
 val ask : 'a question -> reply -> 'a
 (** The answer to a question about a decoded reply *)
