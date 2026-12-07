@@ -70,6 +70,8 @@ let string_of_capacity = function
       "Insufficient_capacity"
   | Error (Vgpu_refusal.Type_incompatible_with_running _) ->
       "Type_incompatible_with_running"
+  | Error (Vgpu_refusal.Type_definition_unavailable _) ->
+      "Type_definition_unavailable"
   | Error r ->
       Vgpu_refusal.to_string r
 
@@ -347,6 +349,54 @@ let test_a_whole_gpu_passed_through_is_not_skipped () =
   engage ~__context pgpu ;
   check ~__context "passed through: the old count" "Ok 1" pgpu pt
 
+(* A type an import created and whose definition has not been read: size 0
+   and no partition fields, so its kind is not known *)
+let unread_type ~__context () =
+  let t = Test_common.make_vgpu_type ~__context ~implementation:`nvidia () in
+  Db.VGPU_type.set_compatible_types_on_pgpu ~__context ~self:t ~value:[t] ;
+  t
+
+(* Fault: the size is checked after the GPU's mode or request, so the type is
+   refused as a time-sliced one on a divided GPU, or one to be divided, and
+   the operator is sent to undivide a GPU; or it is not checked, and the
+   undivided GPU divides by 0 *)
+let test_a_type_not_read_yet_is_named_whatever_the_gpu () =
+  let __context = Test_common.make_test_database () in
+  let t = unread_type ~__context () in
+  List.iter
+    (fun mode ->
+      check ~__context
+        (API.partition_mode_to_string mode)
+        "Type_definition_unavailable"
+        (card ~__context ~mode [t])
+        t
+    )
+    [
+      `disabled
+    ; `not_in_use
+    ; `unknown
+    ; `enabled
+    ; `disable_on_reboot
+    ; `possibly_enabled
+    ] ;
+  let pgpu = card ~__context ~mode:`disabled [t] in
+  ask ~__context pgpu `enabled ;
+  engage ~__context pgpu ;
+  check ~__context "to be divided" "Type_definition_unavailable" pgpu t
+
+(* Fault: every type of size 0 is refused, before the arms, so a partition-
+   backed type is judged by a size it does not use. The test types have size
+   0, which no type read from the driver has, so this is pinned on purpose. A
+   whole GPU passed through, also of size 0, is covered by "a whole GPU passed
+   through is not skipped". *)
+let test_a_partition_backed_type_is_not_judged_by_its_size () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  Alcotest.(check int64) "size" 0L (Db.VGPU_type.get_size ~__context ~self:t) ;
+  let pgpu = card ~__context [t] in
+  let _ = row ~__context ~pgpu 0L in
+  check ~__context "counted from its partition" "Ok 1" pgpu t
+
 (* The same card at admission: booked rows next to an unbooked vGPU of each of
    two types of one profile, each type two to a partition. Fault: the reader
    guesses a slot for the second unbooked vGPU and admits one more T that the
@@ -438,6 +488,14 @@ let test =
   ; ( "a whole GPU passed through is not skipped"
     , `Quick
     , test_a_whole_gpu_passed_through_is_not_skipped
+    )
+  ; ( "a type not read yet is named, whatever the GPU"
+    , `Quick
+    , test_a_type_not_read_yet_is_named_whatever_the_gpu
+    )
+  ; ( "a partition-backed type is not judged by its size"
+    , `Quick
+    , test_a_partition_backed_type_is_not_judged_by_its_size
     )
   ; ( "unbooked vGPUs of two types next to booked rows are refused"
     , `Quick
