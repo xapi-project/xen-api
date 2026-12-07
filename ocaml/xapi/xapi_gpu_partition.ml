@@ -1316,7 +1316,13 @@ let confirm_nolock ~__context ~self ~pgpu =
    domain moved, so before it reports the failure it confirms the reservation
    through the master. That call completes before the master's cleanup can
    start, and Confirm run twice is harmless: the second finds nothing
-   scheduled. *)
+   scheduled.
+
+   A vGPU reserved on a card with no partition is settled the same way.
+   Confirm writes only while the vGPU is still scheduled to the card, so the
+   destination's own Confirm, if it read the reservation before the master's
+   cleanup cleared it, writes nothing, and the vGPU would stay recorded on
+   the source card while it runs on the destination. *)
 
 type settle =
   __context:Context.t -> self:API.ref_VGPU -> pgpu:API.ref_PGPU -> unit
@@ -1333,7 +1339,7 @@ let settle_moved_bookings ~settle ~__context ~vm =
   |> List.iter (fun self ->
       let partition = get_binding ~__context ~self Scheduled in
       let pgpu = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
-      if partition <> Ref.null && pgpu <> Ref.null then (
+      if pgpu <> Ref.null then (
         info
           "%s: VM %s moved before its migration failed: confirming VGPU %s on \
            PGPU %s, partition %s"

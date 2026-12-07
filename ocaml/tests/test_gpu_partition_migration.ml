@@ -620,9 +620,13 @@ module After_the_move = struct
       "the migration's error, not the settle's" true
       (raised = Some Migration_failed)
 
-  (* With no placement policy no partition is reserved, so nothing is
-     settled, whatever fails. *)
-  let test_unplaced_is_not_settled () =
+  (* A vGPU reserved on the card with no partition (a whole-GPU vGPU, or one
+     placed with no policy) is settled on the card too. Fault: only a
+     partition reservation is settled, so the destination's Confirm, dropped
+     when the master's cleanup clears the reservation first, is the only one,
+     and the vGPU stays recorded on the source card while it runs on the
+     destination *)
+  let test_unplaced_is_settled_on_its_card () =
     let __context = Test_common.make_test_database () in
     let _, b, _ = make_pool ~__context in
     let vm = Test_common.make_vm ~__context () in
@@ -634,7 +638,13 @@ module After_the_move = struct
         (fun ~mark_moved -> mark_moved () ; raise Migration_failed
       )
     in
-    Alcotest.(check int) "no reservation, no settle" 0 !calls
+    Alcotest.(check int) "settled once" 1 !calls ;
+    clear ~__context ~self ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "resident on the destination card, on no partition" (b.pgpu, Ref.null)
+      ( Db.VGPU.get_resident_on ~__context ~self
+      , Db.VGPU.get_resident_on_partition ~__context ~self
+      )
 end
 
 let test =
@@ -663,9 +673,9 @@ let test =
     , `Quick
     , After_the_move.test_settle_failure_keeps_the_original_error
     )
-  ; ( "after the move: with no policy nothing is settled"
+  ; ( "after the move: a vGPU with no partition is settled on its card"
     , `Quick
-    , After_the_move.test_unplaced_is_not_settled
+    , After_the_move.test_unplaced_is_settled_on_its_card
     )
   ; ( "a VGPU whose type needs no partition is neither refused nor asked about"
     , `Quick

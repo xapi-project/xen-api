@@ -577,13 +577,12 @@ val with_booking_settled_if_moved :
   -> (mark_moved:(unit -> unit) -> 'a)
   -> 'a
 (** Run a migration on its source host. [f] calls [mark_moved] once the
-    domain has moved. If [f] then raises, every VGPU of [vm] holding a partition
-    reservation has it confirmed on the destination through [settle] (default
-    {!settle_through_master}) before the exception is re-raised, so the
-    master's cleanup, which runs after, finds nothing left to abort. A VGPU
-    holding no partition reservation is not touched, so with no placement
-    policy this does nothing. A failing [settle] is logged and the original
-    exception is raised.
+    domain has moved. If [f] then raises, every VGPU of [vm] still reserved
+    on a PGPU, with a partition or not, has the reservation confirmed on the
+    destination through [settle] (default {!settle_through_master}) before
+    the exception is re-raised, so the master's cleanup, which runs after,
+    finds nothing left to abort. A VGPU reserved on no PGPU is not touched.
+    A failing [settle] is logged and the original exception is raised.
 
     Not covered: a cross-pool migration, whose reservation is in the other
     pool's database and is left to that pool's cleanup, so here this finds
