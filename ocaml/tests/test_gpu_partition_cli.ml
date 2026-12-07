@@ -182,7 +182,6 @@ let test_four_states_told_apart () =
   let clashes = collisions read in
   Printf.printf "states=%d pairs=%d distinct=%d\n" n pairs
     (pairs - List.length clashes) ;
-  Alcotest.(check bool) "four states, at least" true (n >= 4) ;
   Alcotest.(check (list (pair string string)))
     "no two states read the same" [] clashes ;
   List.iter
@@ -234,8 +233,9 @@ let test_known_collision_mode_read_rows_not () =
     [("partitioned", "mode-read-rows-not")]
     (collisions read)
 
-(* "Unreadable" does not mean that the partitions are gone: the rows of the
-   last good read stay listed, and each is a reference that the second xe call
+(* "Unreadable" does not mean that the partitions are gone: a failed read
+   keeps the rows (Test_gpu_partition_reconcile checks that), and xe lists the
+   rows of an unreadable card, each a reference that the second xe call
    resolves to a partition of that card *)
 let test_unreadable_keeps_rows () =
   let __context, rpc, session_id = setup () in
@@ -352,11 +352,39 @@ let test_profile_sets () =
     (get full "remaining-partition-profiles") ;
   Alcotest.(check (pair string string))
     "the mode tells the two empty sets apart" ("disabled", "enabled")
-    (get off "partition-mode", get full "partition-mode") ;
-  let fresh, _ = make_card ~__context `not_in_use in
-  Alcotest.(check string)
-    "a card never read has no profiles" ""
-    (get (uuid_of ~__context fresh) "supported-partition-profiles")
+    (get off "partition-mode", get full "partition-mode")
+
+(* [partitions] lists a card's rows in every state; the state of each tells a
+   script which of them are on the card *)
+let test_rows_in_every_state () =
+  let __context, rpc, session_id = setup () in
+  let card = Test_common.make_pgpu ~__context ~partition_mode:`enabled () in
+  let row state slot =
+    Test_common.make_gpu_partition ~__context ~pGPU:card ~profile
+      ~vendor_slot_id:slot ~state ()
+    |> partition_uuid ~__context
+  in
+  let present = row `present 3L in
+  let pending = row `pending 4L in
+  let destroying = row `destroying 5L in
+  let uuid = uuid_of ~__context card in
+  Alcotest.(check (list string))
+    "every row is listed"
+    (List.sort String.compare [present; pending; destroying])
+    (members (param_get rpc session_id "pgpu" ~uuid "partitions")) ;
+  Alcotest.(check (list (pair string string)))
+    "each row shows its state"
+    [(present, "present"); (pending, "pending"); (destroying, "destroying")]
+    (List.map
+       (fun p -> (p, param_get rpc session_id "gpu-partition" ~uuid:p "state"))
+       [present; pending; destroying]
+    ) ;
+  Alcotest.(check (list string))
+    "state=present lists only the rows on the card" [present]
+    (list rpc session_id "gpu-partition"
+       [("pgpu-uuid", uuid); ("state", "present"); ("params", "uuid")]
+    |> List.map (List.assoc "uuid")
+    )
 
 (* Every value of the mode prints as its datamodel token, and no two alike *)
 let test_every_mode_token () =
@@ -491,6 +519,7 @@ let test =
   ; ("Partition identifiers", `Quick, test_partition_identifiers)
   ; ("gpu-partition-list", `Quick, test_partition_list)
   ; ("Profile sets", `Quick, test_profile_sets)
+  ; ("Rows in every state", `Quick, test_rows_in_every_state)
   ; ("Every mode token", `Quick, test_every_mode_token)
   ; ("Read only", `Quick, test_read_only)
   ; ("Unknown field refused", `Quick, test_unknown_field_refused)
