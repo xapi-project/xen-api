@@ -37,6 +37,7 @@ let () =
      ; ("Test_gpu_group", Test_gpu_group.test)
      ; ("Test_gpu_partition", Test_gpu_partition.test)
      ; ("Test_gpu_partition_occupancy", Test_gpu_partition_occupancy.test)
+     ; ("Test_pgpu_partition_capacity", Test_pgpu_partition_capacity.test)
      ; ("Test_pool_apply_edition", Test_pool_apply_edition.test)
      ; ("Test_pool_update", Test_pool_update.test)
      ; ("Test_pool_db_backup", Test_pool_db_backup.test)

@@ -75,7 +75,20 @@ let get_allocated_VGPUs ~__context ~self =
 
 let check_VGPU_type_allowed ~__context ~self ~vgpu_type =
   let* () = check_VGPU_type_enabled ~__context ~self ~vgpu_type in
-  let allocated_vgpu_list = get_allocated_VGPUs ~__context ~self in
+  (* A partition-backed type shares the card with the other partition-backed
+     types: each partition takes one type, which the count of free slots
+     checks. Its type still has to suit every whole-card VGPU on the card. *)
+  let partition_backed vgpu =
+    Db.VGPU.get_type ~__context ~self:vgpu |> fun self ->
+    Xapi_vgpu_type.is_mig_backed ~__context ~self
+  in
+  let allocated_vgpu_list =
+    let allocated = get_allocated_VGPUs ~__context ~self in
+    if Xapi_vgpu_type.is_mig_backed ~__context ~self:vgpu_type then
+      List.filter (fun vgpu -> not (partition_backed vgpu)) allocated
+    else
+      allocated
+  in
   (* Theh new vGPU must compatible with all the allocated vGPUs on the pGPU,
    * Namely, the new vGPU type must in the compatible_types_on_pgpu of all the allocated vGPUs *)
   let compatible_with_new_vGPU_type vgpu =
@@ -134,10 +147,75 @@ let assert_no_resident_VGPUs_of_type ~__context ~self ~vgpu_type =
            (Api_errors.pgpu_in_use_by_vm, List.map Ref.string_of vms)
         )
 
+let no_room ~self ~vgpu_type =
+  Vgpu_refusal.Insufficient_capacity
+    {pgpu= Ref.string_of self; vgpu_type= Ref.string_of vgpu_type}
+
+(* A GPU that cannot take a VGPU of this type for a reason that the refusal
+   does not carry: the reason is logged, and the refusal is the one for a
+   full GPU, which is what VM.start reports when no GPU can take it *)
+let skip ~self ~vgpu_type fmt =
+  Printf.ksprintf
+    (fun why ->
+      debug "PGPU %s cannot take a VGPU of type %s: %s" (Ref.string_of self)
+        (Ref.string_of vgpu_type) why ;
+      Error (no_room ~self ~vgpu_type)
+    )
+    fmt
+
+(* The free slots of a divided GPU, counted from its partitions. The VGPUs a
+   dry run has placed on this GPU are given slots first. *)
+let partition_capacity ~__context ~self ~vgpu_type ~pre_allocated =
+  match Xapi_gpu_partition_occupancy.request_of ~__context ~vgpu_type with
+  | Error why ->
+      skip ~self ~vgpu_type "%s" why
+  | Ok request -> (
+      let geometry =
+        Xapi_gpu_partition_occupancy.geometry ~__context ~pgpu:self
+          ~pre_allocated request
+      in
+      match (Gpu.Gpu_capacity.free_slots geometry request, geometry) with
+      | None, Gpu.Gpu_capacity.Unreadable why ->
+          skip ~self ~vgpu_type "its free partitions cannot be counted: %s" why
+      | None, _ ->
+          skip ~self ~vgpu_type "its free partitions cannot be counted"
+      | Some 0, Gpu.Gpu_capacity.(None_carved | Not_applicable) ->
+          skip ~self ~vgpu_type "the GPU is not divided (partition mode %s)"
+            (Db.PGPU.get_partition_mode ~__context ~self
+            |> API.partition_mode_to_string
+            )
+      | Some 0, _ ->
+          skip ~self ~vgpu_type
+            "no partition of profile %Ld has a free slot for the type"
+            request.profile
+      | Some free, _ ->
+          Ok (Int64.of_int free)
+    )
+
+(* A whole-card type cannot run on a GPU that is divided, or that is to be
+   undivided only at the next reboot *)
+let whole_card_excluded ~__context ~self =
+  match Db.PGPU.get_partition_mode ~__context ~self with
+  | (`enabled | `disable_on_reboot) as mode ->
+      Some (API.partition_mode_to_string mode)
+  | `not_supported
+  | `disabled
+  | `enable_on_reboot
+  | `unknown
+  | `not_checked
+  | `not_in_use
+  | `possibly_enabled ->
+      None
+
 (* The try covers the database reads and the division too. A failure that is
    not a refusal comes back as Unexpected, and each caller decides what to do
    with it: Import raises it only when no other PGPU fits, and never for
-   Division_by_zero. *)
+   Division_by_zero.
+
+   Three arms, chosen by the type, then by the GPU's stored partition mode:
+   a whole GPU passed through, a partition-backed type counted from the GPU's
+   partitions, and a time-sliced type counted as before. The first and the last
+   are unchanged, but a time-sliced type is refused by a divided GPU. *)
 let get_remaining_capacity_internal ~__context ~self ~vgpu_type
     ~pre_allocate_list =
   try
@@ -146,10 +224,7 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
       if capacity > 0L then
         Ok capacity
       else
-        Error
-          (Vgpu_refusal.Insufficient_capacity
-             {pgpu= Ref.string_of self; vgpu_type= Ref.string_of vgpu_type}
-          )
+        Error (no_room ~self ~vgpu_type)
     in
     if Xapi_vgpu_type.requires_passthrough ~__context ~self:vgpu_type = Some `PF
     then
@@ -169,27 +244,47 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
           else
             1L
         )
+    else if Xapi_vgpu_type.is_mig_backed ~__context ~self:vgpu_type then
+      (* pre_allocate_list is built by prepending: replay it in order *)
+      let pre_allocated =
+        List.rev pre_allocate_list
+        |> List.filter_map (fun (vgpu, pgpu) ->
+            if pgpu = self then
+              Some vgpu
+            else
+              None
+        )
+      in
+      partition_capacity ~__context ~self ~vgpu_type ~pre_allocated
     else
-      (* For virtual VGPUs, we calculate the number of times the VGPU_type's
-       * size fits into the PGPU's (size - utilisation). *)
-      let pgpu_size = Db.PGPU.get_size ~__context ~self in
-      let pgpu_pre_allocated_vGPUs =
-        List.filter (fun (_, pgpu) -> pgpu = self) pre_allocate_list
-        |> List.map (fun (vgpu, _) -> vgpu)
-      in
-      let utilisation =
-        List.fold_left
-          (fun acc vgpu ->
-            let _type = Db.VGPU.get_type ~__context ~self:vgpu in
-            let vgpu_size = Db.VGPU_type.get_size ~__context ~self:_type in
-            Int64.add acc vgpu_size
-          )
-          0L
-          (get_allocated_VGPUs ~__context ~self @ pgpu_pre_allocated_vGPUs)
-      in
-      let new_vgpu_size = Db.VGPU_type.get_size ~__context ~self:vgpu_type in
-      convert_capacity
-        (Int64.div (Int64.sub pgpu_size utilisation) new_vgpu_size)
+      match whole_card_excluded ~__context ~self with
+      | Some mode ->
+          skip ~self ~vgpu_type
+            "a time-sliced type cannot run on a GPU whose partition mode is %s"
+            mode
+      | None ->
+          (* For virtual VGPUs, we calculate the number of times the VGPU_type's
+           * size fits into the PGPU's (size - utilisation). *)
+          let pgpu_size = Db.PGPU.get_size ~__context ~self in
+          let pgpu_pre_allocated_vGPUs =
+            List.filter (fun (_, pgpu) -> pgpu = self) pre_allocate_list
+            |> List.map (fun (vgpu, _) -> vgpu)
+          in
+          let utilisation =
+            List.fold_left
+              (fun acc vgpu ->
+                let _type = Db.VGPU.get_type ~__context ~self:vgpu in
+                let vgpu_size = Db.VGPU_type.get_size ~__context ~self:_type in
+                Int64.add acc vgpu_size
+              )
+              0L
+              (get_allocated_VGPUs ~__context ~self @ pgpu_pre_allocated_vGPUs)
+          in
+          let new_vgpu_size =
+            Db.VGPU_type.get_size ~__context ~self:vgpu_type
+          in
+          convert_capacity
+            (Int64.div (Int64.sub pgpu_size utilisation) new_vgpu_size)
   with e -> Error (Vgpu_refusal.Unexpected e)
 
 let get_remaining_capacity ~__context ~self ~vgpu_type ~pre_allocate_list =

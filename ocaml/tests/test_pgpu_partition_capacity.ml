@@ -1,0 +1,296 @@
+(*
+ * Copyright (C) Cloud Software Group
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; version 2.1 only. with the special
+ * exception on linking described in file LICENSE.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *)
+
+(* How much room a GPU has for a vGPU type, by the type's kind and the GPU's
+   stored partition mode: a partition-backed type counts the GPU's free
+   partitions, and a time-sliced type keeps the old count on a GPU that is not
+   divided.
+
+   The comment above a case names a fault that compiles and turns the case
+   red. *)
+
+module H = Xapi_pgpu_helpers
+
+let p1 = 47L
+
+let p2 = 35L
+
+let partition_type ~__context ?(profile_id = p1) ?(max_vgpus = 1L) () =
+  let t =
+    Test_common.make_vgpu_type ~__context ~implementation:`nvidia
+      ~partition_slices:1L ~partition_max_vgpus:max_vgpus
+      ~partition_profile_id:profile_id ()
+  in
+  (* as for every NVIDIA type: compatible on a GPU with itself only *)
+  Db.VGPU_type.set_compatible_types_on_pgpu ~__context ~self:t ~value:[t] ;
+  t
+
+(* Four of it fit on a whole GPU *)
+let time_sliced_type ~__context () =
+  let t =
+    Test_common.make_vgpu_type ~__context ~implementation:`nvidia
+      ~size:(Int64.div Constants.pgpu_default_size 4L)
+      ()
+  in
+  Db.VGPU_type.set_compatible_types_on_pgpu ~__context ~self:t ~value:[t] ;
+  t
+
+let card ~__context ?(mode = `enabled) types =
+  let host = Test_common.make_host ~__context () in
+  Test_common.make_pgpu ~__context ~host ~partition_mode:mode
+    ~supported_VGPU_types:types ~enabled_VGPU_types:types ()
+
+let row ~__context ~pgpu ?(profile_id = p1) slot =
+  Test_common.make_gpu_partition ~__context ~pGPU:pgpu ~profile:"1g"
+    ~vendor_slot_id:slot ~profile_id ()
+
+let resident ~__context ~pgpu ?partition vgpu_type =
+  Test_common.make_vgpu ~__context ~_type:vgpu_type ~resident_on:pgpu
+    ?resident_on_partition:partition ()
+
+let capacity ~__context ?(pre_allocate_list = []) pgpu vgpu_type =
+  H.get_remaining_capacity_internal ~__context ~self:pgpu ~vgpu_type
+    ~pre_allocate_list
+
+let string_of_capacity = function
+  | Ok n ->
+      Printf.sprintf "Ok %Ld" n
+  | Error (Vgpu_refusal.Insufficient_capacity _) ->
+      "Insufficient_capacity"
+  | Error (Vgpu_refusal.Type_incompatible_with_running _) ->
+      "Type_incompatible_with_running"
+  | Error r ->
+      Vgpu_refusal.to_string r
+
+let check ~__context ?pre_allocate_list msg expected pgpu vgpu_type =
+  Alcotest.(check string)
+    msg expected
+    (capacity ~__context ?pre_allocate_list pgpu vgpu_type |> string_of_capacity)
+
+(* The pair, row one. Fault: the arm is chosen by "does the GPU have rows",
+   or the abstract per-card count is kept: a GPU switched to divided with
+   nothing divided yet is given room *)
+let test_a_divided_gpu_with_no_partition_has_no_room () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context [t] in
+  check ~__context "refused" "Insufficient_capacity" pgpu t
+
+(* The pair, row two, the same fixture with a partition. Fault: every
+   partition-backed type is refused, which also passes row one *)
+let test_a_divided_gpu_counts_its_free_slots () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context ~max_vgpus:2L () in
+  let pgpu = card ~__context [t] in
+  let _ = row ~__context ~pgpu 0L in
+  check ~__context "one empty partition of two slots" "Ok 2" pgpu t ;
+  let _ = row ~__context ~pgpu 1L in
+  check ~__context "two empty partitions" "Ok 4" pgpu t
+
+(* The pair for a time-sliced type. Fault: a time-sliced type is placed on a
+   divided GPU, where its emulator never starts, or refused on an undivided
+   one *)
+let test_a_time_sliced_type_needs_an_undivided_gpu () =
+  let __context = Test_common.make_test_database () in
+  let t = time_sliced_type ~__context () in
+  check ~__context "divided" "Insufficient_capacity"
+    (card ~__context ~mode:`enabled [t])
+    t ;
+  check ~__context "to be undivided at the next reboot" "Insufficient_capacity"
+    (card ~__context ~mode:`disable_on_reboot [t])
+    t ;
+  check ~__context "undivided: the old count" "Ok 4"
+    (card ~__context ~mode:`disabled [t])
+    t ;
+  check ~__context "not in use: the old count" "Ok 4"
+    (card ~__context ~mode:`not_in_use [t])
+    t
+
+(* Fault: a partition-backed type is counted on a GPU that is not divided, or
+   whose division is not known *)
+let test_a_partition_backed_type_needs_a_divided_gpu () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  List.iter
+    (fun mode ->
+      let pgpu = card ~__context ~mode [t] in
+      let _ = row ~__context ~pgpu 0L in
+      check ~__context
+        (API.partition_mode_to_string mode)
+        "Insufficient_capacity" pgpu t
+    )
+    [
+      `disabled
+    ; `enable_on_reboot
+    ; `disable_on_reboot
+    ; `unknown
+    ; `possibly_enabled
+    ; `not_in_use
+    ; `not_checked
+    ; `not_supported
+    ]
+
+(* Two tenants, one instance. Fault: the vGPU on the only instance is not
+   counted, so a second tenant is admitted and its emulator dies *)
+let test_the_second_tenant_of_the_only_instance_is_refused () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context [t] in
+  let a = row ~__context ~pgpu 0L in
+  check ~__context "the first fits" "Ok 1" pgpu t ;
+  let _ = resident ~__context ~pgpu ~partition:a t in
+  check ~__context "the second is refused" "Insufficient_capacity" pgpu t
+
+(* Fault: the vGPU being moved is left out of its own partition, and a
+   same-host live migrate is sent to the partition it still runs on *)
+let test_a_same_host_move_needs_another_partition () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context [t] in
+  let a = row ~__context ~pgpu 0L in
+  let moving = resident ~__context ~pgpu ~partition:a t in
+  ignore moving ;
+  check ~__context "its own partition is taken" "Insufficient_capacity" pgpu t ;
+  let _ = row ~__context ~pgpu 1L in
+  check ~__context "another partition is free" "Ok 1" pgpu t
+
+(* Fault: the profile guard is missing: a partition of another profile, or
+   one whose profile id is not known, is counted *)
+let test_only_partitions_of_the_types_profile_count () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context [t] in
+  let _ = row ~__context ~pgpu ~profile_id:p2 0L in
+  let _ = row ~__context ~pgpu ~profile_id:(-1L) 1L in
+  check ~__context "no partition of the type's profile" "Insufficient_capacity"
+    pgpu t
+
+(* Fault: a type whose partition profile is not known yet is matched to any
+   partition *)
+let test_a_type_of_unknown_profile_is_refused () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context ~profile_id:(-1L) () in
+  let pgpu = card ~__context [t] in
+  let _ = row ~__context ~pgpu ~profile_id:(-1L) 0L in
+  let _ = row ~__context ~pgpu 1L in
+  check ~__context "refused, not Unexpected" "Insufficient_capacity" pgpu t
+
+(* The mixed-type case, on a GPU with one 2-slice partition and two 1-slice
+   ones. Fault: the type check across the GPU is kept
+   for partition-backed types, so two types never share a divided GPU; or it is
+   dropped and the GPU-wide count admits a type whose only partition is
+   bound to another *)
+let test_two_types_share_a_divided_gpu_by_partition () =
+  let __context = Test_common.make_test_database () in
+  let dc2_48q = partition_type ~__context ~profile_id:p2 ~max_vgpus:1L () in
+  let dc2_24q = partition_type ~__context ~profile_id:p2 ~max_vgpus:2L () in
+  let pgpu = card ~__context [dc2_48q; dc2_24q] in
+  let two_slice = row ~__context ~pgpu ~profile_id:p2 0L in
+  let _ = row ~__context ~pgpu 1L in
+  let _ = row ~__context ~pgpu 2L in
+  let _ = resident ~__context ~pgpu ~partition:two_slice dc2_48q in
+  check ~__context "the only 2-slice partition is bound to the other type"
+    "Insufficient_capacity" pgpu dc2_24q ;
+  let _ = row ~__context ~pgpu ~profile_id:p2 3L in
+  check ~__context "a free 2-slice partition" "Ok 2" pgpu dc2_24q
+
+(* Fault: the relaxed type check also lets a partition-backed type onto a GPU
+   that runs a whole-card vGPU *)
+let test_a_whole_card_vgpu_still_rules_out_a_partition_backed_type () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let whole = time_sliced_type ~__context () in
+  let pgpu = card ~__context [t; whole] in
+  let _ = row ~__context ~pgpu 0L in
+  let _ = resident ~__context ~pgpu whole in
+  check ~__context "refused for the running type"
+    "Type_incompatible_with_running" pgpu t
+
+(* Fault: the dry run's earlier placements on the GPU are not counted, so a
+   VM with two vGPUs is admitted to a GPU with room for one *)
+let test_a_dry_runs_placements_are_counted () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context [t] in
+  let _ = row ~__context ~pgpu 0L in
+  let first = Test_common.make_vgpu ~__context ~_type:t () in
+  check ~__context
+    ~pre_allocate_list:[(first, pgpu)]
+    "no room for the second" "Insufficient_capacity" pgpu t ;
+  let elsewhere = card ~__context [t] in
+  check ~__context
+    ~pre_allocate_list:[(first, elsewhere)]
+    "a placement on another GPU does not count" "Ok 1" pgpu t
+
+(* Fault: a partition-backed vGPU the GPU holds with no partition booked
+   (nothing books one until the chooser is wired in) is not counted *)
+let test_a_vgpu_held_with_no_partition_is_counted () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context [t] in
+  let _ = row ~__context ~pgpu 0L in
+  let _ = resident ~__context ~pgpu t in
+  check ~__context "its slot is taken" "Insufficient_capacity" pgpu t
+
+let test =
+  [
+    ( "a divided GPU with no partition has no room"
+    , `Quick
+    , test_a_divided_gpu_with_no_partition_has_no_room
+    )
+  ; ( "a divided GPU counts its free slots"
+    , `Quick
+    , test_a_divided_gpu_counts_its_free_slots
+    )
+  ; ( "a time-sliced type needs an undivided GPU"
+    , `Quick
+    , test_a_time_sliced_type_needs_an_undivided_gpu
+    )
+  ; ( "a partition-backed type needs a divided GPU"
+    , `Quick
+    , test_a_partition_backed_type_needs_a_divided_gpu
+    )
+  ; ( "the second tenant of the only instance is refused"
+    , `Quick
+    , test_the_second_tenant_of_the_only_instance_is_refused
+    )
+  ; ( "a same-host move needs another partition"
+    , `Quick
+    , test_a_same_host_move_needs_another_partition
+    )
+  ; ( "only partitions of the type's profile count"
+    , `Quick
+    , test_only_partitions_of_the_types_profile_count
+    )
+  ; ( "a type of unknown profile is refused"
+    , `Quick
+    , test_a_type_of_unknown_profile_is_refused
+    )
+  ; ( "two types share a divided GPU by partition"
+    , `Quick
+    , test_two_types_share_a_divided_gpu_by_partition
+    )
+  ; ( "a whole-card vGPU still rules out a partition-backed type"
+    , `Quick
+    , test_a_whole_card_vgpu_still_rules_out_a_partition_backed_type
+    )
+  ; ( "a dry run's placements are counted"
+    , `Quick
+    , test_a_dry_runs_placements_are_counted
+    )
+  ; ( "a vGPU held with no partition is counted"
+    , `Quick
+    , test_a_vgpu_held_with_no_partition_is_counted
+    )
+  ]
