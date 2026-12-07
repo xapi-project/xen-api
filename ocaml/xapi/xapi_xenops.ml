@@ -1492,18 +1492,6 @@ let create_metadata ~__context ~self =
 
 let id_of_vm ~__context ~self = Db.VM.get_uuid ~__context ~self
 
-(* The SR-IOV function of a vGPU cannot change while its domain exists: a
-   migrated domain gets the destination's function from the remapped
-   metadata the receiving xenopsd imports, not from xapi. But reserving a
-   migration destination writes the destination's function into VGPU.PCI
-   while the domain still runs here, and create_metadata reads VGPU.PCI. So
-   when refreshing the metadata of a domain xenopsd already knows, for each
-   vGPU whose pushed function differs from the stored one, keep the stored
-   function and physical function and move the PCI entry for the pushed
-   function back to the stored one, rather than pushing another host's
-   devices into the domain's stored config; that stored function is also
-   what a failed migration restores VGPU.PCI from. A vGPU without a
-   function, and other PCI devices, are pushed as they are. *)
 (* The metadata with no vGPU pinned to a GPU instance *)
 let without_instance_ids (md : Metadata.t) =
   let unpinned (vgpu : Vgpu.t) =
@@ -1518,6 +1506,18 @@ let without_instance_ids (md : Metadata.t) =
   in
   {md with Metadata.vgpus= List.map unpinned md.Metadata.vgpus}
 
+(* The SR-IOV function of a vGPU cannot change while its domain exists: a
+   migrated domain gets the destination's function from the remapped
+   metadata the receiving xenopsd imports, not from xapi. But reserving a
+   migration destination writes the destination's function into VGPU.PCI
+   while the domain still runs here, and create_metadata reads VGPU.PCI. So
+   when refreshing the metadata of a domain xenopsd already knows, for each
+   vGPU whose pushed function differs from the stored one, keep the stored
+   function and physical function and move the PCI entry for the pushed
+   function back to the stored one, rather than pushing another host's
+   devices into the domain's stored config; that stored function is also
+   what a failed migration restores VGPU.PCI from. A vGPU without a
+   function, and other PCI devices, are pushed as they are. *)
 let keep_running_vfs ~(stored : Vgpu.t list) (md : Metadata.t) =
   let kept (vgpu : Vgpu.t) =
     match
