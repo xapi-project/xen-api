@@ -1545,16 +1545,37 @@ functor
          running yet. The VM's own reservation is cleared last, so that the
          refresh of its metadata that the change sets off reads the vGPUs'
          partitions cleared. *)
-      let clear_reservations ~failed ~__context ~vm =
+      let clear_reservations_from ~before ~failed ~__context ~vm =
         debug "%s VM=%s" __FUNCTION__ (Ref.string_of vm) ;
         (* vgpu *)
-        let release =
+        let release vgpu =
           if failed then
             match Db.VM.get_power_state ~__context ~self:vm with
             | `Halted ->
-                Some Gpu.Gpu_partition_lifecycle.Release_halted
-            | `Suspended ->
-                Some Gpu.Gpu_partition_lifecycle.Release_suspended
+                Some
+                  (fun () ->
+                    Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu
+                      Gpu.Gpu_partition_lifecycle.Release_halted
+                  )
+            | `Suspended -> (
+              match before with
+              | Some before ->
+                  (* back to the partition it had when the call began, if
+                     it can be: a resume on another host may have confirmed
+                     it on a partition there before it failed *)
+                  Some
+                    (fun () ->
+                      Xapi_gpu_partition_placement.restore_after_failure_nolock
+                        ~__context ~self:vgpu
+                        ~before:(List.assoc_opt vgpu before)
+                    )
+              | None ->
+                  Some
+                    (fun () ->
+                      Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu
+                        Gpu.Gpu_partition_lifecycle.Release_suspended
+                    )
+            )
             | `Paused | `Running ->
                 None
           else
@@ -1567,11 +1588,11 @@ functor
             Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu
               Gpu.Gpu_partition_lifecycle.Abort ;
             Option.iter
-              (fun transition ->
+              (fun release ->
                 Db.VGPU.set_resident_on ~__context ~self:vgpu ~value:Ref.null ;
-                Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu transition
+                release ()
               )
-              release
+              (release vgpu)
         ) ;
         (* pcis *)
         Db.PCI.get_refs_where ~__context
@@ -1590,6 +1611,11 @@ functor
         (* host *)
         Db.VM.set_scheduled_to_be_resident_on ~__context ~self:vm
           ~value:Ref.null
+
+      (* [before], when given, is each vGPU's resident partition when the call
+         began, which a failed call on a suspended VM goes back to *)
+      let clear_reservations ~failed ~__context ~vm =
+        clear_reservations_from ~before:None ~failed ~__context ~vm
 
       (* Notes on memory checking/reservation logic:
          When computing the hosts free memory we consider all VMs resident_on (ie running
@@ -1685,6 +1711,7 @@ functor
          'allocate_vm_to_host' (ie set the 'scheduled_to_be_resident_on' field) *)
       let forward_to_suitable_host ?(placement = start_placement) ~local_fn
           ~__context ~vm ~snapshot ~remote_fn ?host_op () =
+        let before = Xapi_gpu_partition.resident_partitions ~__context ~vm in
         let suitable_host =
           Helpers.with_global_lock (fun () ->
               let host =
@@ -1722,7 +1749,8 @@ functor
                   ?host_op () ;
                 (* In certain cases, VM might have been destroyed as a consequence of operation *)
                 if Db.is_valid_ref __context vm then
-                  clear_reservations ~failed:!failed ~__context ~vm
+                  clear_reservations_from ~before:(Some before) ~failed:!failed
+                    ~__context ~vm
             ) ;
             if !failed then
               Xapi_gpu_partition.wake_evaluation_if_waiting ~__context
@@ -1745,6 +1773,7 @@ functor
          'allocate_vm_to_host' (ie set the 'scheduled_to_be_resident_on' field) *)
       let reserve_memory_for_vm ?placement ~__context ~vm ~snapshot ~host
           ?host_op f =
+        let before = Xapi_gpu_partition.resident_partitions ~__context ~vm in
         Helpers.with_global_lock (fun () ->
             Xapi_vm_helpers.assert_can_boot_here ~__context ~self:vm ~host
               ~snapshot ~do_cpuid_check:false () ;
@@ -1767,7 +1796,8 @@ functor
           (fun () ->
             Helpers.with_global_lock (fun () ->
                 finally_clear_host_operation ~__context ~host ?host_op () ;
-                clear_reservations ~failed:!failed ~__context ~vm
+                clear_reservations_from ~before:(Some before) ~failed:!failed
+                  ~__context ~vm
             ) ;
             if !failed then
               Xapi_gpu_partition.wake_evaluation_if_waiting ~__context

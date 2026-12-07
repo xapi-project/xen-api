@@ -196,6 +196,13 @@ val kept_host : __context:Context.t -> vm:API.ref_VM -> API.ref_host option
 (** The host of a partition that a VGPU of [vm] kept, if any: the host a
     resume of [vm] prefers. *)
 
+val resident_partitions :
+     __context:Context.t
+  -> vm:API.ref_VM
+  -> (API.ref_VGPU * API.ref_GPU_partition) list
+(** Each VGPU of [vm] bound to a resident partition, with that partition:
+    read before a resume, so that a failed one can be undone. *)
+
 (** {2 Destroying a row} *)
 
 (** Runs a function holding the lock that keeps the GPU's partitions from

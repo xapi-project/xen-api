@@ -48,3 +48,19 @@ val choose_by_policy : Xapi_gpu_partition.chooser
 val placement : Xapi_gpu_partition.placement
 (** [Placed_by choose_by_policy]: what a start, a resume and a migration
     within the pool book with. *)
+
+val restore_after_failure_nolock :
+     __context:Context.t
+  -> self:API.ref_VGPU
+  -> before:API.ref_GPU_partition option
+  -> unit
+(** [restore_after_failure_nolock ~__context ~self ~before] runs when a call
+    on [self]'s VM failed and left it [Suspended]. [before] is the partition
+    [self] was resident on when the call began. If [self] is resident on it
+    still, it is kept ([Release_suspended]). If the call bound [self] to
+    another partition (it was confirmed on another host, then the resume
+    failed), that one is released, and [before], if any, is booked again for
+    [self] when it is still a present partition with a slot for it;
+    otherwise [self] is left with no partition, and its next resume books
+    one. Takes no lock: call it under the global lock, as
+    [clear_reservations] does. *)

@@ -123,3 +123,77 @@ let choose_by_policy : Xapi_gpu_partition.chooser =
       None
 
 let placement = Xapi_gpu_partition.Placed_by choose_by_policy
+
+(* [partition] again for [self], if it is still a present partition of its
+   GPU with a slot for it: a Reserve and a Confirm, as a resume on it makes,
+   after which the VGPU, which runs nowhere, is resident on no PGPU *)
+let rebook_nolock ~__context ~self partition =
+  let only_it ~__context ~self =
+    let pgpu = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
+    let vgpu_type = Db.VGPU.get_type ~__context ~self in
+    match Occupancy.request_of ~__context ~vgpu_type with
+    | Error _ ->
+        None
+    | Ok request -> (
+      match
+        Occupancy.geometry ~__context ~pgpu ~placing:self ~kept:partition
+          request
+      with
+      | Capacity.Partitions _ ->
+          Capacity.choose_instance
+            ~geometry:
+              (Occupancy.instances ~__context ~pgpu ~placing:self
+                 ~kept:partition request
+              )
+            ~request
+      | Capacity.None_carved | Capacity.Not_applicable | Capacity.Unreadable _
+        ->
+          None
+    )
+  in
+  match Xapi_gpu_partition.locate ~__context partition with
+  | None ->
+      false
+  | Some {card; _} -> (
+      Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self ~value:card ;
+      match
+        Xapi_gpu_partition.reserve_nolock ~__context ~self
+          (Xapi_gpu_partition.Placed_by only_it)
+      with
+      | Xapi_gpu_partition.Reserved _ ->
+          Xapi_gpu_partition.confirm_nolock ~__context ~self ~pgpu:card ;
+          Db.VGPU.set_resident_on ~__context ~self ~value:Ref.null ;
+          true
+      | Not_placed | No_partition_needed | No_free_partition ->
+          Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self
+            ~value:Ref.null ;
+          false
+    )
+
+let restore_after_failure_nolock ~__context ~self ~before =
+  let now = Xapi_gpu_partition.kept_partition ~__context ~self in
+  match (before, now) with
+  | Some b, Some n when Ref.compare b n = 0 ->
+      Xapi_gpu_partition.apply_nolock ~__context ~self
+        Gpu.Gpu_partition_lifecycle.Release_suspended
+  | None, None ->
+      Xapi_gpu_partition.apply_nolock ~__context ~self
+        Gpu.Gpu_partition_lifecycle.Release_suspended
+  | _, _ -> (
+      (* the call bound the VGPU to another partition, where it ran for a
+         moment: that one is given up *)
+      Xapi_gpu_partition.apply_nolock ~__context ~self
+        Gpu.Gpu_partition_lifecycle.Release_halted ;
+      match before with
+      | None ->
+          info "VGPU %s: suspended again with no partition, as before"
+            (Ref.string_of self)
+      | Some partition when rebook_nolock ~__context ~self partition ->
+          info "VGPU %s: suspended again on the partition %s it kept"
+            (Ref.string_of self) (Ref.string_of partition)
+      | Some partition ->
+          info
+            "VGPU %s: the partition %s it kept is no longer free for it; it is \
+             suspended with no partition, and its next resume books one"
+            (Ref.string_of self) (Ref.string_of partition)
+    )

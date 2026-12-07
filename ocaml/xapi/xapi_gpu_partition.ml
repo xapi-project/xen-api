@@ -174,6 +174,13 @@ let kept_host ~__context ~vm =
       )
   )
 
+let resident_partitions ~__context ~vm =
+  Db.VM.get_VGPUs ~__context ~self:vm
+  |> List.filter_map (fun self ->
+      Ref.to_option (get_binding ~__context ~self Resident)
+      |> Option.map (fun partition -> (self, partition))
+  )
+
 type 'held hold = ('held -> unit) -> [`Ran | `Busy]
 
 (* The operation that the host's evaluations are named by when a caller that

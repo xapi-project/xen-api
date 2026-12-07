@@ -658,6 +658,14 @@ module Move = struct
       msg true
       (P.mark_destroying ~__context ~self:partition = `present)
 
+  (* As the [finally] of a resume that failed, with what the VM held when
+     the call began *)
+  let fail ~__context ~vm ~before =
+    Helpers.with_global_lock (fun () ->
+        F.VM.clear_reservations_from ~before:(Some before) ~failed:true
+          ~__context ~vm
+    )
+
   (* Fault: a resume on another host is refused, as if the VM were tied to
      the host of its partition, or is booked without the source being given
      up once it runs there *)
@@ -712,6 +720,82 @@ module Move = struct
     Alcotest.(check (ref_t ()))
       "and is scheduled to no GPU" Ref.null
       (Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self:vgpu)
+
+  (* Fault: a resume elsewhere that fails before the vGPU runs there gives up
+     the source, or keeps the target booked *)
+  let test_a_failure_before_it_runs_keeps_the_source () =
+    let (__context, _, _, rows, vm, vgpu), elsewhere, _, target_rows =
+      setup ()
+    in
+    let before = P.resident_partitions ~__context ~vm in
+    resume ~__context ~host:elsewhere vm () ;
+    fail ~__context ~vm ~before ;
+    check_refs ~__context "the source kept, the target dropped"
+      (first_row rows, Ref.null)
+      vgpu ;
+    check_free ~__context "the target is free" (first_row target_rows)
+
+  (* Fault: a resume elsewhere confirmed on the target, then failed, leaves
+     the suspended VM on the target's partition, or on none although its
+     source is free *)
+  let test_a_failure_after_it_ran_books_the_source_again () =
+    let ( (__context, (_, _, host), pgpu, rows, vm, vgpu)
+        , elsewhere
+        , target
+        , target_rows ) =
+      setup ()
+    in
+    let before = P.resident_partitions ~__context ~vm in
+    resume ~__context ~host:elsewhere vm () ;
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu:target
+    ) ;
+    fail ~__context ~vm ~before ;
+    check_refs ~__context "back on the source" (first_row rows, Ref.null) vgpu ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "on no PGPU" (Ref.null, Ref.null)
+      ( Db.VGPU.get_resident_on ~__context ~self:vgpu
+      , Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self:vgpu
+      ) ;
+    check_free ~__context "the target is free" (first_row target_rows) ;
+    Db.GPU_partition.set_state ~__context ~self:(first_row target_rows)
+      ~value:`present ;
+    ignore pgpu ;
+    resume ~__context ~host vm () ;
+    check_refs ~__context "and the next resume on its host books it"
+      (first_row rows, first_row rows)
+      vgpu
+
+  (* Fault: as above, when another VM took the source meanwhile: the
+     suspended VM keeps the target's partition, or is put on the source too *)
+  let test_a_failure_after_it_ran_with_the_source_taken () =
+    let ( (__context, (group, vgpu_type, _), pgpu, rows, vm, vgpu)
+        , elsewhere
+        , target
+        , target_rows ) =
+      setup ()
+    in
+    let before = P.resident_partitions ~__context ~vm in
+    resume ~__context ~host:elsewhere vm () ;
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu:target
+    ) ;
+    let _, other =
+      Placed.vm_with_vgpu ~__context ~group ~vgpu_type ~resident_on:pgpu
+        ~resident_on_partition:(first_row rows) ()
+    in
+    fail ~__context ~vm ~before ;
+    check_refs ~__context "no partition" (Ref.null, Ref.null) vgpu ;
+    Alcotest.(check (list (ref_t ())))
+      "the source is the other VM's alone" [other]
+      (Db.GPU_partition.get_resident_VGPUs ~__context ~self:(first_row rows)) ;
+    check_free ~__context "the target is free" (first_row target_rows) ;
+    Db.GPU_partition.set_state ~__context ~self:(first_row target_rows)
+      ~value:`present ;
+    resume ~__context ~host:elsewhere vm () ;
+    check_refs ~__context "the next resume books one anew"
+      (Ref.null, first_row target_rows)
+      vgpu
 
   (* Fault: a kept partition that is gone still ties the VM to no partition
      at all, so it can never resume *)
@@ -848,6 +932,18 @@ let test =
   ; ( "move: a full target refuses and keeps the source"
     , `Quick
     , Move.test_a_full_target_refuses_and_keeps_the_source
+    )
+  ; ( "move: a failure before it runs keeps the source"
+    , `Quick
+    , Move.test_a_failure_before_it_runs_keeps_the_source
+    )
+  ; ( "move: a failure after it ran books the source again"
+    , `Quick
+    , Move.test_a_failure_after_it_ran_books_the_source_again
+    )
+  ; ( "move: a failure after it ran, the source taken"
+    , `Quick
+    , Move.test_a_failure_after_it_ran_with_the_source_taken
     )
   ; ( "move: a gone partition books anew"
     , `Quick
