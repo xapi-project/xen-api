@@ -890,6 +890,50 @@ let records =
         ignore (row ~__context ~card 4) ;
         holdings_are ~__context ~card [(4, Unused)]
       )
+  ; Alcotest.test_case
+      "a VGPU reserved on the card and on no partition leaves no slot unused"
+      `Quick
+      ( with_card @@ fun ~__context ~card ->
+        ignore (row ~__context ~card 3) ;
+        ignore (row ~__context ~card 4) ;
+        ignore
+          (Test_common.make_vgpu ~__context ~scheduled_to_be_resident_on:card ()) ;
+        holdings_are ~__context ~card [(3, Not_recorded); (4, Not_recorded)]
+      )
+  ; Alcotest.test_case
+      "a VGPU running on the card and on no partition leaves no slot unused"
+      `Quick
+      ( with_card @@ fun ~__context ~card ->
+        ignore (row ~__context ~card 3) ;
+        ignore (Test_common.make_vgpu ~__context ~resident_on:card ()) ;
+        holdings_are ~__context ~card [(3, Not_recorded)]
+      )
+  ; Alcotest.test_case
+      "a VGPU on the card that its partition holds leaves the other slots \
+       unused"
+      `Quick
+      ( with_card @@ fun ~__context ~card ->
+        let partition = row ~__context ~card 3 in
+        ignore (row ~__context ~card 4) ;
+        ignore
+          (Test_common.make_vgpu ~__context ~resident_on:card
+             ~resident_on_partition:partition ()
+          ) ;
+        holdings_are ~__context ~card [(3, Used); (4, Unused)]
+      )
+  ; Alcotest.test_case
+      "a dead-looking GPU instance while a start has reserved only the card is \
+       unknown"
+      `Quick
+      ( with_card @@ fun ~__context ~card ->
+        ignore (row ~__context ~card 3) ;
+        ignore
+          (Test_common.make_vgpu ~__context ~scheduled_to_be_resident_on:card ()) ;
+        let holdings = Xapi_gpu_health.holdings ~__context ~card in
+        Alcotest.check verdict "verdict"
+          (one Unknown Not_on_record)
+          (classified ~holdings (dead ()))
+      )
   ; Alcotest.test_case "a dead GPU instance with its unused row is wedged"
       `Quick
       ( with_card @@ fun ~__context ~card ->
