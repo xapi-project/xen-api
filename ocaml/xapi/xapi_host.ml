@@ -3836,9 +3836,24 @@ let apply_within ~request ~__context ~timeout =
 
 let apply_gpu_partitioning_within = apply_within ~request:request_evaluation
 
+(* Xapi's start step. With its switch on, every card owes a run of its stored
+   request, so that a GPU whose partitions a reboot lost has its kept rows made
+   again; a card that has them already needs no step. With it off, only a
+   request owed already runs *)
 let sync_gpu_partitioning ~__context =
+  let request =
+    if !Xapi_globs.gpu_partition_rebuild_at_start then
+      request_every_card
+    else (
+      info
+        "%s: gpu_partition_rebuild_at_start is off: the GPUs' kept partitions \
+         are not made again at this start"
+        __FUNCTION__ ;
+      request_evaluation
+    )
+  in
   let (_ : gpu_partitioning_outcome) =
-    apply_within ~request:request_every_card ~__context ~timeout:None
+    apply_within ~request ~__context ~timeout:None
   in
   ()
 

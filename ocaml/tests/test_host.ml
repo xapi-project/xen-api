@@ -1769,6 +1769,42 @@ let xapis_start_requests_every_card () =
     "every card is requested" true
     (Atomic.exchange Xapi_host.every_card_requested false)
 
+let with_rebuild_at_start value f =
+  let configured = !Xapi_globs.gpu_partition_rebuild_at_start in
+  Xapi_globs.gpu_partition_rebuild_at_start := value ;
+  Fun.protect
+    ~finally:(fun () -> Xapi_globs.gpu_partition_rebuild_at_start := configured)
+    f
+
+(* Planted fault: [sync_gpu_partitioning] ignores its switch, so a start with
+   the rebuild off still makes every card owed *)
+let xapis_start_with_the_rebuild_off_requests_no_card () =
+  let __context = make_test_database () in
+  Atomic.set Xapi_host.every_card_requested false ;
+  with_rebuild_at_start false (fun () ->
+      Xapi_host.sync_gpu_partitioning ~__context
+  ) ;
+  Alcotest.(check bool)
+    "no card is requested" false
+    (Atomic.exchange Xapi_host.every_card_requested false)
+
+(* Planted fault: the start's switch also turns off the pool's switch-on, which
+   is a request that an administrator makes *)
+let the_pools_switch_on_requests_every_card_with_the_rebuild_off () =
+  let __context = make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  Atomic.set Xapi_host.every_card_requested false ;
+  let (_ : string) =
+    with_rebuild_at_start false (fun () ->
+        nvidia_host_reason ~__context (fun () ->
+            Xapi_host.apply_gpu_partitioning ~__context ~host
+        )
+    )
+  in
+  Alcotest.(check bool)
+    "every card is requested" true
+    (Atomic.exchange Xapi_host.every_card_requested false)
+
 (* Planted fault: [apply_gpu_partitioning] asks for an evaluation without the
    request for every card *)
 let the_pools_switch_on_requests_every_card () =
@@ -2051,6 +2087,12 @@ let owed_request_tests =
       , a_second_request_for_every_card_requests_every_card_again
       )
     ; ("xapi's start requests every card", xapis_start_requests_every_card)
+    ; ( "xapi's start with the rebuild off requests no card"
+      , xapis_start_with_the_rebuild_off_requests_no_card
+      )
+    ; ( "the pool's switch-on requests every card with the rebuild off"
+      , the_pools_switch_on_requests_every_card_with_the_rebuild_off
+      )
     ; ( "the pool's switch-on requests every card"
       , the_pools_switch_on_requests_every_card
       )

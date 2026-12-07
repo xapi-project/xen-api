@@ -965,6 +965,12 @@ let string_of_gpu_partitioning_write_scope = function
    Past it the call fails as busy, and that run still applies the change *)
 let gpu_partitioning_apply_timeout = ref Mtime.Span.(2 * min)
 
+(* Whether xapi's start makes every GPU of the host owe a run of its stored
+   request, which makes again the partitions that a reboot lost. Off, the start
+   runs only a request that is owed already, and a GPU's kept partitions wait
+   for a scan, the GPU's setter or the pool's switch *)
+let gpu_partition_rebuild_at_start = ref true
+
 let igd_passthru_vendor_whitelist = ref []
 
 let gvt_g_whitelist = ref "/etc/gvt-g-whitelist"
@@ -1557,6 +1563,12 @@ let other_options =
       )
     , "which VMs refuse a write to one GPU's partitions: 'targeted' (a VM that \
        uses what it changes) or 'whole-card' (any VM that runs on the GPU)"
+    )
+  ; ( "gpu_partition_rebuild_at_start"
+    , Arg.Bool (fun b -> gpu_partition_rebuild_at_start := b)
+    , (fun () -> string_of_bool !gpu_partition_rebuild_at_start)
+    , "whether xapi's start runs every GPU's stored partitioning request, \
+       which makes again the GPU partitions that a reboot lost (default: true)"
     )
   ; ( "nowatchdog"
     , Arg.Set nowatchdog
