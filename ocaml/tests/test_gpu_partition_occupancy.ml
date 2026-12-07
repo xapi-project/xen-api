@@ -379,6 +379,53 @@ let test_free_slots_and_the_chooser_agree () =
   in
   agree "the only row bound to another type" taken
 
+(* Fault: the vGPU a partition is being chosen for is counted as a holder with
+   no partition, so it takes the GPU's only free partition from itself; or its
+   resident binding is left out with the reservation, so a vGPU moving within
+   one GPU is offered the partition it still runs on *)
+let test_the_vgpu_being_placed_is_left_out_once () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let r = request ~__context t in
+  let offered ~pgpu ?placing () =
+    O.instances ~__context ~pgpu ?placing r |> occupancy ~__context
+  in
+  (* A start: the card holds the vGPU as scheduled, with no partition yet *)
+  let pgpu = card ~__context () in
+  let _ = row ~__context ~pgpu 0L in
+  let starting =
+    Test_common.make_vgpu ~__context ~_type:t ~scheduled_to_be_resident_on:pgpu
+      ()
+  in
+  Alcotest.(check (list string))
+    "without placing, its reservation takes the only partition" ["0:1"]
+    (offered ~pgpu ()) ;
+  Alcotest.(check (list string))
+    "placing it, the partition is free for it" ["0:0"]
+    (offered ~pgpu ~placing:starting ()) ;
+  Alcotest.(check bool)
+    "and the geometry has room for it" true
+    (C.free_slots (O.geometry ~__context ~pgpu ~placing:starting r) r = Some 1) ;
+  (* Another vGPU's reservation still counts when one is being placed *)
+  let other =
+    Test_common.make_vgpu ~__context ~_type:t ~scheduled_to_be_resident_on:pgpu
+      ()
+  in
+  Alcotest.(check (list string))
+    "another vGPU's reservation is still counted" ["0:1"]
+    (offered ~pgpu ~placing:other ()) ;
+  (* A move within one GPU: resident on row 0, scheduled to the same card *)
+  let pgpu = card ~__context () in
+  let a = row ~__context ~pgpu 0L in
+  let _ = row ~__context ~pgpu 1L in
+  let moving =
+    Test_common.make_vgpu ~__context ~_type:t ~resident_on:pgpu
+      ~resident_on_partition:a ~scheduled_to_be_resident_on:pgpu ()
+  in
+  Alcotest.(check (list string))
+    "a moving vGPU keeps its resident partition" ["0:1"; "1:0"]
+    (offered ~pgpu ~placing:moving ())
+
 let test =
   [
     ( "serves needs both ids known and equal"
@@ -429,5 +476,9 @@ let test =
   ; ( "free slots and the chooser agree"
     , `Quick
     , test_free_slots_and_the_chooser_agree
+    )
+  ; ( "the vGPU being placed is left out once"
+    , `Quick
+    , test_the_vgpu_being_placed_is_left_out_once
     )
   ]
