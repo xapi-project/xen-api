@@ -523,7 +523,7 @@ let destination_instance_ids ~(rpc : Rpc.call -> Rpc.response) ~session_id vm =
         __FUNCTION__ (Ref.string_of vm) ;
       Xapi_xenops.Xenopsd_metadata.Other_pool []
   | Destination_instances_unread _ as e ->
-      raise e
+      Backtrace.is_important e ; raise e
   | e ->
       raise (Destination_instances_unread (Printexc.to_string e))
 

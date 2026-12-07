@@ -1342,9 +1342,14 @@ let settle_moved_bookings ~settle ~__context ~vm =
       if pgpu <> Ref.null then (
         info
           "%s: VM %s moved before its migration failed: confirming VGPU %s on \
-           PGPU %s, partition %s"
+           PGPU %s%s"
           __FUNCTION__ (Ref.string_of vm) (Ref.string_of self)
-          (Ref.string_of pgpu) (Ref.string_of partition) ;
+          (Ref.string_of pgpu)
+          ( if partition = Ref.null then
+              ", with no partition"
+            else
+              ", partition " ^ Ref.string_of partition
+          ) ;
         try settle ~__context ~self ~pgpu
         with e ->
           warn "%s: VGPU %s of VM %s not confirmed on PGPU %s: %s" __FUNCTION__
