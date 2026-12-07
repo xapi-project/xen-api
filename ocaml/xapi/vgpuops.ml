@@ -148,25 +148,43 @@ let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = [])
   |> function
   | [] ->
       fail_creation ~refusals vm vgpu
-  | hd :: _ ->
-      if not dry_run then (
-        Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self:vgpu.vgpu_ref
-          ~value:hd ;
-        (* Lock-free form: this inherits the caller's lock context, exactly
-           as the card-level line above does. See the note on create_vgpus. *)
-        match
-          Xapi_gpu_partition.reserve_nolock ~__context ~self:vgpu.vgpu_ref
-            placement
-        with
-        | Xapi_gpu_partition.Not_placed | No_partition_needed | Reserved _ ->
-            ()
-        | No_free_partition ->
+  | hd :: _ when dry_run ->
+      (vgpu.vgpu_ref, hd) :: pre_allocate_list
+  | candidates ->
+      (* The PGPU is chosen before the partition, so a PGPU on which the
+         placement policy finds none gives way to the next one, in the same
+         order. Admission counts partitions with the policy's own reader, so
+         this is not expected to happen. *)
+      let rec book = function
+        | [] ->
             (* Refused before anything is released: a VGPU being moved still
                holds its source partition, and the caller's clear_reservations
-               drops the card-level reservation made above. *)
+               drops the card-level reservation made below. *)
             fail_creation vm vgpu
-      ) ;
-      (vgpu.vgpu_ref, hd) :: pre_allocate_list
+        | pgpu :: rest -> (
+            Db.VGPU.set_scheduled_to_be_resident_on ~__context
+              ~self:vgpu.vgpu_ref ~value:pgpu ;
+            (* Lock-free form: this inherits the caller's lock context,
+               exactly as the card-level line above does. See the note on
+               create_vgpus. *)
+            match
+              Xapi_gpu_partition.reserve_nolock ~__context ~self:vgpu.vgpu_ref
+                placement
+            with
+            | Xapi_gpu_partition.Not_placed | No_partition_needed | Reserved _
+              ->
+                (vgpu.vgpu_ref, pgpu) :: pre_allocate_list
+            | No_free_partition ->
+                debug
+                  "VM %s: VGPU %s: no partition booked on PGPU %s; %d PGPUs \
+                   left"
+                  (Ref.string_of vm)
+                  (Ref.string_of vgpu.vgpu_ref)
+                  (Ref.string_of pgpu) (List.length rest) ;
+                book rest
+          )
+      in
+      book candidates
 
 (* Take a PCI device and assign it to the VM *)
 let add_pcis_to_vm ~__context _host vm vgpu pci =

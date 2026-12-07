@@ -24,6 +24,8 @@ module C = Gpu.Gpu_capacity
 module P = Xapi_gpu_partition
 module T = Test_common
 
+let ref_t () = Alcotest.testable (Fmt.of_to_string Ref.string_of) ( = )
+
 let p1 = 47L
 
 let p2 = 35L
@@ -299,6 +301,109 @@ let test_choose_by_policy_is_the_choice () =
     "a partition: that one" true
     (Placement.choose_by_policy ~__context ~self = Some partition)
 
+(* -- the policy where VMs are placed ----------------------------------------
+
+   Through Vgpuops and the forwarder, as VM.start, the migrations and the
+   receive of a VM from another pool book. The GPUs are mxgpu, which reserves
+   an SR-IOV function without an RPC; the partition-backed type is counted as
+   for any vendor. *)
+
+module Placed = struct
+  module F = Api_server_common.Forwarder
+
+  (* A divided GPU with [rows] free partitions of profile [p1] and as many
+     free functions *)
+  let gpu ~__context ~host ~group ~vgpu_type ?(bus = 0x0b) rows =
+    let pf =
+      T.make_pci ~__context ~host
+        ~pci_id:(Printf.sprintf "0000:%02x:00.0" bus)
+        ()
+    in
+    for f = 1 to max 1 (List.length rows) do
+      ignore
+        ( T.make_pci ~__context ~host ~physical_function:pf
+            ~pci_id:(Printf.sprintf "0000:%02x:00.%d" bus f)
+            ()
+          : API.ref_PCI
+          )
+    done ;
+    let pgpu =
+      T.make_pgpu ~__context ~host ~pCI:pf ~gPU_group:group ~size:8L
+        ~supported_VGPU_types:[vgpu_type] ~enabled_VGPU_types:[vgpu_type]
+        ~supported_VGPU_max_capacities:[(vgpu_type, 8L)]
+        ~partition_mode:`enabled ()
+    in
+    (pgpu, List.map (fun slot -> row ~__context ~pgpu slot) rows)
+
+  let setup () =
+    let __context = T.make_test_database () in
+    let group = T.make_gpu_group ~__context () in
+    let vgpu_type =
+      T.make_vgpu_type ~__context ~implementation:`mxgpu ~size:1L
+        ~partition_slices:1L ~partition_max_vgpus:1L ~partition_profile_id:p1 ()
+    in
+    let host = T.make_host ~__context ~name_label:"dest" () in
+    (__context, group, vgpu_type, host)
+
+  let vm_with_vgpu ~__context ~group ~vgpu_type ?resident_on
+      ?resident_on_partition () =
+    let vm = T.make_vm ~__context () in
+    let vgpu =
+      T.make_vgpu ~__context ~vM:vm ~gPU_group:group ~_type:vgpu_type
+        ?resident_on ?resident_on_partition ()
+    in
+    (vm, vgpu)
+
+  let booked ~__context vgpu =
+    Db.VGPU.get_scheduled_to_be_resident_on_partition ~__context ~self:vgpu
+
+  let refused_code f =
+    try f () ; None with Api_errors.Server_error (code, _) -> Some code
+
+  (* Fault: the PGPU is chosen before the policy and a policy that finds
+     nothing on it refuses the VM although a later PGPU has a partition *)
+  let test_the_next_gpu_when_the_policy_finds_none () =
+    let __context, group, vgpu_type, host = setup () in
+    (* depth first: the fuller GPU, [a], is tried first *)
+    let a, _ = gpu ~__context ~host ~group ~vgpu_type ~bus:0x0a [0L] in
+    let b, b_rows = gpu ~__context ~host ~group ~vgpu_type ~bus:0x0b [0L; 1L] in
+    let asked = ref [] in
+    let policy =
+      P.Placed_by
+        (fun ~__context ~self ->
+          let pgpu = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
+          asked := pgpu :: !asked ;
+          if pgpu = b then
+            Some (List.hd b_rows)
+          else
+            None
+        )
+    in
+    let vm, vgpu = vm_with_vgpu ~__context ~group ~vgpu_type () in
+    Vgpuops.create_vgpus ~placement:policy ~__context host
+      (vm, Db.VM.get_record ~__context ~self:vm)
+      true ;
+    Alcotest.(check (list (ref_t ())))
+      "the policy is asked on each GPU in turn" [a; b] (List.rev !asked) ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "booked on the second GPU"
+      (b, List.hd b_rows)
+      ( Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self:vgpu
+      , booked ~__context vgpu
+      ) ;
+    (* and with no GPU left, the VM is refused *)
+    let vm, _ = vm_with_vgpu ~__context ~group ~vgpu_type () in
+    Alcotest.(check (option string))
+      "no GPU with a partition: refused" (Some Api_errors.vm_requires_vgpu)
+      (refused_code (fun () ->
+           Vgpuops.create_vgpus ~placement:(P.Placed_by P.choose_none)
+             ~__context host
+             (vm, Db.VM.get_record ~__context ~self:vm)
+             true
+       )
+      )
+end
+
 let test =
   [
     ( "a start takes the only free partition"
@@ -339,5 +444,9 @@ let test =
   ; ( "choose_by_policy is the choice"
     , `Quick
     , test_choose_by_policy_is_the_choice
+    )
+  ; ( "placed: the next GPU when the policy finds none"
+    , `Quick
+    , Placed.test_the_next_gpu_when_the_policy_finds_none
     )
   ]
