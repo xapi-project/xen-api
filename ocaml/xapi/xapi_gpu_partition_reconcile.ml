@@ -185,6 +185,119 @@ let restorable ~rows read =
   let blocked, free = List.partition held_by_a_live_partition kept_rows in
   (List.map kept_of free, blocked)
 
+type unfit =
+  | Place_taken of Geometry.gpu_instance
+  | Overlaps of string
+  | Profile_not_offered
+  | Placement_not_offered
+  | Over_instance_count of int
+
+type unsatisfiable = (kept * unfit) list
+
+(* The catalogue's profile that the row names, by its stored profile id and
+   its name: an id that the driver now gives another profile is not the
+   row's profile *)
+let offered_profile catalogue ((_, r) : row) id =
+  List.find_opt
+    (fun (p : Geometry.profile) ->
+      Int.equal p.profile_id id
+      && String.equal p.name r.Db_actions.gPU_partition_profile
+    )
+    catalogue
+
+(* The catalogue's reason why the row, of profile [id], does not fit, given
+   the read's partitions and the kept rows before it. A profile that lists no
+   placement, or no instance count, does not judge them *)
+let catalogue_unfit ~present ~earlier catalogue row id =
+  match offered_profile catalogue row id with
+  | None ->
+      Some Profile_not_offered
+  | Some profile ->
+      let start = (placement_of row).start in
+      let starts_there (p : Geometry.placement) = Int.equal p.start start in
+      let of_profile ids = List.length (List.filter (Int.equal id) ids) in
+      let held =
+        of_profile
+          (List.map (fun (gi : Geometry.gpu_instance) -> gi.profile_id) present)
+        + of_profile
+            (List.filter_map (fun before -> (kept_of before).profile_id) earlier)
+      in
+      let placed_elsewhere =
+        match profile.placements with
+        | [] ->
+            false
+        | _ :: _ as placements ->
+            not (List.exists starts_there placements)
+      in
+      if placed_elsewhere then
+        Some Placement_not_offered
+      else if profile.instance_count >= 1 && held >= profile.instance_count then
+        Some (Over_instance_count profile.instance_count)
+      else
+        None
+
+(* The first reason why the row does not fit, in this order: the read's
+   partitions, the kept rows before it, then the catalogue *)
+let unfit_of ~present ~earlier ~catalogue row =
+  let place = placement_of row in
+  let in_its_way placement = overlap place placement in
+  match
+    List.find_opt
+      (fun (gi : Geometry.gpu_instance) -> in_its_way gi.placement)
+      present
+  with
+  | Some gi ->
+      Some (Place_taken gi)
+  | None -> (
+    match
+      List.find_opt (fun before -> in_its_way (placement_of before)) earlier
+    with
+    | Some (_, r) ->
+        Some (Overlaps r.Db_actions.gPU_partition_uuid)
+    | None -> (
+      match (catalogue, (kept_of row).profile_id) with
+      | Some catalogue, Some id ->
+          catalogue_unfit ~present ~earlier catalogue row id
+      | None, _ | Some _, None ->
+          None
+    )
+  )
+
+let fit ~rows ~catalogue read =
+  let present =
+    match read with
+    | Gpu_partition_probe.Partitions {gpu_instances; _} ->
+        gpu_instances
+    | None_carved _ | Not_applicable | Unreadable _ ->
+        []
+  in
+  let candidates =
+    List.filter
+      (fun row -> not (being_destroyed row))
+      (plan_manual ~rows read).unseen
+  in
+  let _, unfit =
+    List.fold_left
+      (fun (earlier, unfit) row ->
+        let unfit =
+          match
+            unfit_of ~present ~earlier:(List.rev earlier) ~catalogue row
+          with
+          | Some why ->
+              (kept_of row, why) :: unfit
+          | None ->
+              unfit
+        in
+        (row :: earlier, unfit)
+      )
+      ([], []) candidates
+  in
+  match List.rev unfit with
+  | [] ->
+      Ok (List.map kept_of candidates)
+  | _ :: _ as unfit ->
+      Error unfit
+
 (* The profile id that a read gives a vGPU type, when it is usable: a read
    that gives none, or a negative one, never overwrites a stored id *)
 let type_profile_id (tp : Geometry.type_profile) =
@@ -314,6 +427,27 @@ let apply_manual ~new_rows ~__context ~self read =
       (names string_of_row shown_again)
       (names string_of_renumbered renumbered)
       (names string_of_identified identified)
+
+let string_of_unfit = function
+  | Place_taken gi ->
+      "the partition " ^ string_of_instance gi ^ " holds its place"
+  | Overlaps uuid ->
+      "the kept row " ^ uuid ^ " holds its place"
+  | Profile_not_offered ->
+      "the GPU offers no profile of its profile id and name"
+  | Placement_not_offered ->
+      "its profile cannot start there"
+  | Over_instance_count count ->
+      Printf.sprintf "the GPU holds at most %d partitions of its profile" count
+
+let string_of_unsatisfiable unsatisfiable =
+  String.concat "; "
+    (List.map
+       (fun ({uuid; start; _}, why) ->
+         Printf.sprintf "%s at %d: %s" uuid start (string_of_unfit why)
+       )
+       unsatisfiable
+    )
 
 let restore ~__context ~self read =
   let rows = rows_of ~__context ~self in

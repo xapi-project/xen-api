@@ -100,6 +100,49 @@ val apply_manual :
     placement start *)
 type kept = {uuid: string; profile_id: int option; start: int}
 
+(** Why a kept row cannot be made again on the GPU as the read shows it *)
+type unfit =
+  | Place_taken of Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+      (** a partition of the read overlaps the row's stored placement *)
+  | Overlaps of string
+      (** the kept row of this uuid, before it, overlaps its placement *)
+  | Profile_not_offered
+      (** the catalogue has no profile of the row's profile id and name *)
+  | Placement_not_offered
+      (** the row's profile cannot start at the row's placement start *)
+  | Over_instance_count of int
+      (** the GPU holds at most this many partitions of the row's profile, and
+          the read's partitions and the kept rows before it reach it *)
+
+(** The kept rows that cannot be made again, each with its first reason, in
+    the order of [fit]'s rows; never empty *)
+type unsatisfiable = (kept * unfit) list
+
+val fit :
+     rows:row list
+  -> catalogue:
+       Gpumon_interface.Partition_helper.V1_0.Geometry.profile list option
+  -> Gpu_partition_probe.t
+  -> (kept list, unsatisfiable) result
+(** The rows to make again: those that [plan_manual] does not see in the read
+    and that are not being destroyed, in [plan_manual]'s order, when every one
+    of them fits; otherwise each that does not, and why. There is no answer
+    that makes only some of them: a GPU rebuilt in part shows room that the
+    rows' VMs then cannot have.
+
+    A row fits when no partition of the read and no kept row before it
+    overlaps its placement, and, with a [catalogue], when the catalogue holds
+    a profile of the row's profile id and name, that profile may start at the
+    row's placement start, and the read's partitions of the profile and the
+    kept rows of it before the row are fewer than its instance count. A row
+    that stores no profile id, a profile that lists no placement, or an
+    instance count below 1, is not judged by the catalogue: the helper's
+    create, which makes all or nothing, is then the check. Pure: the same rows
+    and read give the same answer *)
+
+val string_of_unsatisfiable : unsatisfiable -> string
+(** The rows that cannot be made again, by uuid and placement start, and why *)
+
 val restorable : rows:row list -> Gpu_partition_probe.t -> kept list * row list
 (** The rows that [plan_manual] does not see in the read, that are not being
     destroyed, and whose stored placement overlaps no partition of the read,

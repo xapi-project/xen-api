@@ -451,6 +451,120 @@ let restores name ~rows ?(kept = []) ?(blocked = []) read =
     "the rows left out, as a partition holds their place" blocked
     (List.map row_key left_out)
 
+(* A profile of a catalogue: its id, name, instance count, and placements of
+   one size *)
+let profile ~id ~count ~size name starts : Geometry.profile =
+  {
+    profile_id= id
+  ; name
+  ; name_status= None
+  ; instance_count= count
+  ; remaining= Null
+  ; placements= List.map (fun start -> {Geometry.start; size}) starts
+  ; signature= Null
+  }
+
+(* The two reference cards' catalogues, as the helper read them: the
+   Blackwell card in placement units of 3, the A30 in units of 1 *)
+let blackwell =
+  [
+    profile ~id:47 ~count:4 ~size:3 "MIG 1g.24gb+gfx" [0; 3; 6; 9]
+  ; profile ~id:21 ~count:1 ~size:3 "MIG 1g.24gb+me" [0; 3; 6; 9]
+  ; profile ~id:35 ~count:2 ~size:6 "MIG 2g.48gb+gfx" [0; 6]
+  ; profile ~id:32 ~count:1 ~size:12 "MIG 4g.96gb+gfx" [0]
+  ]
+
+let a30 =
+  [
+    profile ~id:14 ~count:4 ~size:1 "MIG 1g.6gb" [0; 1; 2; 3]
+  ; profile ~id:21 ~count:1 ~size:1 "MIG 1g.6gb+me" [0; 1; 2; 3]
+  ; profile ~id:5 ~count:2 ~size:2 "MIG 2g.12gb" [0; 2]
+  ; profile ~id:6 ~count:1 ~size:2 "MIG 2g.12gb+me" [0; 2]
+  ; profile ~id:0 ~count:1 ~size:4 "MIG 4g.24gb" [0]
+  ]
+
+(* The size of a profile's placements, which are all of one size *)
+let size_of (p : Geometry.profile) =
+  match p.placements with {size; _} :: _ -> size | [] -> 1
+
+(* A row of a reference card's profile, with a uuid that names its start *)
+let card_row (p : Geometry.profile) start : R.row =
+  let ref, r =
+    row ~profile:p.name ~size:(size_of p)
+      ~profile_id:(Int64.of_int p.profile_id)
+      start
+  in
+  (ref, {r with Db_actions.gPU_partition_uuid= Printf.sprintf "row-%d" start})
+
+let find_profile catalogue name =
+  List.find (fun (p : Geometry.profile) -> String.equal p.name name) catalogue
+
+(* A partition of a reference card's profile *)
+let card_instance ?(gi_id = 1) (p : Geometry.profile) start =
+  instance ~gi_id ~profile_id:p.profile_id ~profile_name:p.name
+    ~size:(size_of p) start
+
+let string_of_unfit = function
+  | R.Place_taken gi ->
+      Printf.sprintf "place taken by %s" (R.string_of_instance gi)
+  | R.Overlaps uuid ->
+      "overlaps " ^ uuid
+  | R.Profile_not_offered ->
+      "profile not offered"
+  | R.Placement_not_offered ->
+      "placement not offered"
+  | R.Over_instance_count count ->
+      Printf.sprintf "over the instance count %d" count
+
+(* The answer of [fit], as the rows to make again by (start, profile id), or
+   the rows that cannot be, by start, and why *)
+let fit_answer = function
+  | Ok kept ->
+      Ok (List.map (fun {R.start; profile_id; _} -> (start, profile_id)) kept)
+  | Error unsatisfiable ->
+      Error
+        (List.map
+           (fun ({R.start; _}, why) -> (start, string_of_unfit why))
+           unsatisfiable
+        )
+
+let fit_testable =
+  Alcotest.(result (list (pair int (option int))) (list (pair int string)))
+
+let fits name ~rows ?catalogue ?(kept = []) read =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.check fit_testable "the rows to make again, by start and profile id"
+    (Ok kept)
+    (fit_answer (R.fit ~rows ~catalogue read))
+
+let refuses name ~rows ?catalogue read ~unfit =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.check fit_testable "the rows that cannot be made again, and why"
+    (Error unfit)
+    (fit_answer (R.fit ~rows ~catalogue read))
+
+(* The same rows and read answer the same, so a pass that finds the card as it
+   should be finds it so again *)
+let fit_twice_is_the_same () =
+  let rows = [card_row (find_profile blackwell "MIG 1g.24gb+gfx") 0] in
+  let read =
+    divided [card_instance (find_profile blackwell "MIG 1g.24gb+gfx") 0]
+  in
+  let once () = fit_answer (R.fit ~rows ~catalogue:(Some blackwell) read) in
+  Alcotest.check
+    Alcotest.(pair fit_testable fit_testable)
+    "two answers" (Ok [], Ok [])
+    (once (), once ())
+
+(* A card that is as the kept rows want it needs nothing, on both reference
+   cards with the same code *)
+let fixed_point name catalogue ~profile starts =
+  let p = find_profile catalogue profile in
+  fits name
+    ~rows:(List.map (card_row p) starts)
+    ~catalogue
+    (divided (List.mapi (fun i start -> card_instance ~gi_id:i p start) starts))
+
 let destroying ((self, r) : R.row) : R.row =
   (self, {r with Db_actions.gPU_partition_state= `destroying})
 
@@ -494,6 +608,111 @@ let restoring =
       (divided [instance ~gi_id:7 0])
       ~shown:[("MIG 1g.24gb", 0)]
       ~renumbered:[(("MIG 1g.24gb", 0), 7L)]
+  ]
+
+let bw = find_profile blackwell
+
+let a = find_profile a30
+
+let mig_off = None_carved {mode= Disabled}
+
+let fitting =
+  [
+    fixed_point "a Blackwell card with its kept rows shown needs nothing"
+      blackwell ~profile:"MIG 1g.24gb+gfx" [0; 3; 6; 9]
+  ; fixed_point "an A30 card with its kept rows shown needs nothing" a30
+      ~profile:"MIG 1g.6gb" [0; 1; 2; 3]
+  ; Alcotest.test_case "the same rows and read fit the same, twice" `Quick
+      fit_twice_is_the_same
+  ; fits "a Blackwell card after a reboot makes its four kept rows again"
+      ~rows:(List.map (card_row (bw "MIG 1g.24gb+gfx")) [0; 3; 6; 9])
+      ~catalogue:blackwell mig_off
+      ~kept:[(0, Some 47); (3, Some 47); (6, Some 47); (9, Some 47)]
+    (* Planted fault: checking placements by first fit, not by the stored
+       starts, would refuse this layout, as a 1g at 0 and at 2 leave no place
+       for the 2g *)
+  ; fits "an A30 after a reboot makes a 2g at 0 and two 1g at 2 and 3 again"
+      ~rows:
+        [
+          card_row (a "MIG 2g.12gb") 0
+        ; card_row (a "MIG 1g.6gb") 2
+        ; card_row (a "MIG 1g.6gb") 3
+        ]
+      ~catalogue:a30 mig_off
+      ~kept:[(0, Some 5); (2, Some 14); (3, Some 14)]
+    (* Planted fault: dropping the instance count check lets both rows
+       through, and the helper's create then refuses after the mode step *)
+  ; refuses "two Blackwell rows of a profile that the card holds once"
+      ~rows:[card_row (bw "MIG 1g.24gb+me") 0; card_row (bw "MIG 1g.24gb+me") 3]
+      ~catalogue:blackwell mig_off
+      ~unfit:[(3, "over the instance count 1")]
+  ; refuses "two A30 rows of a profile that the card holds once"
+      ~rows:[card_row (a "MIG 1g.6gb+me") 0; card_row (a "MIG 1g.6gb+me") 1]
+      ~catalogue:a30 mig_off
+      ~unfit:[(1, "over the instance count 1")]
+  ; refuses "a kept row counts with the card's partitions of its profile"
+      ~rows:[card_row (bw "MIG 1g.24gb+me") 3]
+      ~catalogue:blackwell
+      (divided [card_instance ~gi_id:4 (bw "MIG 1g.24gb+me") 0])
+      ~unfit:[(3, "over the instance count 1")]
+  ; refuses "an A30 row at a start its profile does not offer"
+      ~rows:[card_row (a "MIG 2g.12gb") 1]
+      ~catalogue:a30 mig_off
+      ~unfit:[(1, "placement not offered")]
+  ; refuses "a Blackwell row at a start its profile does not offer"
+      ~rows:[card_row (bw "MIG 1g.24gb+gfx") 1]
+      ~catalogue:blackwell mig_off
+      ~unfit:[(1, "placement not offered")]
+    (* Planted fault: looking the profile up by id alone makes the row with the
+       driver's new profile under the old name *)
+  ; refuses "a row whose profile the driver now names otherwise"
+      ~rows:[row ~profile:"MIG 1g.24gb" ~size:3 ~profile_id:47L 0]
+      ~catalogue:blackwell mig_off
+      ~unfit:[(0, "profile not offered")]
+  ; refuses "a row whose profile id the catalogue does not hold"
+      ~rows:[row ~profile:"MIG 1g.24gb+gfx" ~size:3 ~profile_id:99L 0]
+      ~catalogue:blackwell mig_off
+      ~unfit:[(0, "profile not offered")]
+  ; refuses "two kept rows that overlap"
+      ~rows:
+        [card_row (bw "MIG 2g.48gb+gfx") 0; card_row (bw "MIG 1g.24gb+gfx") 3]
+      ~catalogue:blackwell mig_off
+      ~unfit:[(3, "overlaps row-0")]
+  ; refuses "every row that does not fit is named, each with its first reason"
+      ~rows:
+        [
+          card_row (a "MIG 1g.6gb") 0
+        ; card_row (a "MIG 2g.12gb") 1
+        ; card_row (a "MIG 1g.6gb+me") 3
+        ]
+      ~catalogue:a30
+      (divided [instance ~gi_id:2 ~profile_id:14 ~profile_name:"MIG 1g.6gb" 3])
+      ~unfit:
+        [
+          (1, "placement not offered")
+        ; (3, {|place taken by "MIG 1g.6gb" at 3:1|})
+        ]
+  ; fits "a row that stores no profile id is not judged by the catalogue"
+      ~rows:[row ~profile:"MIG 1g.24gb+gfx" ~size:3 ~profile_id:(-1L) 1]
+      ~catalogue:blackwell mig_off
+      ~kept:[(1, None)]
+  ; fits "a profile that lists no placement and no count does not judge them"
+      ~rows:
+        [card_row (bw "MIG 1g.24gb+gfx") 1; card_row (bw "MIG 1g.24gb+gfx") 4]
+      ~catalogue:
+        [
+          {
+            (bw "MIG 1g.24gb+gfx") with
+            Geometry.placements= []
+          ; instance_count= 0
+          }
+        ]
+      mig_off
+      ~kept:[(1, Some 47); (4, Some 47)]
+  ; fits "without a catalogue only the places judge the rows"
+      ~rows:[card_row (a "MIG 1g.6gb+me") 0; card_row (a "MIG 1g.6gb+me") 1]
+      mig_off
+      ~kept:[(0, Some 21); (1, Some 21)]
   ]
 
 (* The vGPU types' profile ids: a type row in the database, as the type scan
@@ -661,4 +880,4 @@ let applying =
         a_type_without_a_type_id_is_left_alone
     ]
 
-let test = planning @ restoring @ applying
+let test = planning @ restoring @ fitting @ applying
