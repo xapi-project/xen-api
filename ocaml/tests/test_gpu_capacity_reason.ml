@@ -132,9 +132,128 @@ let test_the_api_call_is_the_logged_count () =
   Alcotest.(check int64) "one partition" 1L (api t pgpu) ;
   Alcotest.(check int64) "a GPU that is gone" 0L (api t (Ref.make ()))
 
+(*--- why a divided GPU has no free partition ---*)
+
+let request ?(weight = 1) vgpu_type : Xapi_gpu_partition_occupancy.request =
+  {profile; vgpu_type; weight}
+
+let instance ?(profile = profile) occupancy :
+    Xapi_gpu_partition_occupancy.instance =
+  {profile; occupancy}
+
+let ours : API.ref_VGPU_type = Ref.make ()
+
+let theirs : API.ref_VGPU_type = Ref.make ()
+
+let none_of_profile =
+  "no free partition: the GPU has no partition of profile 47"
+
+let taken ~of_ ~other ~full =
+  Printf.sprintf
+    "no free partition: the GPU's %d partitions of profile 47 are all taken \
+     (held by another type: %d, full: %d)"
+    of_ other full
+
+(* Fault: "none exists" and "all are taken" are told the same way, or a
+   partition of another profile is counted as one of ours *)
+let test_no_free_partition_names_the_cause () =
+  let open Gpu.Gpu_capacity in
+  let check msg expected req instances =
+    Alcotest.(check string) msg expected (H.no_free_partition req instances)
+  in
+  check "no partition at all" none_of_profile (request ours) [] ;
+  check "only another profile" none_of_profile (request ours)
+    [instance ~profile:35L Empty] ;
+  check "held by another type"
+    (taken ~of_:1 ~other:1 ~full:0)
+    (request ours)
+    [instance (Bound {vgpu_type= theirs; occupants= 1})] ;
+  check "full of the type"
+    (taken ~of_:1 ~other:0 ~full:1)
+    (request ~weight:2 ours)
+    [instance (Bound {vgpu_type= ours; occupants= 2})] ;
+  check "both, and another profile left out"
+    (taken ~of_:2 ~other:1 ~full:1)
+    (request ours)
+    [
+      instance (Bound {vgpu_type= theirs; occupants= 1})
+    ; instance ~profile:35L Empty
+    ; instance (Bound {vgpu_type= ours; occupants= 1})
+    ]
+
+let room ~__context pgpu vgpu_type =
+  match H.partition_room ~__context ~self:pgpu ~vgpu_type ~pre_allocated:[] with
+  | Ok n ->
+      Printf.sprintf "Ok %Ld" n
+  | Error why ->
+      why
+
+(* The reason is the one admission gives, read from the GPU's partitions.
+   Fault: the cause is worked out from something other than the partitions
+   that admission counts *)
+let test_a_divided_gpu_says_why_it_has_no_room () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let other = partition_type ~__context () in
+  let check msg expected pgpu =
+    Alcotest.(check string) msg expected (room ~__context pgpu t)
+  in
+  let pgpu = card ~__context [t; other] in
+  check "no partition" none_of_profile pgpu ;
+  let _ = row ~__context ~pgpu ~profile_id:35L 0L in
+  check "a partition of another profile" none_of_profile pgpu ;
+  let pgpu = card ~__context [t; other] in
+  let partition = row ~__context ~pgpu 0L in
+  let _ = resident ~__context ~pgpu ~partition other in
+  check "held by another type" (taken ~of_:1 ~other:1 ~full:0) pgpu ;
+  let partition = row ~__context ~pgpu 1L in
+  let _ = resident ~__context ~pgpu ~partition t in
+  check "and one full" (taken ~of_:2 ~other:1 ~full:1) pgpu ;
+  let _ = row ~__context ~pgpu 2L in
+  check "a free one" "Ok 1" pgpu
+
+(* The other reasons are kept apart from "no free partition". Fault: every
+   zero is said to be a missing partition *)
+let test_the_other_reasons_are_not_a_missing_partition () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let check msg expected pgpu =
+    Alcotest.(check string) msg expected (room ~__context pgpu t)
+  in
+  check "undivided" "the GPU is not divided (partition mode disabled)"
+    (card ~__context ~mode:`disabled [t]) ;
+  let maybe = card ~__context ~mode:`possibly_enabled [t] in
+  let _ = row ~__context ~pgpu:maybe 0L in
+  let why = room ~__context maybe t in
+  if not (contains ~sub:"cannot be counted" why) then
+    Alcotest.failf "may be divided: %S" why ;
+  let unknown = partition_type ~__context ~profile_id:(-1L) () in
+  let pgpu = card ~__context [unknown] in
+  let _ = row ~__context ~pgpu 0L in
+  match
+    H.partition_room ~__context ~self:pgpu ~vgpu_type:unknown ~pre_allocated:[]
+  with
+  | Ok n ->
+      Alcotest.failf "a type of unknown profile is given %Ld" n
+  | Error why ->
+      if contains ~sub:"no free partition" why then
+        Alcotest.failf "a type of unknown profile: %S" why
+
 let test =
   [
-    ("a full GPU logs why", `Quick, test_a_full_gpu_logs_why)
+    ( "no free partition names the cause"
+    , `Quick
+    , test_no_free_partition_names_the_cause
+    )
+  ; ( "a divided GPU says why it has no room"
+    , `Quick
+    , test_a_divided_gpu_says_why_it_has_no_room
+    )
+  ; ( "the other reasons are not a missing partition"
+    , `Quick
+    , test_the_other_reasons_are_not_a_missing_partition
+    )
+  ; ("a full GPU logs why", `Quick, test_a_full_gpu_logs_why)
   ; ( "a type reason is logged as itself"
     , `Quick
     , test_a_type_reason_is_logged_as_itself

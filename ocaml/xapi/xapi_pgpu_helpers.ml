@@ -163,12 +163,57 @@ let skip ~self ~vgpu_type fmt =
     )
     fmt
 
-(* The free slots of a divided GPU, counted from its partitions. The VGPUs a
-   dry run has placed on this GPU are given slots first. *)
-let partition_capacity ~__context ~self ~vgpu_type ~pre_allocated =
+(* Why a divided GPU has no free slot for the type: it has no partition of
+   the type's profile, or every one of them is taken, by vGPUs of another type
+   or by as many vGPUs of the type as a partition holds. The words "no free
+   partition" are the same as where a reservation finds none. *)
+let no_free_partition (request : Xapi_gpu_partition_occupancy.request)
+    (instances : Xapi_gpu_partition_occupancy.instance list) =
+  let open Gpu.Gpu_capacity in
+  let ours =
+    List.filter
+      (fun (i : Xapi_gpu_partition_occupancy.instance) ->
+        i.profile = request.profile
+      )
+      instances
+  in
+  let count p = List.length (List.filter p ours) in
+  let held_by_another_type =
+    count (fun i ->
+        match i.occupancy with
+        | Bound {vgpu_type; _} ->
+            vgpu_type <> request.vgpu_type
+        | Empty ->
+            false
+    )
+  in
+  let full =
+    count (fun i ->
+        match i.occupancy with
+        | Bound {vgpu_type; occupants} ->
+            vgpu_type = request.vgpu_type && occupants >= request.weight
+        | Empty ->
+            false
+    )
+  in
+  match ours with
+  | [] ->
+      Printf.sprintf
+        "no free partition: the GPU has no partition of profile %Ld"
+        request.profile
+  | _ ->
+      Printf.sprintf
+        "no free partition: the GPU's %d partitions of profile %Ld are all \
+         taken (held by another type: %d, full: %d)"
+        (List.length ours) request.profile held_by_another_type full
+
+(* The free slots of a divided GPU, counted from its partitions, or why there
+   are none. The VGPUs a dry run has placed on this GPU are given slots
+   first. *)
+let partition_room ~__context ~self ~vgpu_type ~pre_allocated =
   match Xapi_gpu_partition_occupancy.request_of ~__context ~vgpu_type with
   | Error why ->
-      skip ~self ~vgpu_type "%s" why
+      Error why
   | Ok request -> (
       let geometry =
         Xapi_gpu_partition_occupancy.geometry ~__context ~pgpu:self
@@ -176,21 +221,30 @@ let partition_capacity ~__context ~self ~vgpu_type ~pre_allocated =
       in
       match (Gpu.Gpu_capacity.free_slots geometry request, geometry) with
       | None, Gpu.Gpu_capacity.Unreadable why ->
-          skip ~self ~vgpu_type "its free partitions cannot be counted: %s" why
+          Error ("its free partitions cannot be counted: " ^ why)
       | None, _ ->
-          skip ~self ~vgpu_type "its free partitions cannot be counted"
+          Error "its free partitions cannot be counted"
       | Some 0, Gpu.Gpu_capacity.(None_carved | Not_applicable) ->
-          skip ~self ~vgpu_type "the GPU is not divided (partition mode %s)"
-            (Db.PGPU.get_partition_mode ~__context ~self
-            |> API.partition_mode_to_string
+          Error
+            (Printf.sprintf "the GPU is not divided (partition mode %s)"
+               (Db.PGPU.get_partition_mode ~__context ~self
+               |> API.partition_mode_to_string
+               )
             )
-      | Some 0, _ ->
-          skip ~self ~vgpu_type
-            "no partition of profile %Ld has a free slot for the type"
-            request.profile
+      | Some 0, Gpu.Gpu_capacity.Partitions instances ->
+          Error (no_free_partition request instances)
+      | Some 0, Gpu.Gpu_capacity.Unreadable _ ->
+          Error "its free partitions cannot be counted"
       | Some free, _ ->
           Ok (Int64.of_int free)
     )
+
+let partition_capacity ~__context ~self ~vgpu_type ~pre_allocated =
+  match partition_room ~__context ~self ~vgpu_type ~pre_allocated with
+  | Ok free ->
+      Ok free
+  | Error why ->
+      skip ~self ~vgpu_type "%s" why
 
 (* A GPU whose partition request rules out the type's kind is not a
    candidate for it, on every host where GPU partitioning is engaged: a request

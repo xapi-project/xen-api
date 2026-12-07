@@ -55,6 +55,27 @@ val get_remaining_capacity_internal :
   -> pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
   -> (int64, Vgpu_refusal.t) result
 
+val no_free_partition :
+     Xapi_gpu_partition_occupancy.request
+  -> Xapi_gpu_partition_occupancy.instance list
+  -> string
+(** [no_free_partition request instances] says why the partitions
+    [instances] of a GPU have no free slot for [request]: the GPU has no
+    partition of the request's profile, or how many of them are held by
+    another type and how many are full. It begins "no free partition". *)
+
+val partition_room :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> vgpu_type:API.ref_VGPU_type
+  -> pre_allocated:API.ref_VGPU list
+  -> (int64, string) result
+(** The free slots that the GPU [self] has for a partition-backed
+    [vgpu_type], counted from its partitions after placing the VGPUs
+    [pre_allocated] in turn, or why it has none. This is the count, and the
+    reason logged, of {!get_remaining_capacity_internal} for such a type once
+    the type's kind has been checked against the GPU's request. *)
+
 val get_remaining_capacity_logged :
      log:(string -> unit)
   -> __context:Context.t
