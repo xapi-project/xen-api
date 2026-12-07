@@ -1,0 +1,393 @@
+(*
+ * Copyright (C) Cloud Software Group
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; version 2.1 only. with the special
+ * exception on linking described in file LICENSE.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *)
+
+(* Xapi_gpu_audit: the gate, the subject read before the body, and the
+   outcome of a body that returns or raises. The spans go to the capture sink;
+   Test_gpu_audit_span checks the tracing sink.
+
+   The comment above a case names a fault that turns it red. *)
+
+module A = Xapi_gpu_audit
+
+let attr () = Alcotest.(pair string string)
+
+(* An observer labelled for the audit purpose: [enabled] and [purpose] as the
+   test says *)
+let observer ~__context ?(enabled = true) purpose =
+  ignore (Test_common.make_observer ~__context ~enabled ~purpose ())
+
+let audited ~__context = observer ~__context ["audit"]
+
+let card ~__context =
+  let pci = Test_common.make_pci ~__context ~pci_id:"0000:41:00.0" () in
+  Test_common.make_pgpu ~__context ~pCI:pci ()
+
+let partition ~__context ?(vendor_slot_id = 3L) card =
+  Test_common.make_gpu_partition ~__context ~pGPU:card ~profile:"2g"
+    ~vendor_slot_id ~placement_start:4L ~placement_size:2L ()
+
+let value_of key (record : A.For_test.record) =
+  List.assoc_opt key record.attributes
+
+let check_value msg key expected record =
+  Alcotest.(check (option string)) msg expected (value_of key record)
+
+let capture f =
+  match A.For_test.capture f with
+  | Ok value, records ->
+      (value, records)
+  | Error e, _ ->
+      Alcotest.failf "the body raised %s" (Printexc.to_string e)
+
+let one = function
+  | [record] ->
+      record
+  | records ->
+      Alcotest.failf "%d spans, expected one" (List.length records)
+
+let none msg records = Alcotest.(check int) msg 0 (List.length records)
+
+let run_body ~__context ?result subject f =
+  A.with_span ~__context A.Partition_destroy subject ?result f
+
+let empty_subject ~__context =
+  A.of_create ~__context ~card:Ref.null ~profile:"1g" ~placement_start:(-1L)
+
+(* -- the gate: the audit label ---------------------------------------- *)
+
+(* Fault: the span is recorded without asking whether any observer wants it *)
+let test_no_observer_no_span () =
+  let __context = Test_common.make_test_database () in
+  let ran, records =
+    capture (fun () ->
+        run_body ~__context (empty_subject ~__context) (fun () -> "ran")
+    )
+  in
+  Alcotest.(check string) "the body still runs" "ran" ran ;
+  none "no observer: no span" records
+
+(* Fault: the gate ignores the purpose, or counts a disabled observer *)
+let test_label_switched_off () =
+  let cases =
+    [
+      ( "labelled for performance only"
+      , fun ~__context -> observer ~__context ["performance"]
+      )
+    ; ( "labelled for audit, but disabled"
+      , fun ~__context -> observer ~__context ~enabled:false ["audit"]
+      )
+    ; ( "disabled and labelled for every purpose"
+      , fun ~__context -> observer ~__context ~enabled:false []
+      )
+    ]
+  in
+  List.iter
+    (fun (msg, make) ->
+      let __context = Test_common.make_test_database () in
+      make ~__context ;
+      Alcotest.(check bool) (msg ^ ": gate") false (A.audit_enabled ~__context) ;
+      let (), records =
+        capture (fun () -> run_body ~__context (empty_subject ~__context) ignore)
+      in
+      none (msg ^ ": no span") records
+    )
+    cases
+
+(* Fault: an empty purpose list is read as "no purpose" rather than "all" *)
+let test_label_switched_on () =
+  let cases =
+    [
+      ("labelled for audit", ["audit"])
+    ; ("labelled for every purpose", [])
+    ; ("labelled for audit and performance", ["performance"; "audit"])
+    ]
+  in
+  List.iter
+    (fun (msg, purpose) ->
+      let __context = Test_common.make_test_database () in
+      observer ~__context purpose ;
+      let (), records =
+        capture (fun () -> run_body ~__context (empty_subject ~__context) ignore)
+      in
+      let record = one records in
+      Alcotest.(check string)
+        (msg ^ ": the span's name")
+        "gpu_partition.destroy" (A.span_name record.event) ;
+      check_value (msg ^ ": the label") "xs.purpose" (Some "audit") record
+    )
+    cases
+
+(* -- the subject: read at the start ----------------------------------- *)
+
+(* The release event: the body erases the row, as a destroy does. Fault: the
+   subject is read when the span ends, and names nothing *)
+let test_subject_read_before_the_body () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let card = card ~__context in
+  let row = partition ~__context card in
+  let uuid = Db.GPU_partition.get_uuid ~__context ~self:row in
+  let card_uuid = Db.PGPU.get_uuid ~__context ~self:card in
+  let (), records =
+    capture (fun () ->
+        run_body ~__context (A.of_partition ~__context row) (fun () ->
+            Db.GPU_partition.destroy ~__context ~self:row
+        )
+    )
+  in
+  let record = one records in
+  Alcotest.(check bool) "the row is gone" false (Db.is_valid_ref __context row) ;
+  check_value "the durable identifier" "xs.gpu_partition.uuid" (Some uuid)
+    record ;
+  check_value "the identifier observed on the card"
+    "xs.gpu_partition.vendor_slot_id" (Some "3") record ;
+  check_value "the card" "xs.pgpu.uuid" (Some card_uuid) record ;
+  check_value "the card's PCI address" "xs.pgpu.pci_id" (Some "0000:41:00.0")
+    record ;
+  check_value "the profile" "xs.gpu_partition.profile" (Some "2g") record ;
+  check_value "the placement" "xs.gpu_partition.placement" (Some "4:2") record ;
+  check_value "the state before" "xs.gpu_partition.state" (Some "present")
+    record ;
+  (* the same subject, read after the release, is what the wrapper prevents *)
+  Alcotest.(check (list (attr ())))
+    "read after the release, the subject names nothing" []
+    (A.attributes_of_subject (A.of_partition ~__context row))
+
+(* Fault: a subject that cannot be read raises, and the audit changes how the
+   call ends *)
+let test_subject_of_a_missing_row () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let result, records =
+    capture (fun () ->
+        run_body ~__context (A.of_partition ~__context Ref.null) (fun () -> 7)
+    )
+  in
+  Alcotest.(check int) "the body's result" 7 result ;
+  let record = one records in
+  check_value "no uuid" "xs.gpu_partition.uuid" None record ;
+  check_value "still labelled" "xs.purpose" (Some "audit") record
+
+(* Fault: the requested value is not recorded, or the mode is read after *)
+let test_subject_of_a_mode_change () =
+  let __context = Test_common.make_test_database () in
+  let card = card ~__context in
+  Db.PGPU.set_partition_mode ~__context ~self:card ~value:`disabled ;
+  Db.PGPU.set_partition_mode_intent ~__context ~self:card ~value:`inherited ;
+  let subject = A.of_mode_change ~__context ~card ~requested:`enabled in
+  Db.PGPU.set_partition_mode ~__context ~self:card ~value:`enabled ;
+  let get key = List.assoc_opt key (A.attributes_of_subject subject) in
+  Alcotest.(check (option string))
+    "the mode before" (Some "disabled")
+    (get "xs.pgpu.partition_mode") ;
+  Alcotest.(check (option string))
+    "the request before" (Some "inherited")
+    (get "xs.pgpu.partition_mode_intent") ;
+  Alcotest.(check (option string))
+    "the request" (Some "enabled")
+    (get "xs.pgpu.partition_mode_intent.requested") ;
+  Alcotest.(check (option string))
+    "the card's PCI address" (Some "0000:41:00.0") (get "xs.pgpu.pci_id")
+
+let test_subject_of_a_create () =
+  let __context = Test_common.make_test_database () in
+  let card = card ~__context in
+  let subject =
+    A.of_create ~__context ~card ~profile:"1g" ~placement_start:(-1L)
+  in
+  let get key = List.assoc_opt key (A.attributes_of_subject subject) in
+  Alcotest.(check (option string))
+    "the profile" (Some "1g")
+    (get "xs.gpu_partition.profile") ;
+  Alcotest.(check (option string))
+    "the requested placement" (Some "-1")
+    (get "xs.gpu_partition.placement_start") ;
+  Alcotest.(check (option string))
+    "the card"
+    (Some (Db.PGPU.get_uuid ~__context ~self:card))
+    (get "xs.pgpu.uuid")
+
+(* -- the outcome ------------------------------------------------------ *)
+
+(* Fault: only successes are recorded, or the reason is dropped, or the
+   wrapper swallows or replaces the error *)
+let test_refusal_is_recorded () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let error =
+    Api_errors.(
+      Server_error
+        (gpu_partition_request_refused, ["OpaqueRef:x"; "in_use"; "a VM runs"])
+    )
+  in
+  let ended, records =
+    A.For_test.capture (fun () ->
+        run_body ~__context (empty_subject ~__context) (fun () -> raise error)
+    )
+  in
+  ( match ended with
+  | Error e ->
+      Alcotest.(check bool) "the same error is raised" true (e = error)
+  | Ok () ->
+      Alcotest.fail "the error was swallowed"
+  ) ;
+  match (one records).outcome with
+  | Api_error (code, params) ->
+      Alcotest.(check string)
+        "the code" Api_errors.gpu_partition_request_refused code ;
+      Alcotest.(check (list string))
+        "the reason"
+        ["OpaqueRef:x"; "in_use"; "a VM runs"]
+        params
+  | Succeeded _ | Failed _ ->
+      Alcotest.fail "the refusal was not recorded as one"
+
+(* Fault: an exception that is not an API error leaves no record *)
+let test_failure_is_recorded () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let ended, records =
+    A.For_test.capture (fun () ->
+        run_body ~__context (empty_subject ~__context) (fun () ->
+            failwith "helper gone"
+        )
+    )
+  in
+  Alcotest.(check bool)
+    "the failure is raised" true
+    (ended = Error (Failure "helper gone")) ;
+  match (one records).outcome with
+  | Failed message ->
+      Alcotest.(check bool)
+        "the message" true
+        (Astring.String.is_infix ~affix:"helper gone" message)
+  | Succeeded _ | Api_error _ ->
+      Alcotest.fail "the failure was not recorded as one"
+
+(* Fault: the result's attributes are read before the body, or on failure *)
+let test_success_carries_the_result () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let read = ref 0 in
+  let result n =
+    incr read ;
+    [("xs.result", string_of_int n)]
+  in
+  let n, records =
+    capture (fun () ->
+        run_body ~__context ~result (empty_subject ~__context) (fun () -> 42)
+    )
+  in
+  Alcotest.(check int) "the body's result" 42 n ;
+  ( match (one records).outcome with
+  | Succeeded attributes ->
+      Alcotest.(check (list (attr ())))
+        "the result's attributes"
+        [("xs.result", "42")]
+        attributes
+  | Api_error _ | Failed _ ->
+      Alcotest.fail "a success recorded as a failure"
+  ) ;
+  let _ =
+    A.For_test.capture (fun () ->
+        run_body ~__context ~result (empty_subject ~__context) (fun () ->
+            failwith "no"
+        )
+    )
+  in
+  Alcotest.(check int) "the result is read once, on success only" 1 !read
+
+(* Fault: a result reader that raises turns a success into a failure *)
+let test_result_reader_cannot_fail_the_call () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let result _ = failwith "unreadable" in
+  let n, records =
+    capture (fun () ->
+        run_body ~__context ~result (empty_subject ~__context) (fun () -> 1)
+    )
+  in
+  Alcotest.(check int) "the call succeeds" 1 n ;
+  match (one records).outcome with
+  | Succeeded [] ->
+      ()
+  | Succeeded _ | Api_error _ | Failed _ ->
+      Alcotest.fail "the success was not recorded as one"
+
+let test_outcome_attributes () =
+  let check msg expected outcome =
+    Alcotest.(check (list (attr ())))
+      msg expected
+      (A.attributes_of_outcome outcome)
+  in
+  check "success"
+    [("xs.audit.outcome", "succeeded"); ("k", "v")]
+    (Succeeded [("k", "v")]) ;
+  check "API error"
+    [
+      ("xs.audit.outcome", "failed")
+    ; ("xs.audit.error.code", "CODE")
+    ; ("xs.audit.error.params", "a; b")
+    ]
+    (Api_error ("CODE", ["a"; "b"])) ;
+  check "other failure"
+    [("xs.audit.outcome", "failed"); ("xs.audit.error.message", "m")]
+    (Failed "m")
+
+(* Every attribute key is one that the tracing library accepts *)
+let test_keys_are_valid () =
+  let __context = Test_common.make_test_database () in
+  let card = card ~__context in
+  let row = partition ~__context card in
+  let subjects =
+    [
+      A.of_partition ~__context row
+    ; A.of_create ~__context ~card ~profile:"1g" ~placement_start:0L
+    ; A.of_mode_change ~__context ~card ~requested:`disabled
+    ]
+  in
+  let outcomes = [A.Succeeded []; A.Api_error ("C", ["p"]); A.Failed "f"] in
+  List.iter
+    (fun attribute ->
+      Alcotest.(check bool)
+        (Printf.sprintf "%s is a valid attribute" (fst attribute))
+        true
+        (Tracing.validate_attribute attribute)
+    )
+    (List.concat_map A.attributes_of_subject subjects
+    @ List.concat_map A.attributes_of_outcome outcomes
+    )
+
+let test =
+  [
+    ("no observer: no span", `Quick, test_no_observer_no_span)
+  ; ("audit label switched off: no span", `Quick, test_label_switched_off)
+  ; ("audit label switched on: one span", `Quick, test_label_switched_on)
+  ; ( "the subject is read before the body erases it"
+    , `Quick
+    , test_subject_read_before_the_body
+    )
+  ; ("a missing row is a subject", `Quick, test_subject_of_a_missing_row)
+  ; ("the subject of a mode change", `Quick, test_subject_of_a_mode_change)
+  ; ("the subject of a create", `Quick, test_subject_of_a_create)
+  ; ("a refusal is recorded with its reason", `Quick, test_refusal_is_recorded)
+  ; ("a failure is recorded", `Quick, test_failure_is_recorded)
+  ; ("a success carries the result", `Quick, test_success_carries_the_result)
+  ; ( "a result reader cannot fail the call"
+    , `Quick
+    , test_result_reader_cannot_fail_the_call
+    )
+  ; ("outcome attributes", `Quick, test_outcome_attributes)
+  ; ("attribute keys are valid", `Quick, test_keys_are_valid)
+  ]

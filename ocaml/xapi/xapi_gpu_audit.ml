@@ -1,0 +1,249 @@
+(*
+ * Copyright (C) Cloud Software Group
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; version 2.1 only. with the special
+ * exception on linking described in file LICENSE.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *)
+
+module D = Debug.Make (struct let name = __MODULE__ end)
+
+type event = Partition_create | Partition_destroy | Partition_mode_change
+
+let span_name = function
+  | Partition_create ->
+      "gpu_partition.create"
+  | Partition_destroy ->
+      "gpu_partition.destroy"
+  | Partition_mode_change ->
+      "pgpu.partition_mode_change"
+
+(* The attributes, read once, when the subject is built *)
+type subject = (string * string) list
+
+let attributes_of_subject subject = subject
+
+(* A span attribute's value is at most this long *)
+let max_value_length = 4095
+
+let truncate value =
+  if String.length value > max_value_length then
+    String.sub value 0 max_value_length
+  else
+    value
+
+(* One attribute, or none if it cannot be read: an audit record must never
+   change how the operation it records ends *)
+let read key f =
+  match f () with
+  | value ->
+      [(key, truncate value)]
+  | exception e ->
+      D.debug "%s: %s not read: %s" __FUNCTION__ key (Printexc.to_string e) ;
+      []
+
+let purpose_attribute = ("xs.purpose", Xapi_observer_purpose.(to_string Audit))
+
+let card_attributes ~__context card =
+  List.concat
+    [
+      read "xs.pgpu.uuid" (fun () -> Db.PGPU.get_uuid ~__context ~self:card)
+    ; read "xs.pgpu.pci_id" (fun () ->
+          Db.PCI.get_pci_id ~__context
+            ~self:(Db.PGPU.get_PCI ~__context ~self:card)
+      )
+    ]
+
+let of_partition ~__context self =
+  let module P = Db.GPU_partition in
+  let field key f = read key (fun () -> f ~__context ~self) in
+  let card = try P.get_PGPU ~__context ~self with _ -> Ref.null in
+  List.concat
+    [
+      (* the durable identifier: it still names the partition after it and
+         its card are gone *)
+      field "xs.gpu_partition.uuid" P.get_uuid
+      (* the identifier that the card and the vendor tool showed at this
+         moment: not stable across a rebuild *)
+    ; field "xs.gpu_partition.vendor_slot_id" (fun ~__context ~self ->
+          Int64.to_string (P.get_vendor_slot_id ~__context ~self)
+      )
+    ; field "xs.gpu_partition.profile" P.get_profile
+    ; field "xs.gpu_partition.placement" (fun ~__context ~self ->
+          Printf.sprintf "%Ld:%Ld"
+            (P.get_placement_start ~__context ~self)
+            (P.get_placement_size ~__context ~self)
+      )
+    ; field "xs.gpu_partition.state" (fun ~__context ~self ->
+          API.gpu_partition_state_to_string (P.get_state ~__context ~self)
+      )
+    ; card_attributes ~__context card
+    ]
+
+let of_create ~__context ~card ~profile ~placement_start =
+  List.concat
+    [
+      card_attributes ~__context card
+    ; [
+        ("xs.gpu_partition.profile", truncate profile)
+      ; ("xs.gpu_partition.placement_start", Int64.to_string placement_start)
+      ]
+    ]
+
+let of_mode_change ~__context ~card ~requested =
+  List.concat
+    [
+      card_attributes ~__context card
+    ; read "xs.pgpu.partition_mode" (fun () ->
+          API.partition_mode_to_string
+            (Db.PGPU.get_partition_mode ~__context ~self:card)
+      )
+    ; read "xs.pgpu.partition_mode_intent" (fun () ->
+          API.partition_mode_intent_to_string
+            (Db.PGPU.get_partition_mode_intent ~__context ~self:card)
+      )
+    ; [
+        ( "xs.pgpu.partition_mode_intent.requested"
+        , API.partition_mode_intent_to_string requested
+        )
+      ]
+    ]
+
+(* Who asked: the task, and the session's user. On a host, a call forwarded by
+   the coordinator often runs in a pool session, which is said, so that the
+   user is read from the coordinator's span in the same trace *)
+let caller_attributes ~__context =
+  let session () = Context.get_session_id __context in
+  List.concat
+    [
+      read "xs.xapi.task.uuid" (fun () ->
+          Db.Task.get_uuid ~__context ~self:(Context.get_task_id __context)
+      )
+    ; read "xs.xapi.session.user" (fun () ->
+          Db.Session.get_auth_user_name ~__context ~self:(session ())
+      )
+    ; read "xs.xapi.session.pool" (fun () ->
+          string_of_bool (Db.Session.get_pool ~__context ~self:(session ()))
+      )
+    ]
+
+type outcome =
+  | Succeeded of (string * string) list
+  | Api_error of string * string list
+  | Failed of string
+
+let outcome_event = "xs.audit.outcome"
+
+let attributes_of_outcome = function
+  | Succeeded attributes ->
+      ("xs.audit.outcome", "succeeded") :: attributes
+  | Api_error (code, params) ->
+      [
+        ("xs.audit.outcome", "failed")
+      ; ("xs.audit.error.code", code)
+      ; ("xs.audit.error.params", truncate (String.concat "; " params))
+      ]
+  | Failed message ->
+      [
+        ("xs.audit.outcome", "failed")
+      ; ("xs.audit.error.message", truncate message)
+      ]
+
+let outcome_of_exn = function
+  | Api_errors.Server_error (code, params) ->
+      Api_error (code, params)
+  | e ->
+      Failed (Printexc.to_string e)
+
+let audit_enabled ~__context =
+  match Db.Observer.get_all_records ~__context with
+  | records ->
+      Xapi_observer_purpose.is_enabled
+        ~observers:(Xapi_observer_purpose.observers_of_records records)
+        ~purpose:Audit
+  | exception e ->
+      D.warn "%s: the observers were not read, no audit span: %s" __FUNCTION__
+        (Printexc.to_string e) ;
+      false
+
+(* Where a span goes: [start] is called before the body, and gives what to call
+   when it ends *)
+type sink = {
+    start:
+         event
+      -> (string * string) list
+      -> parent:Tracing.Span.t option
+      -> outcome
+      -> (exn * Printexc.raw_backtrace) option
+      -> unit
+}
+
+let tracing_sink =
+  let start event attributes ~parent =
+    let open Tracing in
+    let name = span_name event in
+    let tracer = Tracer.get_tracer ~name in
+    match Tracer.start ~tracer ~attributes ~name ~parent () with
+    | Ok (Some span) ->
+        fun outcome error ->
+          let span =
+            Span.add_event span outcome_event (attributes_of_outcome outcome)
+          in
+          ignore (Tracer.finish ?error (Some span))
+    | Ok None ->
+        fun _ _ -> ()
+    | Error e ->
+        D.warn "%s: %s not started: %s" __FUNCTION__ name (Printexc.to_string e) ;
+        fun _ _ -> ()
+  in
+  {start}
+
+let sink = Atomic.make tracing_sink
+
+let with_span ~__context event subject ?(result = fun _ -> []) f =
+  if not (audit_enabled ~__context) then
+    f ()
+  else
+    let attributes =
+      (purpose_attribute :: subject) @ caller_attributes ~__context
+    in
+    let finish =
+      (Atomic.get sink).start event attributes
+        ~parent:(Context.tracing_of __context)
+    in
+    match f () with
+    | value ->
+        let attributes = try result value with _ -> [] in
+        finish (Succeeded attributes) None ;
+        value
+    | exception e ->
+        let backtrace = Printexc.get_raw_backtrace () in
+        finish (outcome_of_exn e) (Some (e, backtrace)) ;
+        Printexc.raise_with_backtrace e backtrace
+
+module For_test = struct
+  type record = {
+      event: event
+    ; attributes: (string * string) list
+    ; outcome: outcome
+  }
+
+  let capture f =
+    let records = ref [] in
+    let start event attributes ~parent:_ outcome _ =
+      records := {event; attributes; outcome} :: !records
+    in
+    let previous = Atomic.exchange sink {start} in
+    let ended =
+      Fun.protect
+        ~finally:(fun () -> Atomic.set sink previous)
+        (fun () -> try Ok (f ()) with e -> Error e)
+    in
+    (ended, List.rev !records)
+end
