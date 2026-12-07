@@ -534,6 +534,31 @@ module Resume = struct
       (first_row rows, Ref.null)
       vgpu
 
+  (* Fault: a resume that fails after the vGPU was confirmed leaves it
+     resident on its PGPU, so the vGPU no longer counts as kept and the next
+     resume needs a second partition *)
+  let test_a_failed_resume_keeps_the_partition () =
+    List.iter
+      (fun (name, confirmed) ->
+        let __context, (_, _, host), pgpu, rows, vm, vgpu = suspended () in
+        resume ~__context ~host vm () ;
+        if confirmed then
+          Helpers.with_global_lock (fun () ->
+              P.confirm_nolock ~__context ~self:vgpu ~pgpu
+          ) ;
+        Test_gpu_partition_placement.Failed_start.clear ~__context ~vm ;
+        check_refs ~__context (name ^ ": kept") (first_row rows, Ref.null) vgpu ;
+        Alcotest.(check (ref_t ()))
+          (name ^ ": on no PGPU") Ref.null
+          (Db.VGPU.get_resident_on ~__context ~self:vgpu) ;
+        resume ~__context ~host vm () ;
+        check_refs ~__context
+          (name ^ ": the next resume books it again")
+          (first_row rows, first_row rows)
+          vgpu
+      )
+      [("before the confirmation", false); ("after the confirmation", true)]
+
   (* Positive control: a resume that succeeded leaves the VM on its PGPU and
      partition *)
   let test_a_resumed_vm_runs_on_it () =
@@ -626,6 +651,10 @@ let test =
   ; ( "resume: on another host is refused"
     , `Quick
     , Resume.test_a_resume_on_another_host_is_refused
+    )
+  ; ( "resume: a failed resume keeps the partition"
+    , `Quick
+    , Resume.test_a_failed_resume_keeps_the_partition
     )
   ; ( "CONTROL resume: a resumed VM runs on it"
     , `Quick

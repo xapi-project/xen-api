@@ -1538,22 +1538,27 @@ functor
          A VM such a call leaves halted holds no vGPU at all: a start that
          failed after a vGPU's function was plugged has had the vGPU
          confirmed on its PGPU and partition, and a VM whose power state never
-         changed is not reset, so that is released here too. Only on failure:
-         after a successful start the power state may not read running yet.
-         The VM's own reservation is cleared last, so that the refresh of its
-         metadata that the change sets off reads the vGPUs' partitions
-         cleared. *)
+         changed is not reset, so that is released here too. A resume that
+         failed in the same way leaves the VM suspended: its vGPU runs on no
+         PGPU, but keeps its partition, to resume on it again. Only on
+         failure: after a successful start the power state may not read
+         running yet. The VM's own reservation is cleared last, so that the
+         refresh of its metadata that the change sets off reads the vGPUs'
+         partitions cleared. *)
       let clear_reservations ~failed ~__context ~vm =
         debug "%s VM=%s" __FUNCTION__ (Ref.string_of vm) ;
         (* vgpu *)
         let release =
-          failed
-          &&
-          match Db.VM.get_power_state ~__context ~self:vm with
-          | `Halted ->
-              true
-          | `Paused | `Running | `Suspended ->
-              false
+          if failed then
+            match Db.VM.get_power_state ~__context ~self:vm with
+            | `Halted ->
+                Some Gpu.Gpu_partition_lifecycle.Release_halted
+            | `Suspended ->
+                Some Gpu.Gpu_partition_lifecycle.Release_suspended
+            | `Paused | `Running ->
+                None
+          else
+            None
         in
         Db.VM.get_VGPUs ~__context ~self:vm
         |> List.iter (fun vgpu ->
@@ -1561,11 +1566,12 @@ functor
               ~value:Ref.null ;
             Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu
               Gpu.Gpu_partition_lifecycle.Abort ;
-            if release then (
-              Db.VGPU.set_resident_on ~__context ~self:vgpu ~value:Ref.null ;
-              Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu
-                Gpu.Gpu_partition_lifecycle.Release_halted
-            )
+            Option.iter
+              (fun transition ->
+                Db.VGPU.set_resident_on ~__context ~self:vgpu ~value:Ref.null ;
+                Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu transition
+              )
+              release
         ) ;
         (* pcis *)
         Db.PCI.get_refs_where ~__context
