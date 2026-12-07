@@ -49,6 +49,16 @@ val notify : __context:Context.t -> ty:string -> params:string -> unit
 
 (** {2 (Fill in title!)} *)
 
+type per_vm_plan = Migrate of API.ref_host | Error of (string * string list)
+
+val count_gpus_across_plan :
+  __context:Context.t -> (API.ref_VM, per_vm_plan) Hashtbl.t -> unit
+(** [count_gpus_across_plan ~__context plans] dry-runs, in the order of the
+    VMs' uuids, the vGPUs of each VM that [plans] migrates, each VM counting
+    the GPUs and partitions given to the VMs before it. A VM that does not fit
+    is changed to the [Error] that a start would raise. Every evacuation plan
+    goes through it, with or without WLB. Exposed for the unit tests. *)
+
 val assert_can_evacuate : __context:Context.t -> host:API.ref_host -> unit
 
 val get_vms_which_prevent_evacuation :

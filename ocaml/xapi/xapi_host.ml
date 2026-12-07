@@ -280,9 +280,48 @@ let string_of_per_vm_plan p =
   | Error (e, t) ->
       String.concat "," (e :: t)
 
-(** Return a table mapping VMs to 'per_vm_plan' types indicating either a target
-    	Host or a reason why the VM cannot be migrated. *)
-let compute_evacuation_plan_no_wlb ~__context ~host ?(ignore_ha = false) () =
+(* The GPUs a plan's VMs need, counted across the whole plan. Each VM of a
+   plan was checked on its own, against what its destination has free now, so
+   one free GPU or partition could be promised to several VMs. Here the VMs
+   that move with a vGPU to place are dry-run in turn, each counting what the
+   VMs before it were given, and a VM that no longer fits is given the error
+   it would meet, which names it. Its vGPUs are given nothing, so the VMs
+   after it can still have the room.
+
+   The order is the VMs' uuids, so that the same plan always refuses the same
+   VMs. A refused VM is not sent to another host. The capacity is the one
+   VM.start counts, Vgpuops.plan_vgpus; it is applied to whichever plan is
+   chosen, with or without WLB. A VM without a vGPU is not touched. *)
+let count_gpus_across_plan ~__context plans =
+  let moving =
+    Hashtbl.fold
+      (fun vm plan acc ->
+        match plan with
+        | Migrate host
+          when Xapi_vm_helpers.has_non_allocated_vgpus ~__context ~self:vm ->
+            (Db.VM.get_uuid ~__context ~self:vm, vm, host) :: acc
+        | Migrate _ | Error _ ->
+            acc
+      )
+      plans []
+    |> List.sort (fun (a, _, _) (b, _, _) -> String.compare a b)
+  in
+  let place pre_allocate_list (uuid, vm, host) =
+    try Vgpuops.plan_vgpus ~__context ~pre_allocate_list vm host
+    with Api_errors.Server_error (code, params) ->
+      debug "%s: VM %s cannot move to host %s with the VMs before it: %s"
+        __FUNCTION__ uuid (Ref.string_of host)
+        (String.concat "," (code :: params)) ;
+      Hashtbl.replace plans vm (Error (code, params)) ;
+      pre_allocate_list
+  in
+  let (_ : (API.ref_VGPU * API.ref_PGPU) list) =
+    List.fold_left place [] moving
+  in
+  ()
+
+(* Each VM is planned on its own: see count_gpus_across_plan *)
+let plan_each_vm ~__context ~host ~ignore_ha =
   let all_hosts = Db.Host.get_all ~__context in
   let enabled_hosts =
     List.filter (fun self -> Db.Host.get_enabled ~__context ~self) all_hosts
@@ -416,6 +455,13 @@ let compute_evacuation_plan_no_wlb ~__context ~host ?(ignore_ha = false) () =
       plan ;
     plans
 
+(** Return a table mapping VMs to 'per_vm_plan' types indicating either a target
+    	Host or a reason why the VM cannot be migrated. *)
+let compute_evacuation_plan_no_wlb ~__context ~host ?(ignore_ha = false) () =
+  let plans = plan_each_vm ~__context ~host ~ignore_ha in
+  count_gpus_across_plan ~__context plans ;
+  plans
+
 (* Old Miami style function with the strange error encoding *)
 let assert_can_evacuate ~__context ~host =
   (* call no_wlb function as we only care about errors, and wlb only provides recs for moveable vms *)
@@ -478,7 +524,8 @@ let compute_evacuation_plan_wlb ~__context ~self =
      	   right thing to do because WLB doesn't know about all the HA corner cases (for example), but xapi does.
      	   If there are any VMs left over, record them as HOST_NOT_ENOUGH_FREE_MEMORY, because we assume that WLB thinks they don't fit.
   *)
-  let error_vms = compute_evacuation_plan_no_wlb ~__context ~host:self () in
+  (* The VMs' GPUs are counted on WLB's plan, below, not on this one *)
+  let error_vms = plan_each_vm ~__context ~host:self ~ignore_ha:false in
   let vm_recoms =
     get_evacuation_recoms ~__context ~uuid:(Db.Host.get_uuid ~__context ~self)
   in
@@ -555,6 +602,7 @@ let compute_evacuation_plan_wlb ~__context ~self =
           (Error (Api_errors.host_not_enough_free_memory, [Ref.string_of vm]))
     )
     resident_vms ;
+  count_gpus_across_plan ~__context recs ;
   Hashtbl.iter
     (fun vm detail ->
       debug "compute_evacuation_plan_wlb: Key: %s Value %s"
