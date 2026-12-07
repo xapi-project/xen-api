@@ -4578,6 +4578,18 @@ let pgpu_record rpc session_id pgpu =
               ~value:(Record_util.partition_mode_intent_of_string v)
           )
           ()
+      ; make_field ~name:"supported-partition-profiles"
+          ~get:(fun () ->
+            concat_with_semi (x ()).API.pGPU_supported_partition_profiles
+          )
+          ~get_set:(fun () -> (x ()).API.pGPU_supported_partition_profiles)
+          ()
+      ; make_field ~name:"remaining-partition-profiles"
+          ~get:(fun () ->
+            concat_with_semi (x ()).API.pGPU_remaining_partition_profiles
+          )
+          ~get_set:(fun () -> (x ()).API.pGPU_remaining_partition_profiles)
+          ()
       ]
   }
 

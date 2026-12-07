@@ -3524,9 +3524,10 @@ let rec cmdtable_data : (string * cmd_spec) list =
       ; optn= ["placement-start"]
       ; help=
           "Make a partition on a pGPU that is divided already, and print its \
-           uuid. The profile is named as the pGPU reports it, for example \
-           \"MIG 1g.5gb\". By default the partition starts at the lowest free \
-           slice; placement-start chooses another valid start."
+           uuid. The profile is one of the pGPU's remaining-partition-profiles \
+           (see xe pgpu-param-list), for example \"MIG 1g.5gb\". By default \
+           the partition starts at the lowest free slice; placement-start \
+           chooses another valid start."
       ; implementation= No_fd Cli_operations.gpu_partition_create
       ; flags= []
       }
