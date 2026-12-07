@@ -490,27 +490,12 @@ let has_non_allocated_vgpus ~__context ~self =
   |> List.filter (fun pgpu -> not (Db.is_valid_ref __context pgpu))
   |> ( <> ) []
 
-(* This function assert the host has enough gpu resource for the VM
- * The detailed method as follows
- * 1. Set the pre_allocate_list to []
- * 2. Dry run the allocation process for the first vgpu of the remainding vGPU list of the VM
- * 3.1 if step 2 failed, the assertion return with failure
- * 3.2 if step 2 succeed, accumulate the allocation for current vGPU in the pre_allocate_list
- * 4. Remove the list head from the remainding vGPU list of the VM
- * 5. Repeat step 2-4 until fail or the remainding list is empty
- * 6. Return success
- *)
+(* Assert that the host has room for every vGPU of the VM, the VM on its own:
+   a dry run of their allocation, each vGPU counting the ones placed before
+   it. The evacuation planner carries the same total from one VM to the next
+   with Vgpuops.plan_vgpus. *)
 let assert_gpus_available ~__context ~self ~host =
-  let vgpus = Db.VM.get_VGPUs ~__context ~self in
-  let vGPU_structs = List.map (Vgpuops.vgpu_of_ref ~__context) vgpus in
-  ignore
-    (List.fold_left
-       (fun pre_allocate_list vgpu ->
-         Vgpuops.allocate_vgpu_to_gpu ~dry_run:true ~pre_allocate_list
-           ~__context self host vgpu
-       )
-       [] vGPU_structs
-    )
+  ignore (Vgpuops.plan_vgpus ~__context ~pre_allocate_list:[] self host)
 
 let assert_usbs_available ~__context ~self ~host =
   Db.VM.get_VUSBs ~__context ~self
