@@ -30,10 +30,44 @@ let choice ~__context ~self =
   in
   let vgpu_type = Db.VGPU.get_type ~__context ~self in
   let* request = Occupancy.request_of ~__context ~vgpu_type in
-  (* The vGPU is left out of its own reservation of the GPU, which is what is
-     being chosen for; its resident partition, if any, still counts *)
+  (* A vGPU whose VM was suspended resumes on the partition it kept, or is
+     refused: it is the only one offered, and its own binding to it takes no
+     slot of it *)
+  let kept = Xapi_gpu_partition.kept_partition ~__context ~self in
   let* () =
-    match Occupancy.geometry ~__context ~pgpu ~placing:self request with
+    match kept with
+    | None ->
+        Ok ()
+    | Some partition -> (
+      match Xapi_gpu_partition.locate ~__context partition with
+      | None ->
+          Error
+            (Printf.sprintf "the partition %s it kept is gone"
+               (Ref.string_of partition)
+            )
+      | Some {card; _} when Ref.compare card pgpu <> 0 ->
+          Error
+            (Printf.sprintf "the partition %s it kept is on PGPU %s"
+               (Ref.string_of partition) (Ref.string_of card)
+            )
+      | Some _ -> (
+        match Db.GPU_partition.get_state ~__context ~self:partition with
+        | `present ->
+            Ok ()
+        | (`pending | `destroying) as state ->
+            Error
+              (Printf.sprintf "the partition %s it kept is %s"
+                 (Ref.string_of partition)
+                 (API.gpu_partition_state_to_string state)
+              )
+      )
+    )
+  in
+  (* The vGPU is left out of its own reservation of the GPU, which is what is
+     being chosen for; its resident partition, if any, still counts, unless it
+     is the one kept *)
+  let* () =
+    match Occupancy.geometry ~__context ~pgpu ~placing:self ?kept request with
     | Capacity.Partitions _ ->
         Ok ()
     | Capacity.None_carved ->
@@ -43,11 +77,20 @@ let choice ~__context ~self =
     | Capacity.Unreadable why ->
         Error ("the GPU cannot be judged: " ^ why)
   in
-  let instances = Occupancy.instances ~__context ~pgpu ~placing:self request in
-  match Capacity.choose_instance ~geometry:instances ~request with
-  | Some partition ->
+  let instances =
+    Occupancy.instances ~__context ~pgpu ~placing:self ?kept request
+  in
+  match (Capacity.choose_instance ~geometry:instances ~request, kept) with
+  | Some partition, _ ->
       Ok partition
-  | None ->
+  | None, Some partition ->
+      Error
+        (Printf.sprintf
+           "the partition %s it kept does not serve profile %Ld or has no slot \
+            for it"
+           (Ref.string_of partition) request.profile
+        )
+  | None, None ->
       Error
         (Printf.sprintf
            "none of the GPU's %d partitions of profile %Ld has a free slot"
@@ -57,15 +100,22 @@ let choice ~__context ~self =
 let choose_by_policy : Xapi_gpu_partition.chooser =
  fun ~__context ~self ->
   let pgpu = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
+  let how =
+    match Xapi_gpu_partition.kept_partition ~__context ~self with
+    | Some _ ->
+        "kept"
+    | None ->
+        "best-fit"
+  in
   match choice ~__context ~self with
   | Ok partition ->
-      info "VGPU %s on PGPU %s: best-fit partition %s (vendor slot %Ld)"
-        (Ref.string_of self) (Ref.string_of pgpu) (Ref.string_of partition)
+      info "VGPU %s on PGPU %s: %s partition %s (vendor slot %Ld)"
+        (Ref.string_of self) (Ref.string_of pgpu) how (Ref.string_of partition)
         (Db.GPU_partition.get_vendor_slot_id ~__context ~self:partition) ;
       Some partition
   | Error why ->
-      info "VGPU %s on PGPU %s: best-fit partition none: %s"
-        (Ref.string_of self) (Ref.string_of pgpu) why ;
+      info "VGPU %s on PGPU %s: %s partition none: %s" (Ref.string_of self)
+        (Ref.string_of pgpu) how why ;
       None
 
 let placement = Xapi_gpu_partition.Placed_by choose_by_policy

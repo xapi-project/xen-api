@@ -21,6 +21,10 @@
     GPU admitted for a vGPU always has a partition for it. Of those, the vGPU
     gets the best fit, {!Gpu.Gpu_capacity.choose_instance}.
 
+    A vGPU whose VM was suspended kept its partition
+    ({!Xapi_gpu_partition.kept_partition}), and resumes on that one or on
+    none: no other partition is offered to it, even with room.
+
     @group Graphics *)
 
 val choice :
@@ -31,8 +35,10 @@ val choice :
     why there is none: the vGPU is not scheduled to a GPU; its type is not
     partition-backed, or its partition's profile id is not known yet (never a
     guess: no other partition is taken instead); the GPU is not divided, or
-    cannot be judged; or no partition of the profile has a free slot. Reads
-    the database only. *)
+    cannot be judged; or no partition of the profile has a free slot. For a
+    vGPU that kept a partition: that partition is gone, is on another GPU, is
+    not [present], does not serve the type, or has no slot for it. Reads the
+    database only. *)
 
 val choose_by_policy : Xapi_gpu_partition.chooser
 (** {!choice} as a chooser, with one info line saying what was chosen and

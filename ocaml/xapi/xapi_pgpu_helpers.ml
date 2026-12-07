@@ -165,14 +165,15 @@ let skip ~self ~vgpu_type fmt =
 
 (* The free slots of a divided GPU, counted from its partitions. The VGPUs a
    dry run has placed on this GPU are given slots first. *)
-let partition_capacity ~__context ~self ~vgpu_type ~pre_allocated =
+let partition_capacity ~__context ~self ~vgpu_type ~pre_allocated ?placing ?kept
+    () =
   match Xapi_gpu_partition_occupancy.request_of ~__context ~vgpu_type with
   | Error why ->
       skip ~self ~vgpu_type "%s" why
   | Ok request -> (
       let geometry =
         Xapi_gpu_partition_occupancy.geometry ~__context ~pgpu:self
-          ~pre_allocated request
+          ~pre_allocated ?placing ?kept request
       in
       match (Gpu.Gpu_capacity.free_slots geometry request, geometry) with
       | None, Gpu.Gpu_capacity.Unreadable why ->
@@ -184,10 +185,18 @@ let partition_capacity ~__context ~self ~vgpu_type ~pre_allocated =
             (Db.PGPU.get_partition_mode ~__context ~self
             |> API.partition_mode_to_string
             )
-      | Some 0, _ ->
-          skip ~self ~vgpu_type
-            "no partition of profile %Ld has a free slot for the type"
-            request.profile
+      | Some 0, _ -> (
+        match kept with
+        | Some partition ->
+            skip ~self ~vgpu_type
+              "the partition %s, kept while the VM was suspended, is not a \
+               present partition of the GPU of profile %Ld with a slot for it"
+              (Ref.string_of partition) request.profile
+        | None ->
+            skip ~self ~vgpu_type
+              "no partition of profile %Ld has a free slot for the type"
+              request.profile
+      )
       | Some free, _ ->
           Ok (Int64.of_int free)
     )
@@ -272,8 +281,8 @@ let whole_card_excluded ~__context ~self =
    are unchanged, but a time-sliced type is refused by a divided GPU. Before
    either of the last two, a GPU whose partition request rules out the type's
    kind is skipped. *)
-let get_remaining_capacity_internal ~__context ~self ~vgpu_type
-    ~pre_allocate_list =
+let remaining_capacity ?placing ?kept ~__context ~self ~vgpu_type
+    ~pre_allocate_list () =
   try
     let* () = check_VGPU_type_allowed ~__context ~self ~vgpu_type in
     let convert_capacity capacity =
@@ -312,7 +321,8 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
               None
         )
       in
-      partition_capacity ~__context ~self ~vgpu_type ~pre_allocated
+      partition_capacity ~__context ~self ~vgpu_type ~pre_allocated ?placing
+        ?kept ()
     else
       let* () = check_kind_requested ~__context ~self ~vgpu_type in
       match whole_card_excluded ~__context ~self with
@@ -344,6 +354,15 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
           convert_capacity
             (Int64.div (Int64.sub pgpu_size utilisation) new_vgpu_size)
   with e -> Error (Vgpu_refusal.Unexpected e)
+
+let get_remaining_capacity_internal ~__context ~self ~vgpu_type
+    ~pre_allocate_list =
+  remaining_capacity ~__context ~self ~vgpu_type ~pre_allocate_list ()
+
+let get_remaining_capacity_returning ~__context ~self ~vgpu_type ~vgpu ~kept
+    ~pre_allocate_list =
+  remaining_capacity ~placing:vgpu ~kept ~__context ~self ~vgpu_type
+    ~pre_allocate_list ()
 
 (* A refusal counts as no capacity, but is logged: the reason is otherwise
    lost, and the log is where support looks for it. *)

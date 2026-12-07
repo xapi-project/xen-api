@@ -102,6 +102,19 @@ let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = [])
     Db.GPU_group.get_PGPUs ~__context ~self:vgpu.gpu_group_ref
   in
   let vgpu_type = Db.VGPU.get_type ~__context ~self:vgpu.vgpu_ref in
+  (* A VGPU that kept its partition when its VM was suspended resumes on it or
+     not at all: a PGPU has room for it only if that partition is one of its
+     own, so a VM is not placed on a host whose PGPUs merely have room *)
+  let kept = Xapi_gpu_partition.kept_partition ~__context ~self:vgpu.vgpu_ref in
+  let remaining_capacity ~self =
+    match kept with
+    | None ->
+        Xapi_pgpu_helpers.get_remaining_capacity_internal ~__context
+          ~pre_allocate_list ~self ~vgpu_type
+    | Some kept ->
+        Xapi_pgpu_helpers.get_remaining_capacity_returning ~__context
+          ~pre_allocate_list ~self ~vgpu_type ~vgpu:vgpu.vgpu_ref ~kept
+  in
   (* Make a asso list as follows
    * [(p1,capacity1);(p2,capacity2)...] *)
   let pgpu_capacity_assoc, refusals =
@@ -112,10 +125,7 @@ let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = [])
     )
     (* Keep the pGPUs with capacity, and the reason each of the others gave *)
     |> List.partition_map (fun self ->
-        match
-          Xapi_pgpu_helpers.get_remaining_capacity_internal ~__context
-            ~pre_allocate_list ~self ~vgpu_type
-        with
+        match remaining_capacity ~self with
         | Ok capacity when capacity > 0L ->
             Either.Left (self, capacity)
         | Ok _ ->
