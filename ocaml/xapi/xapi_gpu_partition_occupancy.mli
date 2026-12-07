@@ -37,6 +37,11 @@ val serves : type_profile_id:int64 -> Db_actions.gPU_partition_t -> bool
     is [type_profile_id]: both ids are known (not negative) and equal. A row or
     a type whose id is not known yet serves nothing. *)
 
+val bound_vgpus : __context:Context.t -> pgpu:API.ref_PGPU -> API.ref_VGPU list
+(** The vGPUs bound to a partition of [pgpu], resident or scheduled, whatever
+    the partition's state, each once: a vGPU of a suspended VM that kept its
+    partition included, which no card-level list shows. *)
+
 val bound : __context:Context.t -> pgpu:API.ref_PGPU -> bool
 (** Whether a vGPU is bound to a partition of [pgpu], resident or scheduled,
     whatever the partition's state: a partition that a suspended VM kept

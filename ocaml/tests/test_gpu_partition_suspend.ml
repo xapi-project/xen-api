@@ -278,6 +278,25 @@ module Held = struct
     Xapi_vm_lifecycle.force_state_reset ~__context ~self:vm ~value:`Halted ;
     Alcotest.(check string)
       "CONTROL: free once the VM is halted" "1" (capacity ())
+
+  (* Fault: the GPU of a suspended VM's partition moves to another group,
+     which its vGPU does not ask for *)
+  let test_the_gpu_keeps_its_group () =
+    let __context, _, pgpu, _, vm, _ = suspended () in
+    let group = T.make_gpu_group ~__context () in
+    Alcotest.(check (option (pair string (list string))))
+      "refused, naming the VM"
+      (Some (Api_errors.pgpu_in_use_by_vm, [Ref.string_of vm]))
+      ( try
+          Xapi_pgpu.set_GPU_group ~__context ~self:pgpu ~value:group ;
+          None
+        with Api_errors.Server_error (code, args) -> Some (code, args)
+      ) ;
+    Xapi_vm_lifecycle.force_state_reset ~__context ~self:vm ~value:`Halted ;
+    Xapi_pgpu.set_GPU_group ~__context ~self:pgpu ~value:group ;
+    Alcotest.(check (ref_t ()))
+      "CONTROL: moved once the VM is halted" group
+      (Db.PGPU.get_GPU_group ~__context ~self:pgpu)
 end
 
 (* -- the reader, for a vGPU returning to the partition it kept ------------- *)
@@ -730,4 +749,5 @@ let test =
     , `Quick
     , Resume.test_a_resumed_vm_runs_on_it
     )
+  ; ("held: the GPU keeps its group", `Quick, Held.test_the_gpu_keeps_its_group)
   ]

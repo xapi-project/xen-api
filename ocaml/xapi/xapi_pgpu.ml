@@ -734,13 +734,19 @@ let run_after_move ~__context ~self ~old_group =
 (* Moves the GPU under pgpu_m, and answers the group that it left *)
 let move_to_group ~__context ~self ~value =
   with_lock pgpu_m (fun () ->
-      (* Precondition: PGPU has no resident VGPUs *)
-      let resident_vgpus = Db.PGPU.get_resident_VGPUs ~__context ~self in
+      (* Precondition: PGPU has no resident VGPUs, and no VGPU is bound to
+         one of its partitions: a suspended VM's kept partition would be
+         left in a group its VGPU does not ask for *)
+      let resident_vgpus =
+        Db.PGPU.get_resident_VGPUs ~__context ~self
+        @ Xapi_gpu_partition_occupancy.bound_vgpus ~__context ~pgpu:self
+      in
       ( if resident_vgpus <> [] then
           let resident_vms =
             List.map
               (fun self -> Db.VGPU.get_VM ~__context ~self)
               resident_vgpus
+            |> List.sort_uniq Ref.compare
           in
           raise
             (Api_errors.Server_error
