@@ -220,7 +220,7 @@ let partition_room ~__context ~self ~vgpu_type ~pre_allocated =
           ~pre_allocated request
       in
       match (Gpu.Gpu_capacity.free_slots geometry request, geometry) with
-      | None, Gpu.Gpu_capacity.Unreadable why ->
+      | _, Gpu.Gpu_capacity.Unreadable why ->
           Error ("its free partitions cannot be counted: " ^ why)
       | None, _ ->
           Error "its free partitions cannot be counted"
@@ -233,8 +233,6 @@ let partition_room ~__context ~self ~vgpu_type ~pre_allocated =
             )
       | Some 0, Gpu.Gpu_capacity.Partitions instances ->
           Error (no_free_partition request instances)
-      | Some 0, Gpu.Gpu_capacity.Unreadable _ ->
-          Error "its free partitions cannot be counted"
       | Some free, _ ->
           Ok (Int64.of_int free)
     )

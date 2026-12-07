@@ -86,7 +86,9 @@ val get_remaining_capacity_logged :
 (** The number of VGPUs of the specified type for which capacity remains on the
     PGPU, or [0L] when it refuses the type. A refusal is given to [log] as one
     line naming the PGPU, the type and the refusal, which begins with the API
-    error code it is reported as. *)
+    error code it is reported as. A refusal for no room carries no more than
+    that: the precise reason, such as which partitions are taken, is written
+    to the debug log where it is found, as {!partition_room} gives it. *)
 
 val get_remaining_capacity :
      __context:Context.t
