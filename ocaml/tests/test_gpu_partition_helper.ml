@@ -2017,6 +2017,59 @@ let the_reason_names_the_partitions_in_the_same_order_whatever_the_read () =
     (reason_for [one; other])
     (reason_for [other; one])
 
+(* Planted fault: [adopt_reply] sends no message when it adopts *)
+let an_adopted_gpu_is_told_once_with_its_partitions () =
+  collecting_messages @@ fun sent ->
+  adopting ~request:`adopted side_by_side @@ fun ~__context ~self ->
+  let uuid = Db.PGPU.get_uuid ~__context ~self in
+  Alcotest.(check (list (pair string bool)))
+    "the messages, and whether each names the GPU and both partitions"
+    [(fst Api_messages.gpu_partitions_adopted, true)]
+    (List.map
+       (fun (name, body) ->
+         ( name
+         , Astring.String.is_prefix ~affix:("GPU " ^ uuid ^ " was adopted") body
+           && Astring.String.is_infix ~affix:{|"MIG 1g.24gb" at 0:1|} body
+           && Astring.String.is_infix ~affix:{|"MIG 2g.48gb" at 2:2|} body
+         )
+       )
+       !sent
+    )
+
+(* Planted fault: [adopt_reply] sends the adoption's message in every arm *)
+let a_gpu_that_is_not_adopted_is_not_told_it_was () =
+  let adopted_messages reply =
+    collecting_messages @@ fun sent ->
+    adopting ~request:`adopted reply @@ fun ~__context:_ ~self:_ ->
+    List.length
+      (List.filter
+         (fun (name, _) ->
+           String.equal name (fst Api_messages.gpu_partitions_adopted)
+         )
+         !sent
+      )
+  in
+  Alcotest.(check (list int))
+    "the adoption messages for none carved, unreadable and unrepresentable \
+     reads"
+    [0; 0; 0]
+    (List.map adopted_messages
+       [mig_on_none_carved; failed (Known Lock_timeout); overlapping]
+    )
+
+(* Planted fault: a failure to send the message escapes [adopt_reply] *)
+let a_message_that_cannot_be_sent_leaves_the_adoption_done () =
+  let saved = !Gpu_partition_helper.send_alert in
+  let fail ~msg:_ ~cls:_ ~obj_uuid:_ ~body:_ = failwith "no message" in
+  Gpu_partition_helper.send_alert := fail ;
+  Fun.protect ~finally:(fun () -> Gpu_partition_helper.send_alert := saved)
+  @@ fun () ->
+  adopting ~request:`adopted partitions @@ fun ~__context ~self ->
+  Alcotest.(check (pair string (list string)))
+    "the request, and the rows"
+    ("enabled", ["MIG 1g.24gb"])
+    (request_of ~__context self, profiles_of ~__context self)
+
 let adoption =
   [
     Alcotest.test_case "a read that shows partitions is adopted" `Quick
@@ -2060,6 +2113,12 @@ let adoption =
   ; Alcotest.test_case
       "a partition whose profile id is not given cannot be adopted" `Quick
       a_partition_whose_profile_id_is_not_given_cannot_be_adopted
+  ; Alcotest.test_case "an adopted GPU is told once, with its partitions" `Quick
+      an_adopted_gpu_is_told_once_with_its_partitions
+  ; Alcotest.test_case "a GPU that is not adopted is not told it was" `Quick
+      a_gpu_that_is_not_adopted_is_not_told_it_was
+  ; Alcotest.test_case "a message that cannot be sent leaves the adoption done"
+      `Quick a_message_that_cannot_be_sent_leaves_the_adoption_done
   ; Alcotest.test_case
       "the reason names the partitions in the same order whatever the read"
       `Quick the_reason_names_the_partitions_in_the_same_order_whatever_the_read

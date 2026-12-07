@@ -1763,6 +1763,57 @@ let a_gpu_asked_for_adoption_again_is_told_again_why_it_is_refused () =
     "the own request, and the messages sent" ("adopted", 2)
     (own_request ~__context pgpu, List.length !sent)
 
+(* Planted fault: the adoption's message is sent at every discovery of an
+   adopted GPU, not only at the one that adopts it *)
+let each_gpu_of_an_adopted_group_is_told_once_that_it_was_adopted () =
+  Test_gpu_partition_helper.collecting_messages @@ fun sent ->
+  let __context, host, first = host_setup () in
+  let second = Test_common.make_pgpu ~__context ~host () in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`adopted ()
+  in
+  let reply =
+    Test_gpu_partition_helper.(observed ~vfs:(Some 16) [partitions])
+      .Gpu_partition_helper.reply
+  in
+  let discover_all () =
+    List.iter
+      (fun pgpu ->
+        let adopt () =
+          Gpu_partition_helper.adopt_reply ~__context ~self:pgpu reply
+        in
+        let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+        ()
+      )
+      [first; second]
+  in
+  List.iter
+    (fun pgpu -> Db.PGPU.set_GPU_group ~__context ~self:pgpu ~value:group)
+    [first; second] ;
+  discover_all () ;
+  discover_all () ;
+  let adopted =
+    List.filter_map
+      (fun (name, body) ->
+        if String.equal name (fst Api_messages.gpu_partitions_adopted) then
+          Some body
+        else
+          None
+      )
+      !sent
+  in
+  let told pgpu =
+    let uuid = Db.PGPU.get_uuid ~__context ~self:pgpu in
+    List.length
+      (List.filter
+         (Astring.String.is_prefix ~affix:("GPU " ^ uuid ^ " was adopted"))
+         adopted
+      )
+  in
+  Alcotest.(check (triple int int int))
+    "the adoption messages in all, and for each GPU" (2, 1, 1)
+    (List.length adopted, told first, told second)
+
 let adopting =
   [
     Alcotest.test_case
@@ -1793,6 +1844,9 @@ let adopting =
   ; Alcotest.test_case
       "a GPU asked for adoption again is told again why it is refused" `Quick
       a_gpu_asked_for_adoption_again_is_told_again_why_it_is_refused
+  ; Alcotest.test_case
+      "each GPU of an adopted group is told once that it was adopted" `Quick
+      each_gpu_of_an_adopted_group_is_told_once_that_it_was_adopted
   ]
 
 let test =

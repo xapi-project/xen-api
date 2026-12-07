@@ -678,11 +678,45 @@ let tell_not_adopted ~__context ~self why =
     )
   )
 
+(* Tells, on the GPU's host, that the GPU was adopted and which partitions it
+   holds now. Sent by the adoption that sets the GPU's own request to
+   [enabled], which no later read undoes, so once for each adopted GPU. A
+   failure to send is logged: the adoption stands *)
+let tell_adopted ~__context ~self (reply : Gpu_partition_probe.reply) =
+  try
+    let uuid = Db.PGPU.get_uuid ~__context ~self in
+    let partitions =
+      match reply.probe with
+      | Partitions {gpu_instances; _} ->
+          List.sort String.compare
+            (List.map Xapi_gpu_partition_reconcile.string_of_instance
+               gpu_instances
+            )
+      | None_carved _ | Not_applicable | Unreadable _ ->
+          []
+    in
+    let host = Db.PGPU.get_host ~__context ~self in
+    !send_alert ~msg:Api_messages.gpu_partitions_adopted ~cls:`Host
+      ~obj_uuid:(Db.Host.get_uuid ~__context ~self:host)
+      ~body:
+        (Printf.sprintf
+           "GPU %s was adopted: XenServer now records and keeps the partitions \
+            it was divided into by hand: %s. Its request is now enabled. \
+            Remove any start-up script of your own that divides it, as \
+            XenServer makes these partitions again itself"
+           uuid
+           (String.concat "; " partitions)
+        )
+  with e ->
+    D.log_backtrace e ;
+    D.warn "%s: GPU %s: the message for its adoption was not sent: %s"
+      __FUNCTION__ (Ref.string_of self) (Printexc.to_string e)
+
 (* Takes over what a good read of an [adopted] GPU shows. A GPU that shows
    partitions has its own request set to [enabled] first, and its partitions
    recorded after, because they are recorded as rows only under a request that
-   divides. No run is owed afterwards: the GPU is divided and recorded in the
-   same hold. A GPU that shows none, or that could not be read, stays
+   divides, and GPU_PARTITIONS_ADOPTED tells it once they are. No run is owed
+   afterwards: the GPU is divided and recorded in the same hold. A GPU that shows none, or that could not be read, stays
    [adopted], and a later converge reads it again. A GPU whose partitions
    cannot all be recorded stays [adopted] with none recorded, and a message
    says why, once. Callers hold gpu_partitioning_m *)
@@ -694,7 +728,8 @@ let adopt_reply ~__context ~self (reply : Gpu_partition_probe.reply) =
       D.info "%s: GPU %s: adopting the partitions it shows" __FUNCTION__ uuid ;
       forget_not_adopted ~self ;
       Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`enabled ;
-      record_reply ~__context ~self reply
+      record_reply ~__context ~self reply ;
+      tell_adopted ~__context ~self reply
   | Ok Nothing_to_adopt ->
       D.debug "%s: GPU %s: shows no partitions: nothing to adopt" __FUNCTION__
         uuid ;

@@ -213,7 +213,10 @@ val adopt_reply :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.reply -> unit
 (** For a reply that {!adoption_of_probe} adopts, sets the GPU's own request to
     [enabled], then {!record_reply}: the request comes first so that the
-    partitions are recorded as rows. For an [Unrepresentable] one it writes
+    partitions are recorded as rows. It then sends GPU_PARTITIONS_ADOPTED on
+    the GPU's host, naming the GPU and its partitions: once for each adopted
+    GPU, as its request is no longer [adopted] after; a failure to send is
+    logged. For an [Unrepresentable] one it writes
     nothing to the GPU or its rows, and sends GPU_PARTITIONS_NOT_ADOPTED on the
     GPU's host, naming the GPU and why, once for each GPU and reason: a repeat
     sends nothing, and a read that adopts, or has nothing to adopt, resets it.

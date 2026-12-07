@@ -395,5 +395,7 @@ let gpu_partitions_not_recorded = addMessage "GPU_PARTITIONS_NOT_RECORDED" 3L
 
 let gpu_partitions_not_adopted = addMessage "GPU_PARTITIONS_NOT_ADOPTED" 3L
 
+let gpu_partitions_adopted = addMessage "GPU_PARTITIONS_ADOPTED" 5L
+
 let gpu_partitioning_not_converged =
   addMessage "GPU_PARTITIONING_NOT_CONVERGED" 3L
