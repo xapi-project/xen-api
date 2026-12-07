@@ -35,17 +35,6 @@ let card ~__context =
 
 let attribute span key = List.assoc_opt key (Span.get_attributes span)
 
-let outcome span =
-  match
-    List.filter
-      (fun (e : SpanEvent.t) -> String.equal e.name A.outcome_event)
-      (Span.get_events span)
-  with
-  | [e] ->
-      Attributes.to_assoc_list e.attributes
-  | events ->
-      Alcotest.failf "%d outcome events" (List.length events)
-
 (* Fault: the tracing sink drops the outcome, or the error status, or starts
    no span; or the subject is read after the body *)
 let test_refused_destroy_is_a_span () =
@@ -76,15 +65,43 @@ let test_refused_destroy_is_a_span () =
         "vendor slot" (Some "5")
         (get "xs.gpu_partition.vendor_slot_id") ;
       Alcotest.(check (option string)) "error status" (Some "true") (get "error") ;
-      let outcome = outcome span in
       Alcotest.(check (option string))
-        "outcome" (Some "failed")
-        (List.assoc_opt "xs.audit.outcome" outcome) ;
+        "error.type is the API error's code"
+        (Some Api_errors.gpu_partition_in_use_by_vm) (get "error.type") ;
       Alcotest.(check (option string))
-        "code" (Some Api_errors.gpu_partition_in_use_by_vm)
-        (List.assoc_opt "xs.audit.error.code" outcome)
+        "the error's parameters" (Some "vm")
+        (get "xs.xapi.error.params") ;
+      Alcotest.(check int)
+        "no span events" 0
+        (List.length (Span.get_events span))
   | spans ->
       Alcotest.failf "%d finished spans name the row, expected one"
+        (List.length spans)
+
+(* Fault: a success is marked as an error, or loses the result's attributes *)
+let test_successful_change_is_a_span () =
+  with_provider @@ fun () ->
+  let __context = Test_common.make_test_database () in
+  ignore
+    (Test_common.make_observer ~__context ~enabled:true ~purpose:["audit"] ()) ;
+  let card = card ~__context in
+  let card_uuid = Db.PGPU.get_uuid ~__context ~self:card in
+  A.with_span ~__context A.Partition_mode_change
+    (A.of_mode_change ~__context ~card ~requested:`enabled)
+    ~result:(fun () -> [("xs.pgpu.partition_mode.after", "enabled")])
+    ignore ;
+  let names_card span = attribute span "xs.pgpu.uuid" = Some card_uuid in
+  match List.filter names_card (finished "pgpu.partition_mode_change") with
+  | [span] ->
+      let get = attribute span in
+      Alcotest.(check (option string))
+        "the result, added at the end" (Some "enabled")
+        (get "xs.pgpu.partition_mode.after") ;
+      Alcotest.(check (list (option string)))
+        "no error attributes" [None; None; None]
+        [get "error"; get "error.type"; get "xs.xapi.error.params"]
+  | spans ->
+      Alcotest.failf "%d finished spans name the card, expected one"
         (List.length spans)
 
 (* Fault: a span is started when no observer is labelled for audit *)
@@ -111,6 +128,10 @@ let () =
       ( "tracing"
       , [
           ("a refused destroy is a span", `Quick, test_refused_destroy_is_a_span)
+        ; ( "a successful change is a span"
+          , `Quick
+          , test_successful_change_is_a_span
+          )
         ; ("no audit label: no span", `Quick, test_no_label_no_span)
         ]
       )

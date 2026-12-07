@@ -69,12 +69,13 @@ type outcome =
   | Succeeded of (string * string) list
       (** with the attributes that [result] read from the result *)
   | Api_error of string * string list  (** the error's code and parameters *)
-  | Failed of string  (** any other exception, as a string *)
-
-val outcome_event : string
-(** The name of the span event that carries the outcome. *)
+  | Failed of string  (** any other exception: its type *)
 
 val attributes_of_outcome : outcome -> (string * string) list
+(** The attributes that the span takes when it finishes. A failure also sets
+    the span's status to Error: its kind is the standard [error.type] (the
+    API error's code, or the exception's type), and an API error's parameters
+    are [xs.xapi.error.params]. A success adds only the result's attributes *)
 
 val audit_enabled : __context:Context.t -> bool
 (** Whether some enabled observer is labelled for the [audit] purpose (an

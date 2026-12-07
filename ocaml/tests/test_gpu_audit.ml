@@ -300,10 +300,11 @@ let test_failure_is_recorded () =
     "the failure is raised" true
     (ended = Error (Failure "helper gone")) ;
   match (one records).outcome with
-  | Failed message ->
-      Alcotest.(check bool)
-        "the message" true
-        (Astring.String.is_infix ~affix:"helper gone" message)
+  | Failed type_name ->
+      Alcotest.(check string)
+        "the exception's type"
+        (Printexc.exn_slot_name (Failure ""))
+        type_name
   | Succeeded _ | Api_error _ ->
       Alcotest.fail "the failure was not recorded as one"
 
@@ -363,19 +364,15 @@ let test_outcome_attributes () =
       msg expected
       (A.attributes_of_outcome outcome)
   in
-  check "success"
-    [("xs.audit.outcome", "succeeded"); ("k", "v")]
+  check "success: the result's attributes alone"
+    [("k", "v")]
     (Succeeded [("k", "v")]) ;
-  check "API error"
-    [
-      ("xs.audit.outcome", "failed")
-    ; ("xs.audit.error.code", "CODE")
-    ; ("xs.audit.error.params", "a; b")
-    ]
+  check "API error: error.type is the code"
+    [("error.type", "CODE"); ("xs.xapi.error.params", "a; b")]
     (Api_error ("CODE", ["a"; "b"])) ;
-  check "other failure"
-    [("xs.audit.outcome", "failed"); ("xs.audit.error.message", "m")]
-    (Failed "m")
+  check "other failure: error.type is the exception's type"
+    [("error.type", "Stdlib.Failure")]
+    (Failed "Stdlib.Failure")
 
 (* Every attribute key is one that the tracing library accepts *)
 let test_keys_are_valid () =

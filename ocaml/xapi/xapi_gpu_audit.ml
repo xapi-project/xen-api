@@ -164,28 +164,27 @@ type outcome =
   | Api_error of string * string list
   | Failed of string
 
-let outcome_event = "xs.audit.outcome"
-
+(* The OpenTelemetry way: a failure is the span's Error status, which the
+   tracing library sets with the exception's [exception.*] attributes, and the
+   kind of failure in the standard [error.type]: the API error's code, or the
+   exception's type. The API error's parameters, which carry a refusal's
+   reason, are xapi's own attribute. A success adds only what [result] read *)
 let attributes_of_outcome = function
   | Succeeded attributes ->
-      ("xs.audit.outcome", "succeeded") :: attributes
+      attributes
   | Api_error (code, params) ->
       [
-        ("xs.audit.outcome", "failed")
-      ; ("xs.audit.error.code", code)
-      ; ("xs.audit.error.params", truncate (String.concat "; " params))
+        ("error.type", code)
+      ; ("xs.xapi.error.params", truncate (String.concat "; " params))
       ]
-  | Failed message ->
-      [
-        ("xs.audit.outcome", "failed")
-      ; ("xs.audit.error.message", truncate message)
-      ]
+  | Failed type_name ->
+      [("error.type", type_name)]
 
 let outcome_of_exn = function
   | Api_errors.Server_error (code, params) ->
       Api_error (code, params)
   | e ->
-      Failed (Printexc.to_string e)
+      Failed (Printexc.exn_slot_name e)
 
 let audit_enabled ~__context =
   match Db.Observer.get_all_records ~__context with
@@ -218,10 +217,11 @@ let tracing_sink =
     match Tracer.start ~tracer ~attributes ~name ~parent () with
     | Ok (Some span) ->
         fun outcome error ->
-          let span =
-            Span.add_event span outcome_event (attributes_of_outcome outcome)
-          in
-          ignore (Tracer.finish ?error (Some span))
+          ignore
+            (Tracer.finish ?error
+               ~attributes:(attributes_of_outcome outcome)
+               (Some span)
+            )
     | Ok None ->
         fun _ _ -> ()
     | Error e ->
