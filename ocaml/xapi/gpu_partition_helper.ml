@@ -507,28 +507,54 @@ type adoption = Adopt | Nothing_to_adopt | Unrepresentable of string
 (* What an administrator's hand-made partitions ask of an [adopted] GPU: a read
    that shows partitions is adopted, one that shows none has nothing to adopt,
    and one that could not be read is neither. A read whose partitions would not
-   all become rows next to the GPU's [rows] cannot be expressed: adopting it in
-   part would leave the rest to a GPU that xapi then divides as its rows say *)
+   all become rows next to the GPU's [rows], or would not be made again as
+   they are, cannot be expressed: adopting it would leave a layout that xapi
+   then makes again otherwise, as its rows say *)
 let adoption_of_probe ~rows : Gpu_partition_probe.t -> (adoption, string) result
     = function
-  | Partitions _ as probe -> (
-    match (Xapi_gpu_partition_reconcile.plan_manual ~rows probe).withheld with
-    | [] ->
-        Ok Adopt
-    | withheld ->
-        Ok
-          (Unrepresentable
-             (Printf.sprintf
-                "partitions overlap a partition that is recorded or shown \
-                 before them: %s"
-                (String.concat "; "
-                   (List.map Xapi_gpu_partition_reconcile.string_of_instance
-                      withheld
-                   )
-                )
-             )
+  | Partitions {gpu_instances; _} as probe -> (
+      let names partitions =
+        String.concat "; "
+          (List.map Xapi_gpu_partition_reconcile.string_of_instance partitions)
+      in
+      (* xapi makes a partition again as a GPU instance with one compute
+         instance over all of it, so a GPU instance with none, or with
+         several, would not be made again as it is *)
+      let not_one_compute_instance =
+        List.filter
+          (fun (gi :
+                 Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+                 ) ->
+            match gi.compute_instances with [_] -> false | [] | _ :: _ -> true
           )
-  )
+          gpu_instances
+      in
+      match
+        ( not_one_compute_instance
+        , (Xapi_gpu_partition_reconcile.plan_manual ~rows probe).withheld
+        )
+      with
+      | _ :: _, _ ->
+          Ok
+            (Unrepresentable
+               (Printf.sprintf
+                  "partitions do not hold exactly one compute instance each, \
+                   as xapi makes them: %s"
+                  (names not_one_compute_instance)
+               )
+            )
+      | [], [] ->
+          Ok Adopt
+      | [], withheld ->
+          Ok
+            (Unrepresentable
+               (Printf.sprintf
+                  "partitions overlap a partition that is recorded or shown \
+                   before them: %s"
+                  (names withheld)
+               )
+            )
+    )
   | None_carved _ | Not_applicable ->
       Ok Nothing_to_adopt
   | Unreadable {reason; _} ->

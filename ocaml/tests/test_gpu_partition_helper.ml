@@ -63,7 +63,8 @@ let gpu_instance : Wire.Geometry.gpu_instance =
   ; profile_name= "MIG 1g.24gb"
   ; name_status= None
   ; placement= {start= 0; size= 1}
-  ; compute_instances= []
+  ; compute_instances=
+      [{ci_id= 0; profile_id= 0; placement= {start= 0; size= 1}}]
   }
 
 let error kind : Wire.Envelope.nullable_error =
@@ -1868,6 +1869,46 @@ let an_unrepresentable_layout_made_again_is_told_again () =
   adopt overlapping ;
   Alcotest.(check int) "the messages sent" 2 (List.length !sent)
 
+(* A reply that shows the 1g partition with [compute_instances] *)
+let partition_with compute_instances =
+  reply ~mig_mode:(mig_mode Enabled Enabled)
+    ~geometry:
+      (geometry Wire.Geometry.Profiles_status.Ok
+         (Value [{gpu_instance with compute_instances}])
+      )
+    (Known Partitions)
+
+let compute_instance ci_id : Wire.Geometry.compute_instance =
+  {ci_id; profile_id= 0; placement= {start= ci_id; size= 1}}
+
+(* Planted fault: [adoption_of_probe] does not look at the compute
+   instances *)
+let a_partition_without_exactly_one_compute_instance_cannot_be_adopted () =
+  Alcotest.(check (list string))
+    "the decisions for none, one and two compute instances"
+    ["unrepresentable"; "adopt"; "unrepresentable"]
+    (List.map
+       (fun cis -> adoption_of (probe_of (partition_with cis)))
+       [[]; [compute_instance 0]; [compute_instance 0; compute_instance 1]]
+    )
+
+(* Planted fault: the arm for compute instances names no partition *)
+let the_message_for_a_partition_without_a_compute_instance_names_it () =
+  collecting_messages @@ fun sent ->
+  adopting ~request:`adopted (partition_with []) @@ fun ~__context ~self ->
+  Alcotest.(check (pair string (list bool)))
+    "the request, and whether each message names the partition and the compute \
+     instances"
+    ("adopted", [true])
+    ( request_of ~__context self
+    , List.map
+        (fun (_, body) ->
+          Astring.String.is_infix ~affix:{|"MIG 1g.24gb" at 0:1|} body
+          && Astring.String.is_infix ~affix:"compute instance" body
+        )
+        !sent
+    )
+
 let adoption =
   [
     Alcotest.test_case "a read that shows partitions is adopted" `Quick
@@ -1905,6 +1946,12 @@ let adoption =
       the_same_unrepresentable_layout_read_twice_sends_one_message
   ; Alcotest.test_case "an unrepresentable layout made again is told again"
       `Quick an_unrepresentable_layout_made_again_is_told_again
+  ; Alcotest.test_case
+      "a partition without exactly one compute instance cannot be adopted"
+      `Quick a_partition_without_exactly_one_compute_instance_cannot_be_adopted
+  ; Alcotest.test_case
+      "the message for a partition without a compute instance names it" `Quick
+      the_message_for_a_partition_without_a_compute_instance_names_it
   ]
 
 (* The helper's version reply and its reply to the command that removes a

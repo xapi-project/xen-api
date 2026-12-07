@@ -199,8 +199,10 @@ val adoption_of_probe :
      rows:Xapi_gpu_partition_reconcile.row list
   -> Gpu_partition_probe.t
   -> (adoption, string) result
-(** [Partitions] is adopted when every partition it shows that no row of
-    [rows] stands for would become a row, and is [Unrepresentable] otherwise;
+(** [Partitions] is adopted when every partition it shows holds exactly one
+    compute instance, as xapi makes a partition again, and every partition
+    that no row of [rows] stands for would become a row; it is
+    [Unrepresentable] otherwise;
     [None_carved] and [Not_applicable] have nothing to adopt; [Unreadable] is
     [Error] with the reason's name *)
 
