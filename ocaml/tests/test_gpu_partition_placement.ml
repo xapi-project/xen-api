@@ -396,6 +396,20 @@ module Placed = struct
       , booked ~__context vgpu
       )
 
+  (* Fault: a VM that does not run (a halted or suspended one, moved with its
+     storage) is booked a partition at the destination, which then needs a
+     free one to move at all, and holds it while it does not run *)
+  let test_a_vm_not_live_from_another_pool_is_not_booked () =
+    let __context, group, vgpu_type, host = setup () in
+    let pgpu, _ = gpu ~__context ~host ~group ~vgpu_type [0L] in
+    let vm, vgpu = vm_with_vgpu ~__context ~group ~vgpu_type () in
+    F.Host.allocate_resources_for_vm ~__context ~self:host ~vm ~live:false ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "the PGPU is reserved, no partition is booked" (pgpu, Ref.null)
+      ( Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self:vgpu
+      , booked ~__context vgpu
+      )
+
   (* Fault: a destination with no free partition admits the VM, which then
      moves and runs on no instance, or on one another VM holds *)
   let test_a_full_destination_refuses_a_vm_from_another_pool () =
@@ -942,6 +956,10 @@ let test =
   ; ( "placed: a VM from another pool is booked and confirmed on arrival"
     , `Quick
     , Placed.test_a_vm_from_another_pool_is_booked_and_confirmed_on_arrival
+    )
+  ; ( "placed: a VM not live from another pool is not booked"
+    , `Quick
+    , Placed.test_a_vm_not_live_from_another_pool_is_not_booked
     )
   ; ( "placed: a full destination refuses a VM from another pool"
     , `Quick

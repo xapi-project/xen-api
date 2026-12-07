@@ -1765,10 +1765,20 @@ let migrate_send_unwrapped ~mark_moved ~__context ~vm ~dest ~live:_ ~vdi_map
               XenAPI.VM.set_ha_always_run ~rpc:remote.rpc
                 ~session_id:remote.session ~self:vm ~value:false
           in
-          (* Reserve resources for the new VM on the destination pool's host *)
+          (* Reserve resources for the new VM on the destination pool's host.
+             Only a VM that runs arrives live, and only that one is booked a
+             GPU partition there; a halted or suspended one books when it
+             next starts or resumes *)
           let () =
+            let live =
+              match Db.VM.get_power_state ~__context ~self:vm with
+              | `Running | `Paused ->
+                  true
+              | `Halted | `Suspended ->
+                  false
+            in
             XenAPI.Host.allocate_resources_for_vm ~rpc:remote.rpc
-              ~session_id:remote.session ~self:remote.dest_host ~vm ~live:true
+              ~session_id:remote.session ~self:remote.dest_host ~vm ~live
           in
           vm
       in

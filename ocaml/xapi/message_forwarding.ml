@@ -4282,21 +4282,29 @@ functor
         let remote_fn = Client.Host.nvidia_vf_setup ~host ~pf ~enable in
         do_op_on ~local_fn ~__context ~host ~remote_fn
 
-      let allocate_resources_for_vm ~__context ~self ~vm ~live:_ =
+      let allocate_resources_for_vm ~__context ~self ~vm ~live =
         info "Host.host_allocate_resources_for_vm: host = %s; VM = %s"
           (host_uuid ~__context self)
           (vm_uuid ~__context vm) ;
         let snapshot = Db.VM.get_record ~__context ~self:vm in
-        (* The VM arriving from another pool holds no partition in this one,
-           so it is placed as a start: a vGPU that needs a partition and gets
-           none is refused with VM_REQUIRES_VGPU, before the VM moves. The
-           sender reads each booked partition's GPU-instance id from here and
-           sends the vGPU pinned to it; the arrival confirms the booking, and
-           a failed move destroys the VM's record here, and with it the
-           booking. Locked for the same reason as intra-pool
-           VM.migrate_send. *)
-        VM.allocate_vm_to_host_locked ~placement:VM.start_placement ~__context
-          ~vm ~host:self ~snapshot ()
+        (* A VM arriving live from another pool holds no partition in this
+           one, so it is placed as a start: a vGPU that needs a partition and
+           gets none is refused with VM_REQUIRES_VGPU, before the VM moves.
+           The sender reads each booked partition's GPU-instance id from here
+           and sends the vGPU pinned to it; the arrival confirms the booking,
+           and a failed move destroys the VM's record here, and with it the
+           booking. A halted or suspended VM does not run here yet: it is
+           booked nothing, and books when it starts or resumes. A sender
+           older than this one passes [live] true for both. Locked for the
+           same reason as intra-pool VM.migrate_send. *)
+        let placement =
+          if live then
+            VM.start_placement
+          else
+            Xapi_gpu_partition.Unplaced
+        in
+        VM.allocate_vm_to_host_locked ~placement ~__context ~vm ~host:self
+          ~snapshot ()
 
       let set_iscsi_iqn ~__context ~host ~value =
         info "Host.set_iscsi_iqn: host='%s' iqn='%s'"
