@@ -686,6 +686,32 @@ let fitting =
           (1, "placement not offered")
         ; (3, {|place taken by "MIG 1g.6gb" at 3:1|})
         ]
+    (* Planted fault: judging a row against every row before it, fitting or
+       not, blames the 1g at 2 for the 2g that cannot start at 1 *)
+  ; refuses "a row that cannot be made is not the reason another cannot"
+      ~rows:[card_row (a "MIG 2g.12gb") 1; card_row (a "MIG 1g.6gb") 2]
+      ~catalogue:a30 mig_off
+      ~unfit:[(1, "placement not offered")]
+    (* Planted fault: keeping the database's order names the rows in another
+       order from one read to the next *)
+  ; fits "the rows to make are by placement start, whatever the rows' order"
+      ~rows:[card_row (a "MIG 1g.6gb") 3; card_row (a "MIG 1g.6gb") 0]
+      ~catalogue:a30 mig_off
+      ~kept:[(0, Some 14); (3, Some 14)]
+    (* Planted fault: comparing a flagged name refuses every row of the
+       profile *)
+  ; fits "a profile whose name the helper flags is named by its id alone"
+      ~rows:[card_row (bw "MIG 1g.24gb+gfx") 0]
+      ~catalogue:
+        [
+          {
+            (bw "MIG 1g.24gb+gfx") with
+            Geometry.name= "?"
+          ; name_status= Some (Known Invalid)
+          }
+        ]
+      mig_off
+      ~kept:[(0, Some 47)]
   ; fits "a row that stores no profile id is not judged by the catalogue"
       ~rows:[row ~profile:"MIG 1g.24gb+gfx" ~size:3 ~profile_id:(-1L) 1]
       ~catalogue:blackwell mig_off

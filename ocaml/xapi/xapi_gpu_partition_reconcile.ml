@@ -176,12 +176,18 @@ type unsatisfiable = (kept * unfit) list
 
 (* The catalogue's profile that the row names, by its stored profile id and
    its name: an id that the driver now gives another profile is not the
-   row's profile *)
+   row's profile. A name that the helper flags cannot be compared, so the id
+   alone names that profile *)
 let offered_profile catalogue ((_, r) : row) id =
   List.find_opt
     (fun (p : Geometry.profile) ->
       Int.equal p.profile_id id
-      && String.equal p.name r.Db_actions.gPU_partition_profile
+      &&
+      match p.name_status with
+      | None ->
+          String.equal p.name r.Db_actions.gPU_partition_profile
+      | Some _ ->
+          true
     )
     catalogue
 
@@ -251,24 +257,29 @@ let fit ~rows ~catalogue read =
     | None_carved _ | Not_applicable | Unreadable _ ->
         []
   in
+  let by_place a b =
+    match Int.compare (placement_of a).start (placement_of b).start with
+    | 0 ->
+        String.compare (kept_of a).uuid (kept_of b).uuid
+    | order ->
+        order
+  in
   let candidates =
     List.filter
       (fun row -> not (being_destroyed row))
       (plan_manual ~rows read).unseen
+    |> List.stable_sort by_place
   in
+  (* a row is judged against the rows before it that fit, so that a row that
+     cannot be made is never the reason another one cannot *)
   let _, unfit =
     List.fold_left
-      (fun (earlier, unfit) row ->
-        let unfit =
-          match
-            unfit_of ~present ~earlier:(List.rev earlier) ~catalogue row
-          with
-          | Some why ->
-              (kept_of row, why) :: unfit
-          | None ->
-              unfit
-        in
-        (row :: earlier, unfit)
+      (fun (fitting, unfit) row ->
+        match unfit_of ~present ~earlier:(List.rev fitting) ~catalogue row with
+        | Some why ->
+            (fitting, (kept_of row, why) :: unfit)
+        | None ->
+            (row :: fitting, unfit)
       )
       ([], []) candidates
   in
@@ -437,7 +448,7 @@ let restore ~__context ~self (reply : Gpu_partition_probe.reply) =
   | Ok _ ->
       ()
   | Error unsatisfiable ->
-      D.warn
+      D.info
         "%s: GPU %s: no kept partition is made again, as these cannot be: [%s]"
         __FUNCTION__
         (Db.PGPU.get_uuid ~__context ~self)
