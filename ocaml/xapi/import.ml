@@ -309,7 +309,7 @@ let assert_can_live_import_vgpu ~__context vgpu_record =
   (* Only a refusal means "this PGPU has no room". Anything else that goes
      wrong while deciding, such as a database error or a cancelled task, is
      a failure of that PGPU's check, not a missing GPU. A type whose
-     definition has not been read fits no PGPU, so that is reported as
+     definition has not been read, on a PGPU that lists it, is reported as
      itself. *)
   let check pgpu =
     match
@@ -333,8 +333,10 @@ let assert_can_live_import_vgpu ~__context vgpu_record =
   (* Every PGPU is checked, so the outcome does not depend on the order the
      database returns them in: one PGPU that fits is enough, and a failure
      on another is only logged. With none that fits, a type whose definition
-     has not been read is reported first, since it holds for every PGPU;
-     otherwise the first failure is raised. *)
+     has not been read is reported first, since it is a fact about the type,
+     not about one PGPU; otherwise the first failure is raised. A PGPU that
+     does not list the type refuses it as unsupported before its size is
+     read, and that is no room. *)
   let outcomes = List.map (fun pgpu -> (pgpu, check pgpu)) local_pgpus in
   let failures =
     List.filter_map

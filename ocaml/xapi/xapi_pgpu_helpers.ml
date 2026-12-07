@@ -267,7 +267,12 @@ let whole_card_excluded ~__context ~self =
    import leaves the partition fields unset, so it is never partition-backed
    and always reaches the time-sliced arm, where this is checked first. The
    other arms do not read the size: a type passed through whole has size 0 by
-   design, and a partition-backed type is counted from its partition fields. *)
+   design, and a partition-backed type is counted from its partition fields.
+
+   This is a guard. A PGPU that does not list the type refuses it as
+   unsupported first, and in practice no PGPU lists such a type: a host whose
+   driver provides it reads its size before listing it. It keeps any PGPU that
+   does list one from dividing by 0. *)
 let check_VGPU_type_defined ~__context ~vgpu_type =
   if Db.VGPU_type.get_size ~__context ~self:vgpu_type = 0L then
     Error

@@ -158,9 +158,18 @@ let test_unread_type_is_named () =
   | exception Division_by_zero ->
       Alcotest.fail "the size-0 type was divided by"
 
-(* A type whose definition has not been read holds for every PGPU, so it is
-   what the import reports, whichever PGPU comes first, even when checking
-   another PGPU fails. *)
+(* As an import leaves it, no PGPU lists the type, since a host whose driver
+   provides it reads its size before listing it. Each PGPU then refuses it as
+   unsupported, before its size is read, and the import asks for a GPU. *)
+let test_unlisted_unread_type_needs_a_gpu () =
+  let __context, _, vgpu = setup ~pgpus:[default_k1] unread_type in
+  assert_vm_requires_gpu (fun () ->
+      Import.assert_can_live_import_vgpu ~__context vgpu
+  )
+
+(* A type whose definition has not been read is a fact about the type, not
+   one PGPU, so it is what the import reports, whichever PGPU comes first,
+   even when checking another PGPU fails. *)
 let test_unread_type_named_over_failure () =
   in_both_orders ~vgpu_type:unread_type ~odd:k1_with_unread_type
     ~other:k1_with_unread_type (fun ~__context ~odd ~other:_ vgpu ->
@@ -212,6 +221,10 @@ let test =
     , test_all_failing_raises_the_first
     )
   ; ("A size-0 type is refused by name", `Quick, test_unread_type_is_named)
+  ; ( "A size-0 type no PGPU lists asks for a GPU"
+    , `Quick
+    , test_unlisted_unread_type_needs_a_gpu
+    )
   ; ( "A size-0 type is named even when another PGPU fails"
     , `Quick
     , test_unread_type_named_over_failure
