@@ -539,7 +539,10 @@ let not_read =
          )
       )
       (per_instance Wedged
-         [(3, (Unknown, Not_read)); (4, (Wedged, Nothing_creatable))]
+         [
+           (3, (Unknown, Read_failed (Known Library_error)))
+         ; (4, (Wedged, Nothing_creatable))
+         ]
       )
   ; case "a GPU instance the section has no entry for is unknown"
       ~holdings:(unused [3; 4])
@@ -579,7 +582,12 @@ let not_read =
             (List.map gpu_instance [3; 4])
          )
       )
-      (per_instance Unknown [(3, (Unknown, Not_read)); (4, (Unknown, Not_read))])
+      (per_instance Unknown
+         [
+           (3, (Unknown, Read_failed (Known Not_supported)))
+         ; (4, (Unknown, Read_failed (Known Not_supported)))
+         ]
+      )
   ; case "a section not attempted leaves every GPU instance unknown"
       ~holdings:(unused [3])
       (written
@@ -608,6 +616,94 @@ let not_read =
       ~holdings:(unused [3; 4])
       (written (divided (List.map gpu_instance [3; 4])))
       (per_instance Unknown [(3, (Unknown, Not_read)); (4, (Unknown, Not_read))])
+  ]
+
+(* Two pages: page 1 holds the GPU instance and the two-slice types'
+   profiles, page 2 a slice of profiles that cannot be read, where the
+   one-slice types were *)
+let map_with_a_page_lost =
+  let first =
+    divided
+      ~type_map:(List.map (type_profile ~gi_profile:35) two_slice_types)
+      ~creatable:(creatable_section [listing ~gi_id:3 []])
+      [gpu_instance 3]
+  in
+  let first =
+    {
+      first with
+      page= Some {index= 1; count= 2; size= page_size; encoding= "identity"}
+    }
+  in
+  let second =
+    match Rpcmarshal.marshal Probe.typ_of_reply first with
+    | Rpc.Dict members ->
+        Rpc.Dict
+          (List.filter_map
+             (fun (key, value) ->
+               match key with
+               | "schema" | "schema_version" | "status" | "error" ->
+                   Some (key, value)
+               | "page" ->
+                   Some
+                     ( key
+                     , Rpcmarshal.marshal Wire.Envelope.typ_of_page
+                         {
+                           index= 2
+                         ; count= 2
+                         ; size= page_size
+                         ; encoding= "identity"
+                         }
+                     )
+               | "device" ->
+                   Some (key, Rpc.Dict [("bdf", Rpc.String card)])
+               | "data" ->
+                   Some
+                     ( key
+                     , Rpc.Dict
+                         [
+                           ( "geometry"
+                           , Rpc.Dict [("type_profiles", Rpc.Enum [Rpc.Int 1L])]
+                           )
+                         ]
+                     )
+               | _ ->
+                   None
+             )
+             members
+          )
+    | rpc ->
+        rpc
+  in
+  written first ^ "\n" ^ Jsonrpc.to_string second
+
+let failed_reads =
+  [
+    case "a GPU instance whose read needs a reset says so in its cause"
+      ~holdings:(unused [3])
+      (written
+         (divided
+            ~creatable:(creatable_section [failing ~gi_id:3 Reset_required])
+            [gpu_instance 3]
+         )
+      )
+      (one Unknown (Read_failed (Known Reset_required)))
+  ; Alcotest.test_case "a failed read's cause names a known kind" `Quick
+      (fun () ->
+        Alcotest.(check string)
+          "cause" "the read of its creatable vGPU types failed: reset_required"
+          (string_of_cause (Read_failed (Known Reset_required)))
+    )
+  ; Alcotest.test_case "a failed read's cause does not repeat an unknown kind"
+      `Quick (fun () ->
+        let cause = string_of_cause (Read_failed (Unknown "<script>")) in
+        Alcotest.(check bool)
+          "the helper's text is not in the cause" false
+          (Astring.String.is_infix ~affix:"<script>" cause)
+    )
+  ; case
+      "an empty list with a page of the type map lost is unknown, not healthy"
+      ~holdings:(unused [3]) map_with_a_page_lost
+      (one Unknown Type_map_not_read)
   ]
 
 let no_verdict =
@@ -699,7 +795,7 @@ let whole_cards =
            }
          )
       )
-      (one Unknown Not_read)
+      (one Unknown (Read_failed (Known Library_too_old)))
   ]
 
 let health_alone () =
@@ -820,6 +916,7 @@ let test =
   @ stuck
   @ never_stuck
   @ not_read
+  @ failed_reads
   @ no_verdict
   @ whole_cards
   @ [

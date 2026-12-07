@@ -70,12 +70,15 @@ type holding =
     then [Healthy], then the one for [Wedged] *)
 type cause =
   | Not_read  (** its creatable vGPU types were not read *)
+  | Read_failed of Gpumon_interface.Partition_helper.V1_0.Kind.t
+      (** the read of its creatable vGPU types, or of the whole section,
+          failed for this kind, such as [reset_required] *)
   | No_compute_instance
       (** it lists none and has no compute instance: no VM can start there,
           which is not the fault this verdict finds *)
   | Type_map_not_read
       (** it lists none, and the reply gives no vGPU type's GPU instance
-          profile *)
+          profile, or some page's profiles could not be read *)
   | Vgpu_map_not_read  (** it lists none, and NVIDIA's map was not read *)
   | Map_names_no_instance
       (** it lists none, and NVIDIA's map has a vGPU on a GPU instance the
@@ -116,8 +119,9 @@ type report = private {
   ; asked: bool  (** the run asked for the creatable section *)
   ; backend: Gpumon_interface.Partition_helper.V1_0.Envelope.Backend.t option
   ; creatable: Gpumon_interface.Partition_helper.V1_0.Creatable.view option
-  ; type_profiles:
-      Gpumon_interface.Partition_helper.V1_0.Geometry.type_profile list
+  ; type_map:
+      Gpumon_interface.Partition_helper.V1_0.Geometry.type_profile list option
+        (** [None] unless every page's profiles were read *)
   ; vgpus: Gpumon_interface.Partition_helper.V1_0.Vgpu.entry list option
   ; holdings: (int * holding) list
         (** by slot; a slot left out is [Not_recorded] *)

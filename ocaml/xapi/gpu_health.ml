@@ -33,6 +33,7 @@ type holding = Not_recorded | Unused | Used
 
 type cause =
   | Not_read
+  | Read_failed of Wire.Kind.t
   | No_compute_instance
   | Type_map_not_read
   | Vgpu_map_not_read
@@ -48,6 +49,13 @@ type cause =
 let string_of_cause = function
   | Not_read ->
       "its creatable vGPU types were not read"
+  | Read_failed (Known _ as kind) ->
+      "the read of its creatable vGPU types failed: "
+      ^ Probe.string_of_reason (Helper kind)
+  | Read_failed (Unknown _) ->
+      (* The helper's own text, which is not checked, is not repeated *)
+      "the read of its creatable vGPU types failed for a kind xapi does not \
+       know"
   | No_compute_instance ->
       "it lists no creatable vGPU type and has no compute instance"
   | Type_map_not_read ->
@@ -100,7 +108,7 @@ type report = {
   ; asked: bool
   ; backend: Wire.Envelope.Backend.t option
   ; creatable: Wire.Creatable.view option
-  ; type_profiles: Wire.Geometry.type_profile list
+  ; type_map: Wire.Geometry.type_profile list option
   ; vgpus: Wire.Vgpu.entry list option
   ; holdings: (int * holding) list
 }
@@ -112,7 +120,7 @@ let report ~holdings (reply : Probe.reply) =
   ; asked= List.mem creatable reply.request.sections
   ; backend= Probe.ask Backend reply
   ; creatable= Probe.ask Creatable reply
-  ; type_profiles= Probe.ask Type_profiles reply
+  ; type_map= Probe.ask Type_map reply
   ; vgpus= Probe.ask Vgpus reply
   ; holdings
   }
@@ -144,7 +152,6 @@ let not_read_cause : Wire.Creatable.not_read -> cause = function
   | Section_absent
   | Section_malformed
   | Section_not_attempted
-  | Section_failed _
   | Section_status_unknown _
   | No_entry
   | Duplicate_entry
@@ -154,6 +161,8 @@ let not_read_cause : Wire.Creatable.not_read -> cause = function
   | Entry_status_unknown _
   | Out_of_range ->
       Not_read
+  | Section_failed kind ->
+      Read_failed kind
 
 (* NVIDIA's map places a vGPU on the GPU instance *)
 let holds_vgpu vgpus gi_id =
@@ -204,20 +213,21 @@ let nothing_listed report (gi : Wire.Geometry.gpu_instance) =
             | Null ->
                 false
           )
-          report.type_profiles
+          (Option.value ~default:[] report.type_map)
       in
-      match (gi.compute_instances, report.type_profiles, report.vgpus) with
+      match (gi.compute_instances, report.type_map, report.vgpus) with
       | [], _, _ ->
           (Unknown, No_compute_instance)
-      | _ :: _, [], _ ->
+      | _ :: _, (None | Some []), _ ->
           (Unknown, Type_map_not_read)
-      | _ :: _, _ :: _, _ when not used_by_a_type ->
+      | _ :: _, Some (_ :: _), _ when not used_by_a_type ->
           (Healthy, Hosts_no_type)
-      | _ :: _, _ :: _, None ->
+      | _ :: _, Some (_ :: _), None ->
           (Unknown, Vgpu_map_not_read)
-      | _ :: _, _ :: _, Some vgpus when names_another_instance report vgpus ->
+      | _ :: _, Some (_ :: _), Some vgpus
+        when names_another_instance report vgpus ->
           (Unknown, Map_names_no_instance)
-      | _ :: _, _ :: _, Some _ -> (
+      | _ :: _, Some (_ :: _), Some _ -> (
         match holding_of report gi.gi_id with
         | Not_recorded ->
             (Unknown, Not_on_record)
@@ -236,8 +246,8 @@ let classify_gpu_instance report (gi : Wire.Geometry.gpu_instance) =
       (Unknown, Not_read)
   | Some (Not_read cause) ->
       (Unknown, not_read_cause cause)
-  | Some (Failed _) ->
-      (Unknown, Not_read)
+  | Some (Failed {kind; _}) ->
+      (Unknown, Read_failed kind)
   | Some (Listed (_ :: _)) ->
       (Healthy, Listed)
   | Some (Listed []) ->
