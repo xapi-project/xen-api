@@ -540,6 +540,8 @@ let pool_migrate_unwrapped ~mark_moved ~__context ~vm ~host ~options =
             Xapi_xenops.transform_xenops_exn ~__context ~vm queue_name
               (fun () ->
                 let verify_cert = Stunnel_client.pool () in
+                Xapi_xenops.Xenopsd_metadata.refresh_before_move ~__context
+                  ~self:vm ~intra_pool:true ;
                 migrate_with_retry ~__context ~queue_name ~dbg ~vm_uuid
                   ~xenops_vdi_map:[] ~xenops_vif_map:[] ~xenops_vgpu_map
                   ~xenops_url ~compress ~verify_cert ~localhost_migration ;
@@ -1797,6 +1799,8 @@ let migrate_send_unwrapped ~mark_moved ~__context ~vm ~dest ~live:_ ~vdi_map
                   None
               in
               let dbg = Context.string_of_task __context in
+              Xapi_xenops.Xenopsd_metadata.refresh_before_move ~__context
+                ~self:vm ~intra_pool:is_intra_pool ;
               migrate_with_retry ~__context ~queue_name ~dbg ~vm_uuid
                 ~xenops_vdi_map ~xenops_vif_map ~xenops_vgpu_map
                 ~xenops_url:remote.xenops_url ~compress ~verify_cert

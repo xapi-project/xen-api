@@ -154,6 +154,20 @@ let test_a_resident_partition_that_is_gone_pins_nothing () =
     "the arguments are unchanged" "other=1"
     (start_args ~__context ~resident:row ~scheduled:Ref.null "other=1")
 
+(* Fault: unpinning drops other arguments, or keeps the id *)
+let test_unpinning_drops_only_the_instance_id () =
+  List.iter
+    (fun (given, expected) ->
+      Alcotest.(check string) given expected (P.without_instance_id given)
+    )
+    [
+      ("other=1,mig-gpu-instance-id=3", "other=1")
+    ; ("mig-gpu-instance-id=3", "")
+    ; ("a=1, mig-gpu-instance-id=3 ,b=2", "a=1,b=2")
+    ; ("other=1", "other=1")
+    ; ("", "")
+    ]
+
 let test =
   [
     ( "a start on a present row passes its GPU-instance id"
@@ -195,5 +209,9 @@ let test =
   ; ( "a resident partition that is gone pins nothing"
     , `Quick
     , test_a_resident_partition_that_is_gone_pins_nothing
+    )
+  ; ( "unpinning drops only the GPU-instance id"
+    , `Quick
+    , test_unpinning_drops_only_the_instance_id
     )
   ]

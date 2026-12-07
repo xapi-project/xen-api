@@ -158,6 +158,11 @@ val resolve_ref :
     a migration, the generation describes the reservation, so the resident
     reference's generation check compares against the wrong card. *)
 
+val holds_partition : __context:Context.t -> self:API.ref_VGPU -> bool
+(** Whether either of [self]'s references is set, whatever it names now. For
+    a caller that only needs to know whether there is a partition's id to
+    refresh; a caller that acts on the partition uses {!resolve_ref} *)
+
 val string_of_binding : binding -> string
 
 val string_of_resolution : resolution -> string
@@ -390,6 +395,9 @@ val start_extra_args_of_record :
   __context:Context.t -> Db_actions.vGPU_t -> string
 (** {!start_extra_args} for a VGPU's record: its partition references and its
     [extra_args], read here so that no other module reads the references *)
+
+val without_instance_id : string -> string
+(** [extra_args] with any GPU-instance id left out *)
 
 val assert_placement :
      card:[`PGPU] Ref.t

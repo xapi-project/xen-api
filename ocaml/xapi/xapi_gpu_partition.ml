@@ -57,6 +57,10 @@ let set_binding ~__context ~self binding ~value =
   | Scheduled ->
       Db.VGPU.set_scheduled_to_be_resident_on_partition ~__context ~self ~value
 
+let holds_partition ~__context ~self =
+  get_binding ~__context ~self Scheduled <> Ref.null
+  || get_binding ~__context ~self Resident <> Ref.null
+
 (* The card-level reference a partition reference has to agree with. *)
 let card_of_binding ~__context ~self = function
   | Resident ->
@@ -1056,6 +1060,11 @@ let split_args extra_args =
   String.split_on_char ',' extra_args
   |> List.map String.trim
   |> List.filter (fun arg -> not (String.equal arg ""))
+
+let without_instance_id extra_args =
+  split_args extra_args
+  |> List.filter (fun arg -> not (is_instance_id_argument arg))
+  |> String.concat ","
 
 (* The partition whose GPU-instance id is pinned: the one the VGPU is booked
    on for a start or a move, else the one it runs on. Only a booking is

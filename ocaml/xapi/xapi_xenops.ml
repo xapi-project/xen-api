@@ -1504,6 +1504,20 @@ let id_of_vm ~__context ~self = Db.VM.get_uuid ~__context ~self
    devices into the domain's stored config; that stored function is also
    what a failed migration restores VGPU.PCI from. A vGPU without a
    function, and other PCI devices, are pushed as they are. *)
+(* The metadata with no vGPU pinned to a GPU instance *)
+let without_instance_ids (md : Metadata.t) =
+  let unpinned (vgpu : Vgpu.t) =
+    match vgpu.Vgpu.implementation with
+    | Vgpu.Nvidia nvidia ->
+        let extra_args =
+          Xapi_gpu_partition.without_instance_id nvidia.Vgpu.extra_args
+        in
+        {vgpu with implementation= Vgpu.Nvidia {nvidia with extra_args}}
+    | Vgpu.GVT_g _ | Vgpu.MxGPU _ | Vgpu.Empty ->
+        vgpu
+  in
+  {md with Metadata.vgpus= List.map unpinned md.Metadata.vgpus}
+
 let keep_running_vfs ~(stored : Vgpu.t list) (md : Metadata.t) =
   let kept (vgpu : Vgpu.t) =
     match
@@ -1890,7 +1904,7 @@ module Xenopsd_metadata = struct
     let@ __context = Context.with_tracing ~__context __FUNCTION__ in
     with_lock metadata_m (fun () -> delete_nolock ~__context id)
 
-  let update ~__context ~self =
+  let update ?(pins = `Booked) ~__context ~self () =
     let@ __context = Context.with_tracing ~__context __FUNCTION__ in
     let id = id_of_vm ~__context ~self in
     let queue_name = queue_of_vm ~__context ~self in
@@ -1898,6 +1912,9 @@ module Xenopsd_metadata = struct
         let dbg = Context.string_of_task_and_tracing __context in
         if vm_exists_in_xenopsd queue_name dbg id then
           let md = create_metadata ~__context ~self in
+          let md =
+            match pins with `Booked -> md | `None -> without_instance_ids md
+          in
           let md =
             if
               List.for_all
@@ -1925,6 +1942,27 @@ module Xenopsd_metadata = struct
             |> Client.TASK.destroy_on_finish dbg
           )
     )
+
+  (* The receiving xenopsd builds a moving VM's vGPUs from the metadata this
+     host stored, with only their PCI addresses mapped, so the destination's
+     GPU-instance ids are the ones pushed here last. A refresh on an event on
+     the VM may or may not have run since the destination was booked, so the
+     metadata is pushed again before the VM is sent: with the booked
+     instance's id within the pool, and with none to another pool, whose
+     booking this pool does not know. A VM none of whose vGPUs holds a
+     partition is not touched *)
+  let refresh_before_move ~__context ~self ~intra_pool =
+    let holds_partition vgpu =
+      Xapi_gpu_partition.holds_partition ~__context ~self:vgpu
+    in
+    if List.exists holds_partition (Db.VM.get_VGPUs ~__context ~self) then
+      let pins =
+        if intra_pool then
+          `Booked
+        else
+          `None
+      in
+      update ~pins ~__context ~self ()
 end
 
 let add_caches id =
@@ -3553,7 +3591,7 @@ let events_from_xapi () =
                           debug "Event on VM %s; resident_here = %b" id
                             resident_here ;
                           if resident_here then
-                            Xenopsd_metadata.update ~__context ~self:vm
+                            Xenopsd_metadata.update ~__context ~self:vm ()
                             |> ignore
                         with
                         | e when not (Db.is_valid_ref __context vm) ->
@@ -3770,7 +3808,7 @@ let set_resident_on ~__context ~self =
   refresh_vm ~__context ~self ;
   !trigger_xenapi_reregister () ;
   (* Any future XenAPI updates will trigger events, but we might have missed one so: *)
-  Xenopsd_metadata.update ~__context ~self
+  Xenopsd_metadata.update ~__context ~self ()
 
 let update_debug_info __context t =
   let@ __context = Context.with_tracing ~__context __FUNCTION__ in
