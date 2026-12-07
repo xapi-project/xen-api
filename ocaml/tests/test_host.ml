@@ -1776,17 +1776,35 @@ let with_rebuild_at_start value f =
     ~finally:(fun () -> Xapi_globs.gpu_partition_rebuild_at_start := configured)
     f
 
-(* Planted fault: [sync_gpu_partitioning] ignores its switch, so a start with
-   the rebuild off still makes every card owed *)
-let xapis_start_with_the_rebuild_off_requests_no_card () =
+let start_with_the_rebuild_off ~status =
   let __context = make_test_database () in
+  Db.Host.set_gpu_partitioning_status ~__context
+    ~self:(Helpers.get_localhost ~__context)
+    ~value:status ;
   Atomic.set Xapi_host.every_card_requested false ;
   with_rebuild_at_start false (fun () ->
       Xapi_host.sync_gpu_partitioning ~__context
   ) ;
+  Atomic.exchange Xapi_host.every_card_requested false
+
+(* Planted fault: [sync_gpu_partitioning] ignores its switch, so a start with
+   the rebuild off still makes every card owed *)
+let xapis_start_with_the_rebuild_off_requests_no_card () =
   Alcotest.(check bool)
     "no card is requested" false
-    (Atomic.exchange Xapi_host.every_card_requested false)
+    (start_with_the_rebuild_off ~status:`active)
+
+(* Planted fault: the switch also drops the catch-up of a pool switch-on that
+   the host missed while it was down, whose cards then stay as they were *)
+let a_start_that_missed_the_pools_switch_on_requests_every_card () =
+  List.iter
+    (fun status ->
+      Alcotest.(check bool)
+        (API.host_gpu_partitioning_status_to_string status)
+        true
+        (start_with_the_rebuild_off ~status)
+    )
+    [`inactive; `entering; `leaving; `not_reported]
 
 (* Planted fault: the start's switch also turns off the pool's switch-on, which
    is a request that an administrator makes *)
@@ -2089,6 +2107,9 @@ let owed_request_tests =
     ; ("xapi's start requests every card", xapis_start_requests_every_card)
     ; ( "xapi's start with the rebuild off requests no card"
       , xapis_start_with_the_rebuild_off_requests_no_card
+      )
+    ; ( "a start that missed the pool's switch-on requests every card"
+      , a_start_that_missed_the_pools_switch_on_requests_every_card
       )
     ; ( "the pool's switch-on requests every card with the rebuild off"
       , the_pools_switch_on_requests_every_card_with_the_rebuild_off
