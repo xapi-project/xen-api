@@ -8,9 +8,9 @@ division, how a script tells the states of a GPU apart, and what an operator
 should do in each state.
 
 Everything here is read from the pool database. No `xe` read talks to the
-GPU: the host records what it read from each GPU when xapi starts, when a
-GPU's partitions are changed, and on `xe pgpu-scan`. A value can therefore be
-older than the GPU.
+GPU: the host records what it read each time it reads a GPU, for example when
+the GPU's partitions are changed or on `xe pgpu-scan`. A value can therefore
+be older than the GPU.
 
 ## What xe shows
 
@@ -19,7 +19,7 @@ On a pGPU (`xe pgpu-list`, `xe pgpu-param-list`, `xe pgpu-param-get`):
 | Field | Meaning |
 |---|---|
 | `partition-mode` | Whether and how the GPU is divided. One token, from the list below |
-| `partitions` | The partitions the GPU was divided into at its last good read, as partition uuids |
+| `partitions` | The GPU's partition records, as partition uuids, in every `state`: a partition being made or removed is listed too |
 | `supported-partition-profiles` | The partition profiles the GPU can be divided into when it holds no partition |
 | `remaining-partition-profiles` | The profiles that still fit in what is left of the GPU |
 | `partition-mode-intent` | What an administrator asked for (the only field here that can be set) |
@@ -57,8 +57,8 @@ else is needed, and no free text is parsed:
 
 | State | `partition-mode` | `partitions` | What to do |
 |---|---|---|---|
-| Partitioned | `enabled` | not empty | Nothing. To match a partition with `nvidia-smi mig -lgi`, compare `vendor-slot-id` with "Instance ID" and `profile-id` with "Profile ID" |
-| Enabled, none made | `enabled` | empty | Make partitions with `xe gpu-partition-create pgpu-uuid=<pgpu> profile=<profile>`, choosing from `remaining-partition-profiles` |
+| Partitioned | `enabled` | not empty | Nothing. Partitions in `state` `pending` or `destroying` are not (or no longer) on the GPU: list those that are with `xe gpu-partition-list pgpu-uuid=<pgpu> state=present`. To match a partition with `nvidia-smi mig -lgi`, compare `vendor-slot-id` with "Instance ID" and `profile-id` with "Profile ID" |
+| Enabled, none made | `enabled` | empty | Make partitions with `xe gpu-partition-create pgpu-uuid=<pgpu> profile="MIG 1g.24gb"`, choosing a profile from `remaining-partition-profiles`. Profile names hold spaces: quote them, and split that set on `; ` only |
 | Could not be read | `unknown` or `possibly_enabled` | as last read | See below. **"Could not be read" does not mean that the partitions are gone** |
 | Cannot be partitioned | `not_supported` | empty | Nothing: this GPU has no partitions. Use whole-GPU vGPU types or passthrough |
 
@@ -70,7 +70,7 @@ The other tokens are states of their own:
 | `enable_on_reboot` | Division is requested, and takes effect when the host reboots | Reboot the host when convenient |
 | `disable_on_reboot` | A return to an undivided GPU is requested, and takes effect when the host reboots | Reboot the host when convenient |
 | `not_checked` | By design, the host does not read this GPU: it does not manage partitions of this kind of GPU, or the GPU is not bound to its vendor's driver, for example while it is passed through to a VM. A host's on-board display adapter reads this way | Nothing |
-| `not_in_use` | GPU partitioning is not in use on this GPU's host, or the GPU has not been read since it was added | Check the host's `gpu-partitioning-status` and `gpu-partitioning-reason` |
+| `not_in_use` | GPU partitioning is not in use on this GPU's host, or the GPU has not been read since it was added or since the host booted. In a pool being upgraded, the GPUs of a host whose XenServer is older than the feature read this way | Check the host's `gpu-partitioning-status` and `gpu-partitioning-reason`. After a boot, wait for the host to read its GPUs |
 
 A script must treat a token it does not know as "could not be read", never as
 "no partitions".
@@ -80,9 +80,10 @@ and on a full GPU: `partition-mode` (`disabled` or `enabled`) tells them apart.
 
 ### When a GPU could not be read
 
-`unknown` means that the host's last attempt to read the GPU failed, or has
-not finished since xapi started. `possibly_enabled` means the same for a GPU
-that was divided, or was being divided, when the read failed: it may still be
+`unknown` means that the host's last attempt to read the GPU failed.
+`possibly_enabled` means that the GPU was divided, or was being divided, and
+has not been read as undivided since: a read failed, a change to its division
+did not finish, or the host booted and has not read it yet. It may still be
 divided.
 
 The partitions listed are the ones the last good read found. They are kept
@@ -93,16 +94,17 @@ no longer exist on the GPU.
 
 What to do:
 
-1. Wait a little: right after xapi starts, every GPU reads `unknown` until the
-   host has read it.
-2. Read the GPU again: `xe pgpu-scan host-uuid=<host> uuid=<pgpu>`, then look
-   at `partition-mode` again. The host's log names the reason of a failed
-   read.
-3. Check the host's `gpu-partitioning-status` and `gpu-partitioning-reason`.
+1. After a host boot, wait a little: the host reads its GPUs once it has
+   started.
+2. Check the host's `gpu-partitioning-status` and `gpu-partitioning-reason`.
    A reason that concerns the host (a missing helper or driver, for example)
-   makes every GPU of that host read `unknown`.
-4. In a pool being upgraded, a host whose XenServer is older than the feature
-   does not read its GPUs: they keep the value they were created with.
+   makes every GPU of that host unreadable.
+3. Have the GPU read again: `xe pgpu-scan host-uuid=<host> uuid=<pgpu>`, then
+   look at `partition-mode` again. The host's log names the reason of a failed
+   read. **This scan also applies the GPU's stored partitioning setting**
+   (`partition-mode-intent`), which can change the GPU's division; with
+   `with-gpu-partitioning=no` it applies nothing, but does not read the GPU's
+   division either.
 
 ### A limit of the states shown
 
