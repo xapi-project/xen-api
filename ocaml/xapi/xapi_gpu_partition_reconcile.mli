@@ -69,6 +69,9 @@ val string_of_instance :
     with no row. The other writes of {!apply_manual} are the same under both *)
 type new_rows = [`Record | `Withhold]
 
+val rows_of : __context:Context.t -> self:API.ref_PGPU -> row list
+(** The rows that the database holds for the GPU [self] *)
+
 val unrecorded :
      __context:Context.t
   -> self:API.ref_PGPU
