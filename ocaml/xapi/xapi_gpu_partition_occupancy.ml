@@ -131,8 +131,9 @@ let take ~vgpu_type ~slots = function
 (* How a vGPU with no partition booked is given one. [Best_fit] is the slot
    the chooser would give, for the vGPUs a dry run has placed. A vGPU running
    on the GPU went where the driver put it, which no read shows: [Whole] takes
-   all of an empty partition when there is one, so that the count is never
-   more than the GPU has. *)
+   all of an empty partition, and when none is left the GPU is not judged. A
+   slot guessed next to a booked vGPU could be one the driver gave to another
+   type, so the count could be more than the GPU has. *)
 type placement = Best_fit | Whole
 
 (* A time-sliced vGPU holds no partition. A partition-backed one that cannot
@@ -161,11 +162,19 @@ let place ~__context ~how rows vgpu =
         (function i, {occupancy= Capacity.Empty; _} -> Some i | _ -> None)
         serving
     in
-    let chosen =
+    let* chosen, slots =
       match (how, empty) with
       | Whole, Some i ->
-          Some (i, request.weight)
-      | Whole, None | Best_fit, _ ->
+          Ok (i, request.weight)
+      | Whole, None ->
+          Error
+            (Printf.sprintf
+               "vGPU %s runs on the GPU with no partition booked, and no empty \
+                partition of its profile is left for it: which partition the \
+                driver gave it cannot be told"
+               (Ref.string_of vgpu)
+            )
+      | Best_fit, _ ->
           List.map
             (fun (i, row) ->
               ({Capacity.profile= request.profile; occupancy= row.occupancy}, i)
@@ -174,24 +183,22 @@ let place ~__context ~how rows vgpu =
           |> fun geometry ->
           Capacity.choose_instance ~geometry ~request
           |> Option.map (fun i -> (i, 1))
+          |> Option.to_result
+               ~none:
+                 (Printf.sprintf "vGPU %s has no free partition left for it"
+                    (Ref.string_of vgpu)
+                 )
     in
-    match chosen with
-    | None ->
-        Error
-          (Printf.sprintf "vGPU %s has no free partition left for it"
-             (Ref.string_of vgpu)
-          )
-    | Some (chosen, slots) ->
-        Ok
-          (List.mapi
-             (fun i row ->
-               if i = chosen then
-                 {row with occupancy= take ~vgpu_type ~slots row.occupancy}
-               else
-                 row
-             )
-             rows
-          )
+    Ok
+      (List.mapi
+         (fun i row ->
+           if i = chosen then
+             {row with occupancy= take ~vgpu_type ~slots row.occupancy}
+           else
+             row
+         )
+         rows
+      )
 
 (* The GPU's present rows with every vGPU it holds placed, or why a vGPU
    cannot be *)

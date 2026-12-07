@@ -52,14 +52,15 @@ val instances :
 
     A partition-backed vGPU that the GPU holds (resident or scheduled) with no
     binding to one of its present partitions went where the driver put it,
-    which no read shows: it takes all of an empty partition of its profile
-    when there is one, else a slot as {!Gpu.Gpu_capacity.choose_instance}
-    gives it, so that the count is never more than the GPU has. Then each of
+    which no read shows: it takes all of an empty partition of its profile, so
+    that the count is never more than the GPU has. Then each of
     [pre_allocated] (vGPUs a dry run has placed on [pgpu] but not booked) takes
     the slot the chooser would give it, in turn.
 
     Empty when one of those vGPUs cannot be placed: its type cannot be counted,
-    or no partition is left for it. {!geometry} then says why. *)
+    no empty partition of its profile is left for a vGPU running with none
+    booked, or no slot is left for a dry run's vGPU. {!geometry} then says
+    why. *)
 
 val geometry :
      __context:Context.t
