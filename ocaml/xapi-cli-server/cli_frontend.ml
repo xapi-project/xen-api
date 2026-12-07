@@ -3527,7 +3527,9 @@ let rec cmdtable_data : (string * cmd_spec) list =
            uuid. The profile is one of the pGPU's remaining-partition-profiles \
            (see xe pgpu-param-list), for example \"MIG 1g.5gb\". By default \
            the partition starts at the lowest free slice; placement-start \
-           chooses another valid start."
+           chooses another valid start. The places in use are the partitions' \
+           placement-start and placement-size (see xe gpu-partition-list \
+           pgpu-uuid=<uuid> params=placement-start,placement-size)."
       ; implementation= No_fd Cli_operations.gpu_partition_create
       ; flags= []
       }

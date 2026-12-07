@@ -4837,6 +4837,16 @@ let gpu_partition_record rpc session_id gpu_partition =
       ; make_field ~name:"profile"
           ~get:(fun () -> (x ()).API.gPU_partition_profile)
           ()
+      ; make_field ~name:"placement-start"
+          ~get:(fun () ->
+            Int64.to_string (x ()).API.gPU_partition_placement_start
+          )
+          ()
+      ; make_field ~name:"placement-size"
+          ~get:(fun () ->
+            Int64.to_string (x ()).API.gPU_partition_placement_size
+          )
+          ()
       ; make_field ~name:"vendor-slot-id"
           ~get:(fun () ->
             Int64.to_string (x ()).API.gPU_partition_vendor_slot_id
