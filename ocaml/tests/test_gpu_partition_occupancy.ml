@@ -246,6 +246,60 @@ let test_a_holder_that_cannot_be_placed_makes_the_gpu_unjudgeable () =
   let _ = Test_common.make_vgpu ~__context ~_type:t ~resident_on:no_room () in
   check "no partition left for it" no_room
 
+(* Booked rows next to unbooked vGPUs of two types of one profile, each type
+   two to a partition: row 0 empty, row 1 holds a booked T, row 2 a booked Y,
+   and an unbooked T and an unbooked Y run on the card. The driver may have put
+   the unbooked T on row 1 and the unbooked Y on row 0, which leaves no room for
+   T anywhere. Fault: the second unbooked vGPU, finding no empty row, is given a
+   best-fit slot, so one slot for T is counted that the card may not have *)
+let test_unbooked_holders_with_no_empty_row_left_are_not_guessed () =
+  let __context = Test_common.make_test_database () in
+  let pgpu = card ~__context () in
+  let t = partition_type ~__context ~max_vgpus:2L () in
+  let y = partition_type ~__context ~max_vgpus:2L () in
+  let _row0 = row ~__context ~pgpu 0L in
+  let row1 = row ~__context ~pgpu 1L in
+  let row2 = row ~__context ~pgpu 2L in
+  let _ =
+    Test_common.make_vgpu ~__context ~_type:t ~resident_on:pgpu
+      ~resident_on_partition:row1 ()
+  in
+  let _ =
+    Test_common.make_vgpu ~__context ~_type:y ~resident_on:pgpu
+      ~resident_on_partition:row2 ()
+  in
+  (* resident holders are placed before scheduled ones *)
+  let _ = Test_common.make_vgpu ~__context ~_type:t ~resident_on:pgpu () in
+  let _ =
+    Test_common.make_vgpu ~__context ~_type:y ~scheduled_to_be_resident_on:pgpu
+      ()
+  in
+  let r = request ~__context t in
+  Alcotest.(check bool)
+    "the card cannot be judged" true
+    (is_unreadable (O.geometry ~__context ~pgpu r)) ;
+  Alcotest.(check int)
+    "no partition is offered" 0
+    (List.length (O.instances ~__context ~pgpu r))
+
+(* Fault: a vGPU destroyed while the GPU is read is looked up again and its
+   absence escapes as an exception, so the GPU is refused for a database race
+   instead of being counted without it *)
+let test_a_vgpu_destroyed_while_reading_holds_nothing () =
+  let __context = Test_common.make_test_database () in
+  let pgpu = card ~__context () in
+  let t = partition_type ~__context () in
+  let _ = row ~__context ~pgpu 0L in
+  let gone = Ref.make () in
+  check_occupancy ~__context ~pgpu ~pre_allocated:[gone] t ["0:0"]
+    "it takes no slot" ;
+  Alcotest.(check (option int))
+    "the GPU is judged without it" (Some 1)
+    (C.free_slots
+       (O.geometry ~__context ~pgpu ~pre_allocated:[gone] (request ~__context t))
+       (request ~__context t)
+    )
+
 (* Fault: the dry run's placements are ignored, so a VM's second vGPU is
    admitted to the slot its first one took *)
 let test_pre_allocated_vgpus_are_placed_in_turn () =
@@ -325,60 +379,6 @@ let test_free_slots_and_the_chooser_agree () =
   in
   agree "the only row bound to another type" taken
 
-(* Booked rows next to unbooked vGPUs of two types of one profile, each type
-   two to a partition: row 0 empty, row 1 holds a booked T, row 2 a booked Y,
-   and an unbooked T and an unbooked Y run on the card. The driver may have put
-   the unbooked T on row 1 and the unbooked Y on row 0, which leaves no room for
-   T anywhere. Fault: the second unbooked vGPU, finding no empty row, is given a
-   best-fit slot, so one slot for T is counted that the card may not have *)
-let test_unbooked_holders_with_no_empty_row_left_are_not_guessed () =
-  let __context = Test_common.make_test_database () in
-  let pgpu = card ~__context () in
-  let t = partition_type ~__context ~max_vgpus:2L () in
-  let y = partition_type ~__context ~max_vgpus:2L () in
-  let _row0 = row ~__context ~pgpu 0L in
-  let row1 = row ~__context ~pgpu 1L in
-  let row2 = row ~__context ~pgpu 2L in
-  let _ =
-    Test_common.make_vgpu ~__context ~_type:t ~resident_on:pgpu
-      ~resident_on_partition:row1 ()
-  in
-  let _ =
-    Test_common.make_vgpu ~__context ~_type:y ~resident_on:pgpu
-      ~resident_on_partition:row2 ()
-  in
-  (* resident holders are placed before scheduled ones *)
-  let _ = Test_common.make_vgpu ~__context ~_type:t ~resident_on:pgpu () in
-  let _ =
-    Test_common.make_vgpu ~__context ~_type:y ~scheduled_to_be_resident_on:pgpu
-      ()
-  in
-  let r = request ~__context t in
-  Alcotest.(check bool)
-    "the card cannot be judged" true
-    (is_unreadable (O.geometry ~__context ~pgpu r)) ;
-  Alcotest.(check int)
-    "no partition is offered" 0
-    (List.length (O.instances ~__context ~pgpu r))
-
-(* Fault: a vGPU destroyed while the GPU is read is looked up again and its
-   absence escapes as an exception, so the GPU is refused for a database race
-   instead of being counted without it *)
-let test_a_vgpu_destroyed_while_reading_holds_nothing () =
-  let __context = Test_common.make_test_database () in
-  let pgpu = card ~__context () in
-  let t = partition_type ~__context () in
-  let _ = row ~__context ~pgpu 0L in
-  let gone = Ref.make () in
-  check_occupancy ~__context ~pgpu ~pre_allocated:[gone] t ["0:0"]
-    "it takes no slot" ;
-  Alcotest.(check (option int))
-    "the GPU is judged without it" (Some 1)
-    (C.free_slots
-       (O.geometry ~__context ~pgpu ~pre_allocated:[gone] (request ~__context t))
-       (request ~__context t)
-    )
-
 let test =
   [
     ( "serves needs both ids known and equal"
@@ -410,6 +410,14 @@ let test =
     , `Quick
     , test_a_holder_that_cannot_be_placed_makes_the_gpu_unjudgeable
     )
+  ; ( "unbooked holders with no empty row left are not guessed"
+    , `Quick
+    , test_unbooked_holders_with_no_empty_row_left_are_not_guessed
+    )
+  ; ( "a vGPU destroyed while reading holds nothing"
+    , `Quick
+    , test_a_vgpu_destroyed_while_reading_holds_nothing
+    )
   ; ( "pre-allocated vGPUs are placed in turn"
     , `Quick
     , test_pre_allocated_vgpus_are_placed_in_turn
@@ -421,13 +429,5 @@ let test =
   ; ( "free slots and the chooser agree"
     , `Quick
     , test_free_slots_and_the_chooser_agree
-    )
-  ; ( "unbooked holders with no empty row left are not guessed"
-    , `Quick
-    , test_unbooked_holders_with_no_empty_row_left_are_not_guessed
-    )
-  ; ( "a vGPU destroyed while reading holds nothing"
-    , `Quick
-    , test_a_vgpu_destroyed_while_reading_holds_nothing
     )
   ]
