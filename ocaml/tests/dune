@@ -10,7 +10,7 @@
       test_ref test_xapi_helpers test_vm_group
       test_livepatch test_rpm test_updateinfo test_storage_smapiv1_wrapper test_storage_quicktest test_observer
       test_pool_periodic_update_sync test_pkg_mgr test_tar_ext test_pool_repository test_sr_allowed_operations
-      test_vgpu_refusal test_nvml_detach))
+      test_vgpu_refusal test_nvml_detach test_gpu_divide_trace))
   (libraries
     alcotest
     angstrom
@@ -174,6 +174,26 @@
    xapi-types
    xapi_internal
 ))
+
+;; Enables tracing and exports spans to files, which are global to the process
+(test
+ (name test_gpu_divide_trace)
+ (package xapi)
+ (modes exe)
+ (modules test_gpu_divide_trace)
+ (deps ../perf-budgets/budgets.json)
+ (libraries
+   alcotest
+   astring
+   perf_budgets
+   tests_common
+   tracing
+   uuid
+   unix
+   xapi-stdext-unix
+   xapi-tracing-export
+   xapi-types
+   xapi_internal))
 
 (test
 (name test_observer)
