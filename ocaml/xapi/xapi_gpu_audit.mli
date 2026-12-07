@@ -20,11 +20,11 @@
     destination is wherever the observers export to. It is not a durable
     audit log.
 
-    The subject of a span is read {e before} the change runs. A [subject] can
-    only be built by the functions below, which read the database when they
-    are called, and {!with_span} takes one as an argument: so the subject is
-    always the state before the body ran, never the state that a destroy has
-    already erased. *)
+    The subject of a span is read when the span opens, {e before} the change
+    runs. A [subject] can only be built by the functions below, and
+    {!with_span} reads it, when the gate is on, before it calls the body: so
+    the subject is always the state before the body ran, never the state that
+    a destroy has already erased. Build it outside the body. *)
 
 (** The closed set of audited events. *)
 type event =
@@ -36,7 +36,8 @@ type event =
 
 val span_name : event -> string
 
-(** What an event is about, as read before it runs. *)
+(** What an event is about. Its fields are read once, by {!with_span} before
+    the body runs, or by {!attributes_of_subject}. *)
 type subject
 
 val of_partition : __context:Context.t -> API.ref_GPU_partition -> subject
@@ -102,6 +103,9 @@ module For_test : sig
   (** [capture f] runs [f] with every span recorded in a list instead of being
       traced, and gives how [f] ended and the list in order. The gate
       {!audit_enabled} is not changed. *)
+
+  val is_read : subject -> bool
+  (** Whether the subject's fields have been read. *)
 
   val with_failing_sink : [`Start | `Finish] -> (unit -> 'a) -> 'a
   (** [with_failing_sink at f] runs [f] with a sink that raises when a span

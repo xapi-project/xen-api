@@ -492,7 +492,7 @@ let assert_partitioning_active ~__context ~host =
       ]
 
 let destroy ~__context ~self ~read ~write ~hold ~card_occupied =
-  (* the row is read now, before the call can delete it *)
+  (* the row is read when the span opens, before the call can delete it *)
   let subject = Xapi_gpu_audit.of_partition ~__context self in
   Xapi_gpu_audit.with_span ~__context Partition_destroy subject @@ fun () ->
   Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled ~__context ;

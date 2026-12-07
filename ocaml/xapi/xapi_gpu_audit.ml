@@ -24,10 +24,11 @@ let span_name = function
   | Partition_mode_change ->
       "pgpu.partition_mode_change"
 
-(* The attributes, read once, when the subject is built *)
-type subject = (string * string) list
+(* The attributes, read when the span opens: [with_span] forces them before
+   it runs the body, and only when the gate is on *)
+type subject = (string * string) list Lazy.t
 
-let attributes_of_subject subject = subject
+let attributes_of_subject = Lazy.force
 
 (* A span attribute's value is at most this long *)
 let max_value_length = 4095
@@ -69,59 +70,65 @@ let card_attributes ~__context card =
     ]
 
 let of_partition ~__context self =
-  let module P = Db.GPU_partition in
-  let field key f = read key (fun () -> f ~__context ~self) in
-  let card = try P.get_PGPU ~__context ~self with _ -> Ref.null in
-  List.concat
-    [
-      (* the durable identifier: it still names the partition after it and
+  lazy
+    (let module P = Db.GPU_partition in
+    let field key f = read key (fun () -> f ~__context ~self) in
+    let card = try P.get_PGPU ~__context ~self with _ -> Ref.null in
+    List.concat
+      [
+        (* the durable identifier: it still names the partition after it and
          its card are gone *)
-      field "xs.gpu_partition.uuid" P.get_uuid
-      (* the identifier that the card and the vendor tool showed at this
+        field "xs.gpu_partition.uuid" P.get_uuid
+        (* the identifier that the card and the vendor tool showed at this
          moment: not stable across a rebuild *)
-    ; field "xs.gpu_partition.vendor_slot_id" (fun ~__context ~self ->
-          Int64.to_string (P.get_vendor_slot_id ~__context ~self)
-      )
-    ; field "xs.gpu_partition.profile" P.get_profile
-    ; field "xs.gpu_partition.placement" (fun ~__context ~self ->
-          Printf.sprintf "%Ld:%Ld"
-            (P.get_placement_start ~__context ~self)
-            (P.get_placement_size ~__context ~self)
-      )
-    ; field "xs.gpu_partition.state" (fun ~__context ~self ->
-          API.gpu_partition_state_to_string (P.get_state ~__context ~self)
-      )
-    ; card_attributes ~__context card
-    ]
+      ; field "xs.gpu_partition.vendor_slot_id" (fun ~__context ~self ->
+            Int64.to_string (P.get_vendor_slot_id ~__context ~self)
+        )
+      ; field "xs.gpu_partition.profile" P.get_profile
+      ; field "xs.gpu_partition.placement" (fun ~__context ~self ->
+            Printf.sprintf "%Ld:%Ld"
+              (P.get_placement_start ~__context ~self)
+              (P.get_placement_size ~__context ~self)
+        )
+      ; field "xs.gpu_partition.state" (fun ~__context ~self ->
+            API.gpu_partition_state_to_string (P.get_state ~__context ~self)
+        )
+      ; card_attributes ~__context card
+      ]
+    )
 
 let of_create ~__context ~card ~profile ~placement_start =
-  List.concat
-    [
-      card_attributes ~__context card
-    ; [
-        ("xs.gpu_partition.profile", truncate profile)
-      ; ("xs.gpu_partition.placement_start", Int64.to_string placement_start)
-      ]
-    ]
+  lazy
+    (List.concat
+       [
+         card_attributes ~__context card
+       ; [
+           ("xs.gpu_partition.profile", truncate profile)
+         ; ("xs.gpu_partition.placement_start", Int64.to_string placement_start)
+         ]
+       ]
+    )
 
 let of_mode_change ~__context ~card ~requested =
-  List.concat
-    [
-      card_attributes ~__context card
-    ; read "xs.pgpu.partition_mode" (fun () ->
-          API.partition_mode_to_string
-            (Db.PGPU.get_partition_mode ~__context ~self:card)
-      )
-    ; read "xs.pgpu.partition_mode_intent" (fun () ->
-          API.partition_mode_intent_to_string
-            (Db.PGPU.get_partition_mode_intent ~__context ~self:card)
-      )
-    ; [
-        ( "xs.pgpu.partition_mode_intent.requested"
-        , API.partition_mode_intent_to_string requested
-        )
-      ]
-    ]
+  lazy
+    (List.concat
+       [
+         card_attributes ~__context card
+       ; read "xs.pgpu.partition_mode" (fun () ->
+             API.partition_mode_to_string
+               (Db.PGPU.get_partition_mode ~__context ~self:card)
+         )
+       ; read "xs.pgpu.partition_mode_intent" (fun () ->
+             API.partition_mode_intent_to_string
+               (Db.PGPU.get_partition_mode_intent ~__context ~self:card)
+         )
+       ; [
+           ( "xs.pgpu.partition_mode_intent.requested"
+           , API.partition_mode_intent_to_string requested
+           )
+         ]
+       ]
+    )
 
 (* Who asked: the task, and the session's user. On a host, a call forwarded by
    the coordinator often runs in a pool session, which is said, so that the
@@ -219,7 +226,7 @@ let with_span ~__context event subject ?(result = fun _ -> []) f =
     f ()
   else
     let attributes =
-      (purpose_attribute :: subject) @ caller_attributes ~__context
+      (purpose_attribute :: Lazy.force subject) @ caller_attributes ~__context
     in
     (* neither end of the span may change how the call ends *)
     let warn what e =
@@ -269,6 +276,8 @@ module For_test = struct
         (fun () -> try Ok (f ()) with e -> Error e)
     in
     (ended, List.rev !records)
+
+  let is_read = Lazy.is_val
 
   let with_failing_sink at f =
     let start _ _ ~parent:_ =

@@ -179,26 +179,58 @@ let test_subject_of_a_missing_row () =
   check_value "no uuid" "xs.gpu_partition.uuid" None record ;
   check_value "still labelled" "xs.purpose" (Some "audit") record
 
-(* Fault: the requested value is not recorded, or the mode is read after *)
+(* Fault: the requested value is not recorded, or the mode is read after the
+   body *)
 let test_subject_of_a_mode_change () =
   let __context = Test_common.make_test_database () in
+  audited ~__context ;
   let card = card ~__context in
   Db.PGPU.set_partition_mode ~__context ~self:card ~value:`disabled ;
   Db.PGPU.set_partition_mode_intent ~__context ~self:card ~value:`inherited ;
+  let (), records =
+    capture (fun () ->
+        A.with_span ~__context A.Partition_mode_change
+          (A.of_mode_change ~__context ~card ~requested:`enabled) (fun () ->
+            Db.PGPU.set_partition_mode ~__context ~self:card ~value:`enabled ;
+            Db.PGPU.set_partition_mode_intent ~__context ~self:card
+              ~value:`enabled
+        )
+    )
+  in
+  let record = one records in
+  check_value "the mode before" "xs.pgpu.partition_mode" (Some "disabled")
+    record ;
+  check_value "the request before" "xs.pgpu.partition_mode_intent"
+    (Some "inherited") record ;
+  check_value "the request" "xs.pgpu.partition_mode_intent.requested"
+    (Some "enabled") record ;
+  check_value "the card's PCI address" "xs.pgpu.pci_id" (Some "0000:41:00.0")
+    record
+
+(* Fault: the subject is read with the audit label switched off *)
+let test_subject_not_read_when_off () =
+  let __context = Test_common.make_test_database () in
+  let card = card ~__context in
   let subject = A.of_mode_change ~__context ~card ~requested:`enabled in
-  Db.PGPU.set_partition_mode ~__context ~self:card ~value:`enabled ;
-  let get key = List.assoc_opt key (A.attributes_of_subject subject) in
-  Alcotest.(check (option string))
-    "the mode before" (Some "disabled")
-    (get "xs.pgpu.partition_mode") ;
-  Alcotest.(check (option string))
-    "the request before" (Some "inherited")
-    (get "xs.pgpu.partition_mode_intent") ;
-  Alcotest.(check (option string))
-    "the request" (Some "enabled")
-    (get "xs.pgpu.partition_mode_intent.requested") ;
-  Alcotest.(check (option string))
-    "the card's PCI address" (Some "0000:41:00.0") (get "xs.pgpu.pci_id")
+  let (), records =
+    capture (fun () ->
+        A.with_span ~__context A.Partition_mode_change subject ignore
+    )
+  in
+  none "no span" records ;
+  Alcotest.(check bool)
+    "the subject is not read" false
+    (A.For_test.is_read subject) ;
+  audited ~__context ;
+  let (), records =
+    capture (fun () ->
+        A.with_span ~__context A.Partition_mode_change subject ignore
+    )
+  in
+  ignore (one records) ;
+  Alcotest.(check bool)
+    "the label on: the subject is read" true
+    (A.For_test.is_read subject)
 
 let test_subject_of_a_create () =
   let __context = Test_common.make_test_database () in
@@ -443,4 +475,8 @@ let test =
     , test_a_failing_sink_does_not_change_the_call
     )
   ; ("a long value stays UTF-8", `Quick, test_a_long_value_stays_utf8)
+  ; ( "the subject is not read with the label off"
+    , `Quick
+    , test_subject_not_read_when_off
+    )
   ]
