@@ -360,6 +360,99 @@ module Placed = struct
   let refused_code f =
     try f () ; None with Api_errors.Server_error (code, _) -> Some code
 
+  (* Fault: Host.allocate_resources_for_vm, the receive of a VM from another
+     pool, books with no policy, so the VM runs on an instance nothing booked *)
+  let test_a_vm_from_another_pool_is_booked () =
+    let __context, group, vgpu_type, host = setup () in
+    let _, rows = gpu ~__context ~host ~group ~vgpu_type [0L] in
+    let vm, vgpu = vm_with_vgpu ~__context ~group ~vgpu_type () in
+    F.Host.allocate_resources_for_vm ~__context ~self:host ~vm ~live:true ;
+    Alcotest.(check (ref_t ()))
+      "the GPU's partition is booked" (List.hd rows) (booked ~__context vgpu)
+
+  (* Fault: the migration sites book with no policy, so the source's booking
+     is never moved and the destination's instance is booked by nothing *)
+  let test_a_migration_books_the_destination () =
+    let __context, group, vgpu_type, host = setup () in
+    let _, rows = gpu ~__context ~host ~group ~vgpu_type [0L] in
+    let source = T.make_gpu_partition ~__context ~profile_id:p1 () in
+    let vm, vgpu =
+      vm_with_vgpu ~__context ~group ~vgpu_type ~resident_on_partition:source ()
+    in
+    F.VM.allocate_vm_to_host_locked ~placement:F.VM.migration_placement
+      ~__context ~vm ~host
+      ~snapshot:(Db.VM.get_record ~__context ~self:vm)
+      () ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "the source is still held and the destination booked"
+      (source, List.hd rows)
+      ( Db.VGPU.get_resident_on_partition ~__context ~self:vgpu
+      , booked ~__context vgpu
+      )
+
+  (* Fault: a move within one GPU is offered the partition it runs on (the
+     driver then refuses the second vGPU on it), or is refused although a
+     second partition is free *)
+  let test_a_move_within_one_gpu () =
+    let __context, group, vgpu_type, host = setup () in
+    let pgpu, rows = gpu ~__context ~host ~group ~vgpu_type [0L] in
+    let vm, vgpu =
+      vm_with_vgpu ~__context ~group ~vgpu_type ~resident_on:pgpu
+        ~resident_on_partition:(List.hd rows) ()
+    in
+    let move () =
+      F.VM.allocate_vm_to_host_locked ~placement:F.VM.migration_placement
+        ~__context ~vm ~host
+        ~snapshot:(Db.VM.get_record ~__context ~self:vm)
+        ()
+    in
+    Alcotest.(check (option string))
+      "one partition: refused" (Some Api_errors.vm_requires_vgpu)
+      (refused_code move) ;
+    Alcotest.(check (ref_t ()))
+      "nothing is booked" Ref.null (booked ~__context vgpu) ;
+    Alcotest.(check (ref_t ()))
+      "the VM still runs on its partition" (List.hd rows)
+      (Db.VGPU.get_resident_on_partition ~__context ~self:vgpu) ;
+    let second = row ~__context ~pgpu 1L in
+    ignore
+      ( T.make_pci ~__context ~host
+          ~physical_function:(Db.PGPU.get_PCI ~__context ~self:pgpu)
+          ~pci_id:"0000:0b:00.2" ()
+        : API.ref_PCI
+        ) ;
+    move () ;
+    Alcotest.(check (ref_t ()))
+      "two partitions: the other one is booked" second (booked ~__context vgpu)
+
+  (* Fault: a start on a GPU with no free partition goes ahead unpinned (the
+     lab's five-minute FAILED_TO_START_EMULATOR) instead of being refused
+     before the VM runs *)
+  let test_a_start_with_no_free_partition_is_refused () =
+    let __context, group, vgpu_type, host = setup () in
+    let _, rows = gpu ~__context ~host ~group ~vgpu_type [0L] in
+    let first, _ = vm_with_vgpu ~__context ~group ~vgpu_type () in
+    let start vm () =
+      F.VM.allocate_vm_to_host ~placement:F.VM.start_placement ~__context ~vm
+        ~host
+        ~snapshot:(Db.VM.get_record ~__context ~self:vm)
+        ()
+    in
+    start first () ;
+    let second, vgpu = vm_with_vgpu ~__context ~group ~vgpu_type () in
+    Alcotest.(check (option string))
+      "the second start is refused" (Some Api_errors.vm_requires_vgpu)
+      (refused_code (start second)) ;
+    Alcotest.(check (ref_t ()))
+      "nothing is booked for it" Ref.null (booked ~__context vgpu) ;
+    Alcotest.(check (ref_t ()))
+      "nor is it scheduled to the GPU" Ref.null
+      (Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self:vgpu) ;
+    Alcotest.(check (list (ref_t ())))
+      "the first VM keeps its booking"
+      (Db.VM.get_VGPUs ~__context ~self:first)
+      (Db.GPU_partition.get_scheduled_VGPUs ~__context ~self:(List.hd rows))
+
   (* Fault: the PGPU is chosen before the policy and a policy that finds
      nothing on it refuses the VM although a later PGPU has a partition *)
   let test_the_next_gpu_when_the_policy_finds_none () =
@@ -444,6 +537,19 @@ let test =
   ; ( "choose_by_policy is the choice"
     , `Quick
     , test_choose_by_policy_is_the_choice
+    )
+  ; ( "placed: a VM from another pool is booked"
+    , `Quick
+    , Placed.test_a_vm_from_another_pool_is_booked
+    )
+  ; ( "placed: a migration books the destination"
+    , `Quick
+    , Placed.test_a_migration_books_the_destination
+    )
+  ; ("placed: a move within one GPU", `Quick, Placed.test_a_move_within_one_gpu)
+  ; ( "placed: a start with no free partition is refused"
+    , `Quick
+    , Placed.test_a_start_with_no_free_partition_is_refused
     )
   ; ( "placed: the next GPU when the policy finds none"
     , `Quick

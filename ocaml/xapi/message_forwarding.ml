@@ -1572,12 +1572,17 @@ functor
          set 'scheduled_to_be_resident_on' which prevents concurrent competing attempts to
          use the same resources from succeeding. *)
 
-      (* Where a migrating VM's destination partitions come from. There is no
-         placement policy yet, so a move binds none and goes ahead exactly as
-         it does without partitions. The policy plugs in here, as
-         [Placed_by chooser]; only then can a move be refused for want of a
-         free partition. *)
-      let migration_placement = Xapi_gpu_partition.Unplaced
+      (* Where the partitions of a VM's vGPUs come from when the VM starts,
+         resumes or arrives from another pool: the placement policy books
+         one on the PGPU each vGPU is reserved on, and a vGPU that needs one
+         and gets none is refused with VM_REQUIRES_VGPU before the VM runs *)
+      let start_placement = Xapi_gpu_partition_placement.placement
+
+      (* Where a migrating VM's destination partitions come from: the same
+         policy. The source partition stays held until the VM runs on the
+         destination, so a move within one PGPU needs a second partition.
+         Not for VDI.pool_migrate, which moves no VM. *)
+      let migration_placement = Xapi_gpu_partition_placement.placement
 
       (* Reserves the resources for a VM by setting it as 'scheduled_to_be_resident_on' a host *)
       let allocate_vm_to_host ?placement ~__context ~vm ~host ~snapshot ?host_op
@@ -1664,7 +1669,10 @@ functor
                 (* HA overcommit protection: we can either perform 'n' HA plans by including this in
                    the 'choose_host_for_vm' function or we can be cheapskates by doing it here: *)
                 check_vm_preserves_ha_plan ~__context ~vm ~snapshot ~host ;
-                allocate_vm_to_host ~__context ~vm ~host ~snapshot ?host_op () ;
+                (* VM.start, VM.resume and a migration of a halted VM: each
+                   starts the VM from nothing on the chosen host *)
+                allocate_vm_to_host ~placement:start_placement ~__context ~vm
+                  ~host ~snapshot ?host_op () ;
                 host
           )
         in
@@ -2128,8 +2136,8 @@ functor
                     Xapi_vm_helpers.update_memory_overhead ~__context ~vm ;
                     Xapi_vm_helpers.consider_generic_bios_strings ~__context ~vm ;
                     let snapshot = Db.VM.get_record ~__context ~self:vm in
-                    reserve_memory_for_vm ~__context ~vm ~host ~snapshot
-                      ~host_op:`vm_start (fun () ->
+                    reserve_memory_for_vm ~placement:start_placement ~__context
+                      ~vm ~host ~snapshot ~host_op:`vm_start (fun () ->
                         do_op_on ~local_fn ~__context ~host ~remote_fn
                     ) ;
                     Xapi_vm_helpers.start_delay ~__context ~vm
@@ -2611,8 +2619,8 @@ functor
                 Xapi_vm_helpers.ensure_domain_type_is_specified ~__context
                   ~self:vm ;
                 let snapshot = Db.VM.get_record ~__context ~self:vm in
-                reserve_memory_for_vm ~__context ~vm ~host ~snapshot
-                  ~host_op:`vm_resume (fun () ->
+                reserve_memory_for_vm ~placement:start_placement ~__context ~vm
+                  ~host ~snapshot ~host_op:`vm_resume (fun () ->
                     do_op_on ~local_fn ~__context ~host ~remote_fn
                 )
             )
@@ -4238,7 +4246,8 @@ functor
         (* Not migration_placement: the VM arriving from another pool holds no
            partition in this one, so this is placed as a start. Locked for the
            same reason as intra-pool VM.migrate_send. *)
-        VM.allocate_vm_to_host_locked ~__context ~vm ~host:self ~snapshot ()
+        VM.allocate_vm_to_host_locked ~placement:VM.start_placement ~__context
+          ~vm ~host:self ~snapshot ()
 
       let set_iscsi_iqn ~__context ~host ~value =
         info "Host.set_iscsi_iqn: host='%s' iqn='%s'"
@@ -5819,6 +5828,9 @@ functor
               Helpers.try_internal_async ~__context API.ref_VDI_of_rpc async_op
                 sync_op
             in
+            (* No partition is booked: a running VM stays where it runs, so
+               a booking would take a second partition for nothing, and a
+               halted one is not started *)
             VM.reserve_memory_for_vm ~__context ~vm ~host ~snapshot
               ~host_op:`vm_migrate (fun () ->
                 with_sr_andor_vdi ~__context ~vdi:(vdi, `mirror)
