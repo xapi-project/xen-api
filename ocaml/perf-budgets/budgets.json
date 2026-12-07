@@ -14,10 +14,18 @@
       "limit_seconds": 60,
       "statistic": "max",
       "min_samples": 1,
-      "noop": {
-        "tag": "xs.gpu.divide.steps",
-        "value": "0"
-      }
+      "exclude": [
+        {
+          "tag": "xs.gpu.divide.steps",
+          "value": "0",
+          "as": "nothing to do"
+        },
+        {
+          "tag": "xs.gpu.divide.outcome",
+          "value": "owed",
+          "as": "owed"
+        }
+      ]
     },
     {
       "key": "per-slice-metric-polling-interval-60-s-aligned-with-existing-vgpu-polling",

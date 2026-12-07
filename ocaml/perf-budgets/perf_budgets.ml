@@ -133,13 +133,15 @@ end
 module Budget = struct
   type statistic = Max | P95
 
+  type exclusion = {tag: string; value: string; why: string}
+
   type absolute = {
       span: string
     ; children: string list
     ; limit: float
     ; statistic: statistic
     ; min_n: int
-    ; noop: (string * string) option
+    ; exclude: exclusion list
   }
 
   type differential = {
@@ -214,7 +216,7 @@ module Budget = struct
             ; "limit_seconds"
             ; "statistic"
             ; "min_samples"
-            ; "noop"
+            ; "exclude"
             ]
           )
         fields
@@ -245,18 +247,24 @@ module Budget = struct
     in
     let* min_n = Json.with_default what fields "min_samples" count 1 in
     let* min_n = at_least_one (what ^ ": min_samples") min_n in
-    let* noop =
-      Json.with_default what fields "noop"
+    let* exclude =
+      Json.with_default what fields "exclude"
         (fun what v ->
-          let* f = Json.fields what v in
-          let* () = Json.only what ~allowed:["tag"; "value"] f in
-          let* tag = Json.required what f "tag" Json.string in
-          let* value = Json.required what f "value" Json.string in
-          Ok (Some (tag, value))
+          let* l = Json.list what v in
+          map_result
+            (fun v ->
+              let* f = Json.fields what v in
+              let* () = Json.only what ~allowed:["tag"; "value"; "as"] f in
+              let* tag = Json.required what f "tag" Json.string in
+              let* value = Json.required what f "value" Json.string in
+              let* why = Json.required what f "as" Json.string in
+              Ok {tag; value; why}
+            )
+            l
         )
-        None
+        []
     in
-    Ok (Absolute {span; children; limit; statistic; min_n; noop})
+    Ok (Absolute {span; children; limit; statistic; min_n; exclude})
 
   let differential_of what fields =
     let* () =
@@ -641,22 +649,41 @@ let seconds_of s = Option.value ~default:0. (Span.seconds s)
 
 let absolute (b : Budget.absolute) spans =
   let usable, unfinished, negative = finished_spans ~name:b.span spans in
-  let is_noop s =
-    match b.noop with
-    | Some (tag, value) ->
-        Span.tag s tag = Some value && not (Span.failed s)
-    | None ->
-        false
+  (* The first exclusion that a span matches; a failed span matches none *)
+  let exclusion_of s =
+    if Span.failed s then
+      None
+    else
+      List.find_opt
+        (fun (e : Budget.exclusion) -> Span.tag s e.tag = Some e.value)
+        b.exclude
   in
-  let noop, used = List.partition is_noop usable in
+  let used = List.filter (fun s -> Option.is_none (exclusion_of s)) usable in
+  let whys =
+    List.fold_left
+      (fun acc (e : Budget.exclusion) ->
+        if List.mem e.why acc then
+          acc
+        else
+          acc @ [e.why]
+      )
+      [] b.exclude
+  in
   let failed = List.length (List.filter Span.failed used) in
   let excluded =
     [("unfinished", unfinished); ("negative duration", negative)]
-    @
-    if Option.is_some b.noop then
-      [("nothing to do", List.length noop)]
-    else
-      []
+    @ List.map
+        (fun why ->
+          let excluded_as s =
+            match exclusion_of s with
+            | Some (e : Budget.exclusion) ->
+                String.equal e.why why
+            | None ->
+                false
+          in
+          (why, List.length (List.filter excluded_as usable))
+        )
+        whys
   in
   let stats = Stats.of_samples (List.map seconds_of used) in
   let statistic, value_of =

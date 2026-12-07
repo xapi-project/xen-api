@@ -126,8 +126,21 @@ let test_slug () =
     (B.slug "  Per-slice metric polling interval \u{2264} 60 s! ")
 
 let test_budgets_load () =
-  match load (file [absolute_entry (); cadence_entry ()]) with
+  match
+    load
+      (file
+         [
+           absolute_entry
+             ~extra:{|, "exclude": [{"tag": "t", "value": "0", "as": "none"}]|}
+             ()
+         ; cadence_entry ()
+         ]
+      )
+  with
   | [{shape= Absolute a; local_id; _}; {shape= Cadence c; _}] ->
+      Alcotest.(check (list string))
+        "exclusions" ["none"]
+        (List.map (fun (e : B.exclusion) -> e.why) a.exclude) ;
       Alcotest.(check string) "our name" "PERF-1" local_id ;
       Alcotest.check close "limit" 60. a.limit ;
       Alcotest.(check (list string)) "children" ["a"; "b"] a.children ;
@@ -165,6 +178,10 @@ let test_budgets_refused () =
            (q (B.slug divide_bullet))
            (q divide_bullet)
        ]
+    ) ;
+  refused "an exclusion with no name"
+    (file
+       [absolute_entry ~extra:{|, "exclude": [{"tag": "a", "value": "b"}]|} ()]
     ) ;
   refused "an unknown statistic"
     (file [absolute_entry ~extra:{|, "statistic": "mean"|} ()])
@@ -253,9 +270,16 @@ let test_span_parse_refused () =
       )
     ]
 
-let divide ?(limit = 60.) ?(statistic = B.Max) ?(min_n = 1) ?noop () :
+let divide ?(limit = 60.) ?(statistic = B.Max) ?(min_n = 1) ?(exclude = []) () :
     B.absolute =
-  {span= "divide"; children= ["mode"; "create"]; limit; statistic; min_n; noop}
+  {
+    span= "divide"
+  ; children= ["mode"; "create"]
+  ; limit
+  ; statistic
+  ; min_n
+  ; exclude
+  }
 
 let test_absolute_empty () =
   let r = P.absolute (divide ()) [] in
@@ -348,24 +372,36 @@ let test_absolute_children_matched () =
   check_line "split" r
     "70.000 s = mode 5.000 s + create 0.000 s + rest 65.000 s"
 
-let test_absolute_noop () =
-  let noop = ("steps", "0") in
+let test_absolute_excluded () =
+  let exclude =
+    [
+      {B.tag= "steps"; value= "0"; why= "nothing to do"}
+    ; {B.tag= "outcome"; value= "owed"; why= "owed"}
+    ]
+  in
+  let noop = ("steps", "0") and owed = ("outcome", "owed") in
   let r =
-    P.absolute (divide ~noop ())
+    P.absolute (divide ~exclude ())
       [
         span ~id:"a" ~duration:0.1 ~tags:[noop] "divide"
+      ; span ~id:"o" ~duration:0.3 ~tags:[("steps", "1"); owed] "divide"
       ; span ~id:"b" ~duration:70.
-          ~tags:[noop; ("error.type", "not_read")]
+          ~tags:[noop; owed; ("error.type", "not_read")]
           "divide"
       ]
   in
-  check_verdict "a failure is never a no-op" P.Breach r ;
+  check_verdict "a failure is never left out" P.Breach r ;
   Alcotest.(check int) "the no-op is counted" 1 (excluded r "nothing to do") ;
+  Alcotest.(check int) "the owed one is counted" 1 (excluded r "owed") ;
+  check_line "only the failure is scored" r "divide: n=1 " ;
   let r =
-    P.absolute (divide ~noop ())
-      [span ~id:"a" ~duration:0.1 ~tags:[noop] "divide"]
+    P.absolute (divide ~exclude ())
+      [
+        span ~id:"a" ~duration:0.1 ~tags:[noop] "divide"
+      ; span ~id:"o" ~duration:0.3 ~tags:[owed] "divide"
+      ]
   in
-  check_verdict "only no-ops" P.Not_measured r
+  check_verdict "only spans left out" P.Not_measured r
 
 let test_absolute_too_few () =
   let r =
@@ -690,7 +726,7 @@ let test =
     ; ("a negative duration is rejected", test_absolute_negative)
     ; ("a breach exits 1 and is split", test_absolute_breach)
     ; ("the split uses the span's own children", test_absolute_children_matched)
-    ; ("a span with nothing to do is excluded", test_absolute_noop)
+    ; ("spans with nothing done are left out", test_absolute_excluded)
     ; ("too few spans are not a pass", test_absolute_too_few)
     ; ("a difference between arms", test_differential)
     ; ("a cadence within the budget", test_cadence_pass)

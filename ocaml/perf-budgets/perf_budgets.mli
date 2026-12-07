@@ -41,6 +41,11 @@ end
 module Budget : sig
   type statistic = Max  (** every sample is within the limit *) | P95
 
+  (** A span whose [tag] has [value] is left out of an absolute budget's
+      figures, and counted as [why]: an operation that had nothing to do, or
+      one that did not finish its work and is still owed *)
+  type exclusion = {tag: string; value: string; why: string}
+
   type absolute = {
       span: string  (** the name of the span that times the operation *)
     ; children: string list
@@ -48,9 +53,9 @@ module Budget : sig
     ; limit: float  (** seconds *)
     ; statistic: statistic
     ; min_n: int
-    ; noop: (string * string) option
-          (** a tag and the value that marks a span whose operation had nothing
-              to do: such a span is excluded and counted, unless it failed *)
+    ; exclude: exclusion list
+          (** spans left out of the figures and counted, by the first of these
+              that they match; a span that failed is never left out *)
   }
 
   type differential = {
