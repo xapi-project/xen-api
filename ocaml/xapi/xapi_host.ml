@@ -3953,6 +3953,19 @@ let answer_hold ~pgpu = function
 (* Stores the request if [fence] still names the newest call, then carries it
    out, all under the hold *)
 let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
+  let subject =
+    Xapi_gpu_audit.of_mode_change ~__context ~card:pgpu ~requested:value
+  in
+  let result () =
+    [
+      ( "xs.pgpu.partition_mode.after"
+      , API.partition_mode_to_string
+          (Db.PGPU.get_partition_mode ~__context ~self:pgpu)
+      )
+    ]
+  in
+  Xapi_gpu_audit.with_span ~__context Partition_mode_change subject ~result
+  @@ fun () ->
   let under_hold held =
     if
       not

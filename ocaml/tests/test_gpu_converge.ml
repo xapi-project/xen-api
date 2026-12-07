@@ -672,6 +672,90 @@ let a_request_on_a_host_that_cannot_change_the_gpu_stays_owed () =
     , Db.PGPU.get_partition_applied ~__context ~self:pgpu
     )
 
+(* The audit span of the host's call. Planted fault: the hook is removed, or
+   reads the request after the store, or records only successes *)
+module Audit = Xapi_gpu_audit
+
+let audit_span f =
+  match Audit.For_test.capture f with
+  | ended, [record] ->
+      (ended, record)
+  | _, records ->
+      Alcotest.failf "%d audit spans, expected one" (List.length records)
+
+let audited ~__context =
+  ignore (Test_common.make_observer ~__context ~enabled:true ~purpose:[] ())
+
+let a_stored_request_is_an_audit_span () =
+  let __context, host, pgpu = host_setup () in
+  audited ~__context ;
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
+  let ended, record =
+    audit_span (fun () ->
+        Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu
+          ~value:`enabled ~fence:"this"
+    )
+  in
+  Alcotest.(check bool) "the call succeeds" true (ended = Ok ()) ;
+  Alcotest.(check string)
+    "the span" "pgpu.partition_mode_change"
+    (Audit.span_name record.event) ;
+  let get key = List.assoc_opt key record.attributes in
+  Alcotest.(check (option string))
+    "the request before the store" (Some "inherited")
+    (get "xs.pgpu.partition_mode_intent") ;
+  Alcotest.(check (option string))
+    "the request" (Some "enabled")
+    (get "xs.pgpu.partition_mode_intent.requested") ;
+  Alcotest.(check (option string))
+    "the card"
+    (Some (Db.PGPU.get_uuid ~__context ~self:pgpu))
+    (get "xs.pgpu.uuid") ;
+  match record.outcome with
+  | Succeeded result ->
+      Alcotest.(check bool)
+        "the mode after is recorded" true
+        (List.mem_assoc "xs.pgpu.partition_mode.after" result)
+  | Api_error _ | Failed _ ->
+      Alcotest.fail "a stored request was recorded as failed"
+
+let a_superseded_request_is_an_audit_span () =
+  let __context, host, pgpu = host_setup () in
+  audited ~__context ;
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"newer" ;
+  let _, record =
+    audit_span (fun () ->
+        Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu
+          ~value:`disabled ~fence:"older"
+    )
+  in
+  match record.outcome with
+  | Api_error (code, [_; reason; _]) ->
+      Alcotest.(check (pair string string))
+        "the refusal and its reason"
+        (Api_errors.gpu_partition_request_refused, "superseded")
+        (code, reason)
+  | Api_error _ | Succeeded _ | Failed _ ->
+      Alcotest.fail "the refusal was not recorded"
+
+let a_request_with_the_label_off_is_no_span () =
+  let __context, host, pgpu = host_setup () in
+  Test_common.make_observer ~__context ~enabled:true ~purpose:["functional"] ()
+  |> ignore ;
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
+  match
+    Audit.For_test.capture (fun () ->
+        Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu
+          ~value:`enabled ~fence:"this"
+    )
+  with
+  | Ok (), [] ->
+      ()
+  | Ok (), _ :: _ ->
+      Alcotest.fail "a span with the label switched off"
+  | Error e, _ ->
+      raise e
+
 (* Planted fault: the arm for [`adopted] of the setters' check refuses it
    again, so that the call raises *)
 let a_gpus_request_may_be_adopted () =
@@ -964,7 +1048,13 @@ let host_disabled =
 
 let host =
   [
-    Alcotest.test_case "a request that no longer names itself is superseded"
+    Alcotest.test_case "audit: a stored request is a span" `Quick
+      a_stored_request_is_an_audit_span
+  ; Alcotest.test_case "audit: a superseded request is a span" `Quick
+      a_superseded_request_is_an_audit_span
+  ; Alcotest.test_case "audit: label off, no span" `Quick
+      a_request_with_the_label_off_is_no_span
+  ; Alcotest.test_case "a request that no longer names itself is superseded"
       `Quick a_request_that_no_longer_names_itself_is_superseded
   ; Alcotest.test_case
       "a store forwarded before a coordinator restart is refused" `Quick
