@@ -192,6 +192,59 @@ let partition_capacity ~__context ~self ~vgpu_type ~pre_allocated =
           Ok (Int64.of_int free)
     )
 
+(* A GPU whose partition request rules out the type's kind is not a
+   candidate for it, on every host where GPU partitioning is engaged: a request
+   that resolves [`enabled] rules out time-sliced types, one that resolves
+   [`disabled] partition-backed ones. A host whose partitioning is not wanted
+   (switched off for the pool, forced off on the host, no helper) asks
+   [`disabled] of every GPU. This lets a GPU that is to change finish once its
+   last vGPU of the other kind has left. A host whose partitioning is not
+   engaged places as before. *)
+let kind_ruled_out ~__context ~self ~vgpu_type =
+  let host = Db.PGPU.get_host ~__context ~self in
+  let engaged () =
+    match Db.Host.get_gpu_partitioning_status ~__context ~self:host with
+    | `entering | `active | `leaving ->
+        true
+    | `not_reported | `inactive ->
+        false
+  in
+  if not (Db.is_valid_ref __context host && engaged ()) then
+    None
+  else
+    let request =
+      match Db.Host.get_gpu_partitioning_reason ~__context ~self:host with
+      | "" ->
+          Xapi_partition_mode_intent.resolve
+            ~has_rows:(fun () ->
+              Xapi_partition_mode_intent.holds_rows ~__context ~pgpu:self
+            )
+            ~group:(fun () ->
+              Xapi_partition_mode_intent.group_request ~__context ~self
+            )
+            (Db.PGPU.get_partition_mode_intent ~__context ~self)
+      | _not_wanted ->
+          `disabled
+    in
+    let partition_backed =
+      Xapi_vgpu_type.is_mig_backed ~__context ~self:vgpu_type
+    in
+    match request with
+    | `enabled when not partition_backed ->
+        Some "the GPU is to be divided, which rules out time-sliced types"
+    | `disabled when partition_backed ->
+        Some
+          "the GPU is to be undivided, which rules out partition-backed types"
+    | `enabled | `disabled | `adopted | `not_checked | `delegated ->
+        None
+
+let check_kind_requested ~__context ~self ~vgpu_type =
+  match kind_ruled_out ~__context ~self ~vgpu_type with
+  | Some why ->
+      skip ~self ~vgpu_type "%s" why
+  | None ->
+      Ok ()
+
 (* A whole-card type cannot run on a GPU that is divided, or that is to be
    undivided only at the next reboot *)
 let whole_card_excluded ~__context ~self =
@@ -215,7 +268,9 @@ let whole_card_excluded ~__context ~self =
    Three arms, chosen by the type, then by the GPU's stored partition mode:
    a whole GPU passed through, a partition-backed type counted from the GPU's
    partitions, and a time-sliced type counted as before. The first and the last
-   are unchanged, but a time-sliced type is refused by a divided GPU. *)
+   are unchanged, but a time-sliced type is refused by a divided GPU. Before
+   either of the last two, a GPU whose partition request rules out the type's
+   kind is skipped. *)
 let get_remaining_capacity_internal ~__context ~self ~vgpu_type
     ~pre_allocate_list =
   try
@@ -245,6 +300,7 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
             1L
         )
     else if Xapi_vgpu_type.is_mig_backed ~__context ~self:vgpu_type then
+      let* () = check_kind_requested ~__context ~self ~vgpu_type in
       (* pre_allocate_list is built by prepending: replay it in order *)
       let pre_allocated =
         List.rev pre_allocate_list
@@ -257,6 +313,7 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
       in
       partition_capacity ~__context ~self ~vgpu_type ~pre_allocated
     else
+      let* () = check_kind_requested ~__context ~self ~vgpu_type in
       match whole_card_excluded ~__context ~self with
       | Some mode ->
           skip ~self ~vgpu_type

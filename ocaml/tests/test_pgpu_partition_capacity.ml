@@ -243,6 +243,102 @@ let test_a_vgpu_held_with_no_partition_is_counted () =
   let _ = resident ~__context ~pgpu t in
   check ~__context "its slot is taken" "Insufficient_capacity" pgpu t
 
+(* A GPU whose partition request rules out the type's kind, on a host where
+   partitioning is engaged *)
+
+let engage ~__context ?(status = `active) ?(reason = "") pgpu =
+  let host = Db.PGPU.get_host ~__context ~self:pgpu in
+  Db.Host.set_gpu_partitioning_status ~__context ~self:host ~value:status ;
+  Db.Host.set_gpu_partitioning_reason ~__context ~self:host ~value:reason
+
+let ask ~__context pgpu value =
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value
+
+(* The pair for a GPU to be divided. Fault: the request is not read, so time-
+   sliced vGPUs keep landing on a GPU that waits for them to leave; or it is
+   read on a host where partitioning is not engaged *)
+let test_a_gpu_to_be_divided_takes_no_time_sliced_vgpu () =
+  let __context = Test_common.make_test_database () in
+  let t = time_sliced_type ~__context () in
+  let pgpu = card ~__context ~mode:`disabled [t] in
+  ask ~__context pgpu `enabled ;
+  check ~__context "partitioning not engaged: the old count" "Ok 4" pgpu t ;
+  engage ~__context pgpu ;
+  check ~__context "engaged: skipped" "Insufficient_capacity" pgpu t ;
+  engage ~__context ~status:`entering pgpu ;
+  check ~__context "entering: skipped" "Insufficient_capacity" pgpu t
+
+(* The pair for a GPU to be undivided. Fault: the request is not read, or the
+   wrong kind is ruled out *)
+let test_a_gpu_to_be_undivided_takes_no_partition_backed_vgpu () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let pgpu = card ~__context [t] in
+  let _ = row ~__context ~pgpu 0L in
+  engage ~__context pgpu ;
+  ask ~__context pgpu `enabled ;
+  check ~__context "asked to be divided: counted" "Ok 1" pgpu t ;
+  ask ~__context pgpu `disabled ;
+  check ~__context "asked to be undivided: skipped" "Insufficient_capacity" pgpu
+    t
+
+(* Fault: a host whose partitioning is not wanted is read by the GPU's own
+   request, so a forced-off or pool-disabled host keeps taking partition-
+   backed vGPUs while it leaves; or it refuses the other kind too *)
+let test_a_host_not_wanted_asks_every_gpu_to_be_undivided () =
+  let __context = Test_common.make_test_database () in
+  let mig = partition_type ~__context () in
+  let ts = time_sliced_type ~__context () in
+  let divided = card ~__context [mig] in
+  let _ = row ~__context ~pgpu:divided 0L in
+  ask ~__context divided `enabled ;
+  engage ~__context ~status:`leaving ~reason:"forced_off" divided ;
+  check ~__context "partition-backed: skipped" "Insufficient_capacity" divided
+    mig ;
+  let undivided = card ~__context ~mode:`disabled [ts] in
+  ask ~__context undivided `enabled ;
+  engage ~__context ~status:`leaving ~reason:"pool_disabled" undivided ;
+  check ~__context "time-sliced: still placed" "Ok 4" undivided ts
+
+(* Fault: an inherited request is read as no request, so a GPU that follows
+   its group, or that holds partition rows, is not drained *)
+let test_an_inherited_request_follows_the_group_and_the_rows () =
+  let __context = Test_common.make_test_database () in
+  let t = time_sliced_type ~__context () in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`enabled ()
+  in
+  let follows_group = card ~__context ~mode:`disabled [t] in
+  Db.PGPU.set_GPU_group ~__context ~self:follows_group ~value:group ;
+  engage ~__context follows_group ;
+  check ~__context "its group asks it to be divided" "Insufficient_capacity"
+    follows_group t ;
+  let holds_rows = card ~__context ~mode:`disabled [t] in
+  let _ = row ~__context ~pgpu:holds_rows 0L in
+  engage ~__context holds_rows ;
+  check ~__context "it holds partition rows" "Insufficient_capacity" holds_rows
+    t ;
+  let neither = card ~__context ~mode:`disabled [t] in
+  engage ~__context neither ;
+  check ~__context "neither: undivided, the old count" "Ok 4" neither t
+
+(* Fault: the skip also reaches a whole GPU passed through, whose count must
+   not change *)
+let test_a_whole_gpu_passed_through_is_not_skipped () =
+  let __context = Test_common.make_test_database () in
+  let pt =
+    Test_common.make_vgpu_type ~__context ~implementation:`passthrough ()
+  in
+  let host = Test_common.make_host ~__context () in
+  let pCI = Test_common.make_pci ~__context ~host ~functions:1L () in
+  let pgpu =
+    Test_common.make_pgpu ~__context ~host ~pCI ~partition_mode:`disabled
+      ~supported_VGPU_types:[pt] ~enabled_VGPU_types:[pt] ()
+  in
+  ask ~__context pgpu `enabled ;
+  engage ~__context pgpu ;
+  check ~__context "passed through: the old count" "Ok 1" pgpu pt
+
 let test =
   [
     ( "a divided GPU with no partition has no room"
@@ -292,5 +388,25 @@ let test =
   ; ( "a vGPU held with no partition is counted"
     , `Quick
     , test_a_vgpu_held_with_no_partition_is_counted
+    )
+  ; ( "a GPU to be divided takes no time-sliced vGPU"
+    , `Quick
+    , test_a_gpu_to_be_divided_takes_no_time_sliced_vgpu
+    )
+  ; ( "a GPU to be undivided takes no partition-backed vGPU"
+    , `Quick
+    , test_a_gpu_to_be_undivided_takes_no_partition_backed_vgpu
+    )
+  ; ( "a host not wanted asks every GPU to be undivided"
+    , `Quick
+    , test_a_host_not_wanted_asks_every_gpu_to_be_undivided
+    )
+  ; ( "an inherited request follows the group and the rows"
+    , `Quick
+    , test_an_inherited_request_follows_the_group_and_the_rows
+    )
+  ; ( "a whole GPU passed through is not skipped"
+    , `Quick
+    , test_a_whole_gpu_passed_through_is_not_skipped
     )
   ]
