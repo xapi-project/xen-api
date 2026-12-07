@@ -201,8 +201,13 @@ module Tracer : sig
 
   val finish :
        ?error:exn * Printexc.raw_backtrace
+    -> ?attributes:(string * string) list
     -> Span.t option
     -> (Span.t option, exn) result
+  (** [finish ?error ?attributes span] ends [span]. [attributes] are added to
+      the span's own, and replace any of the same name: they carry what is only
+      known when the work ends, such as how it failed when the failure is a
+      value rather than an exception *)
 
   val span_hashtbl_is_empty : unit -> bool
 
