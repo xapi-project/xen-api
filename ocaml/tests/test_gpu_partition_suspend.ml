@@ -255,6 +255,81 @@ module Held = struct
       (Xapi_gpu_drain.card_occupied_by_shown_rows ~__context ~card:pgpu)
 end
 
+(* -- the reader, for a vGPU returning to the partition it kept ------------- *)
+
+module Reader = struct
+  module O = Xapi_gpu_partition_occupancy
+
+  let request ~__context vgpu_type =
+    match O.request_of ~__context ~vgpu_type with
+    | Ok r ->
+        r
+    | Error why ->
+        Alcotest.fail why
+
+  (* The vendor slot and occupants of each partition offered *)
+  let offered ~__context ?pre_allocated ?placing ?kept ~pgpu vgpu_type =
+    O.instances ~__context ~pgpu ?pre_allocated ?placing ?kept
+      (request ~__context vgpu_type)
+    |> List.map (fun ((i : O.instance), partition) ->
+        let occupants =
+          match i.occupancy with
+          | Gpu.Gpu_capacity.Empty ->
+              0
+          | Gpu.Gpu_capacity.Bound {occupants; _} ->
+              occupants
+        in
+        Printf.sprintf "%Ld:%d" (slot_of ~__context partition) occupants
+    )
+
+  (* Fault: [kept] leaves the binding out for another vGPU than [placing], or
+     offers every partition of the GPU *)
+  let test_only_the_kept_partition_without_its_binding () =
+    let __context, (_, vgpu_type, _), pgpu, rows, _, vgpu =
+      suspended ~rows:[0L; 1L] ()
+    in
+    let kept = first_row rows in
+    let offered ?placing ?kept () =
+      offered ~__context ~pgpu ?placing ?kept vgpu_type
+    in
+    Alcotest.(check (list string))
+      "for any other vGPU it is taken" ["0:1"; "1:0"] (offered ()) ;
+    Alcotest.(check (list string))
+      "for the vGPU that kept it, it alone, free" ["0:0"]
+      (offered ~placing:vgpu ~kept ()) ;
+    let other = T.make_vgpu ~__context ~_type:vgpu_type () in
+    Alcotest.(check (list string))
+      "for another vGPU naming it, it alone, taken" ["0:1"]
+      (offered ~placing:other ~kept ())
+
+  (* Fault: a partition that is not a present one of the GPU is offered to
+     the vGPU that kept it *)
+  let test_a_kept_partition_not_present_is_not_offered () =
+    let __context, (_, vgpu_type, _), pgpu, rows, _, vgpu =
+      suspended ~rows:[0L; 1L] ()
+    in
+    let kept = first_row rows in
+    Db.GPU_partition.set_state ~__context ~self:kept ~value:`pending ;
+    Alcotest.(check (list string))
+      "nothing" []
+      (offered ~__context ~pgpu ~placing:vgpu ~kept vgpu_type)
+
+  (* Fault: a dry run's vGPU that kept a partition of the GPU takes a second
+     slot, on top of the binding that counts already *)
+  let test_a_dry_runs_kept_vgpu_takes_no_slot () =
+    let __context, (_, vgpu_type, _), pgpu, rows, _, vgpu =
+      suspended ~rows:[0L; 1L] ()
+    in
+    ignore rows ;
+    Alcotest.(check (list string))
+      "only its own binding" ["0:1"; "1:0"]
+      (offered ~__context ~pgpu ~pre_allocated:[vgpu] vgpu_type) ;
+    let starting = T.make_vgpu ~__context ~_type:vgpu_type () in
+    Alcotest.(check (list string))
+      "CONTROL: a vGPU that kept nothing takes the free one" ["0:1"; "1:1"]
+      (offered ~__context ~pgpu ~pre_allocated:[starting] vgpu_type)
+end
+
 let test =
   [
     ( "lifecycle: a suspend keeps the partition"
@@ -291,4 +366,16 @@ let test =
     )
   ; ("held: a destroy is refused", `Quick, Held.test_a_destroy_is_refused)
   ; ("held: the drain waits", `Quick, Held.test_the_drain_waits)
+  ; ( "reader: only the kept partition, without its binding"
+    , `Quick
+    , Reader.test_only_the_kept_partition_without_its_binding
+    )
+  ; ( "reader: a kept partition not present is not offered"
+    , `Quick
+    , Reader.test_a_kept_partition_not_present_is_not_offered
+    )
+  ; ( "reader: a dry run's kept vGPU takes no slot"
+    , `Quick
+    , Reader.test_a_dry_runs_kept_vgpu_takes_no_slot
+    )
   ]

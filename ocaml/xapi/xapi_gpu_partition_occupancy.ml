@@ -58,10 +58,23 @@ let vgpu_read f ~__context ~self =
   try Some (f ~__context ~self) with Db_exn.DBCache_NotFound _ -> None
 
 (* Every binding counts: a vGPU both resident on and scheduled to a partition
-   takes two of its slots, as it does on the card while it moves *)
-let occupancy_of ~__context partition (record : Db_actions.gPU_partition_t) =
+   takes two of its slots, as it does on the card while it moves. The one
+   exception is [returning]: a vGPU coming back to the partition it kept while
+   its VM was suspended. That binding is what the choice is for, so it takes
+   no slot of it. *)
+let occupancy_of ~__context ?returning partition
+    (record : Db_actions.gPU_partition_t) =
+  let resident =
+    match returning with
+    | Some (vgpu, kept) when Ref.compare kept partition = 0 ->
+        List.filter
+          (fun self -> Ref.compare self vgpu <> 0)
+          record.gPU_partition_resident_VGPUs
+    | Some _ | None ->
+        record.gPU_partition_resident_VGPUs
+  in
   let types =
-    record.gPU_partition_resident_VGPUs @ record.gPU_partition_scheduled_VGPUs
+    resident @ record.gPU_partition_scheduled_VGPUs
     |> List.filter_map (fun self -> vgpu_read Db.VGPU.get_type ~__context ~self)
   in
   match List.sort_uniq Ref.compare types with
@@ -78,7 +91,7 @@ let occupancy_of ~__context partition (record : Db_actions.gPU_partition_t) =
       Capacity.Bound {vgpu_type; occupants= List.length types}
 
 (* The present rows of the GPU, in the vendor's order, then by reference *)
-let present_rows ~__context ~pgpu =
+let present_rows ~__context ~pgpu ?returning () =
   Db.PGPU.get_partitions ~__context ~self:pgpu
   |> List.filter_map (fun partition ->
       match Db.GPU_partition.get_record_internal ~__context ~self:partition with
@@ -87,7 +100,7 @@ let present_rows ~__context ~pgpu =
             {
               partition
             ; record
-            ; occupancy= occupancy_of ~__context partition record
+            ; occupancy= occupancy_of ~__context ?returning partition record
             }
       | {gPU_partition_state= `pending | `destroying; _} ->
           None
@@ -220,11 +233,34 @@ let place ~__context ~how rows vgpu =
            rows
         )
 
+(* A vGPU a dry run placed, which kept a partition of the GPU when its VM was
+   suspended: it runs nowhere, and its binding to that row already counts *)
+let kept_on_a_row ~__context rows vgpu =
+  Option.is_none
+    (Option.bind
+       (vgpu_read Db.VGPU.get_resident_on ~__context ~self:vgpu)
+       Ref.to_option
+    )
+  && List.exists
+       (fun row ->
+         List.exists
+           (fun self -> Ref.compare self vgpu = 0)
+           row.record.gPU_partition_resident_VGPUs
+       )
+       rows
+
 (* The GPU's present rows with every vGPU it holds placed, or why a vGPU
    cannot be *)
-let placed_rows ~__context ~pgpu ?placing ~pre_allocated () =
+let placed_rows ~__context ~pgpu ?placing ?kept ~pre_allocated () =
   let ( let* ) = Result.bind in
-  let rows = present_rows ~__context ~pgpu in
+  let returning =
+    match (placing, kept) with
+    | Some vgpu, Some partition ->
+        Some (vgpu, partition)
+    | None, _ | _, None ->
+        None
+  in
+  let rows = present_rows ~__context ~pgpu ?returning () in
   let place how rows vgpus =
     List.fold_left
       (fun rows vgpu ->
@@ -236,11 +272,24 @@ let placed_rows ~__context ~pgpu ?placing ~pre_allocated () =
   let* rows =
     place Whole rows (unbound_holders ~__context ~pgpu ?placing rows)
   in
-  place Best_fit rows pre_allocated
+  place Best_fit rows
+    (List.filter
+       (fun vgpu -> not (kept_on_a_row ~__context rows vgpu))
+       pre_allocated
+    )
 
-let instances_of (request : request) rows =
+(* A vGPU returning to the partition it kept is offered that one only *)
+let instances_of ?kept (request : request) rows =
   List.filter
-    (fun row -> serves ~type_profile_id:request.profile row.record)
+    (fun row ->
+      serves ~type_profile_id:request.profile row.record
+      &&
+      match kept with
+      | Some partition ->
+          Ref.compare partition row.partition = 0
+      | None ->
+          true
+    )
     rows
   |> List.map (fun row ->
       ( {
@@ -251,21 +300,21 @@ let instances_of (request : request) rows =
       )
   )
 
-let instances ~__context ~pgpu ?(pre_allocated = []) ?placing request =
-  match placed_rows ~__context ~pgpu ?placing ~pre_allocated () with
+let instances ~__context ~pgpu ?(pre_allocated = []) ?placing ?kept request =
+  match placed_rows ~__context ~pgpu ?placing ?kept ~pre_allocated () with
   | Ok rows ->
-      instances_of request rows
+      instances_of ?kept request rows
   | Error why ->
       debug "%s: GPU %s: no partition is offered: %s" __FUNCTION__
         (Ref.string_of pgpu) why ;
       []
 
-let geometry ~__context ~pgpu ?(pre_allocated = []) ?placing request =
+let geometry ~__context ~pgpu ?(pre_allocated = []) ?placing ?kept request =
   match Db.PGPU.get_partition_mode ~__context ~self:pgpu with
   | `enabled -> (
-    match placed_rows ~__context ~pgpu ?placing ~pre_allocated () with
+    match placed_rows ~__context ~pgpu ?placing ?kept ~pre_allocated () with
     | Ok rows ->
-        Capacity.Partitions (instances_of request rows |> List.map fst)
+        Capacity.Partitions (instances_of ?kept request rows |> List.map fst)
     | Error why ->
         Capacity.Unreadable why
   )

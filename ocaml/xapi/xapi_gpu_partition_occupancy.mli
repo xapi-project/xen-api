@@ -46,6 +46,7 @@ val instances :
   -> pgpu:API.ref_PGPU
   -> ?pre_allocated:API.ref_VGPU list
   -> ?placing:API.ref_VGPU
+  -> ?kept:API.ref_GPU_partition
   -> request
   -> (instance * API.ref_GPU_partition) list
 (** The partitions of [pgpu] that serve [request], each with its occupancy, in
@@ -56,13 +57,21 @@ val instances :
     which no read shows: it takes all of an empty partition of its profile, so
     that the count is never more than the GPU has. Then each of
     [pre_allocated] (vGPUs a dry run has placed on [pgpu] but not booked) takes
-    the slot the chooser would give it, in turn.
+    the slot the chooser would give it, in turn; one that kept a partition of
+    [pgpu] when its VM was suspended takes none, as that binding counts
+    already.
 
     [placing] is the vGPU a partition is being chosen for. The GPU already
     holds it as scheduled, at the card level, with no partition yet: that
     reservation is what the choice is for, so it takes no slot. Every other
     binding of it counts, its resident one included, so a vGPU moving between
     two partitions of one GPU needs a second one.
+
+    [kept] is the partition [placing] kept when its VM was suspended
+    ({!Xapi_gpu_partition.kept_partition}): the VM resumes on that one or on
+    none. Only it is given, if it is a present partition of [pgpu] that
+    serves [request], and [placing]'s resident binding to it takes no slot,
+    since that is the binding being resumed.
 
     Empty when one of those vGPUs cannot be placed: its type cannot be counted,
     no empty partition of its profile is left for a vGPU running with none
@@ -74,6 +83,7 @@ val geometry :
   -> pgpu:API.ref_PGPU
   -> ?pre_allocated:API.ref_VGPU list
   -> ?placing:API.ref_VGPU
+  -> ?kept:API.ref_GPU_partition
   -> request
   -> (int64, API.ref_VGPU_type) Gpu.Gpu_capacity.geometry
 (** The GPU as {!Gpu.Gpu_capacity.free_slots} counts it, by its stored
