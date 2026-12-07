@@ -137,6 +137,23 @@ let occupants ~__context ~self:partition =
           (Db.GPU_partition.get_scheduled_VGPUs ~__context ~self:partition)
       |> Xapi_stdext_std.Listext.List.setify
 
+(* A suspended VM runs nowhere: the resident partition of its vGPU is the
+   one it kept, to resume on. A VGPU of no VM, or of one gone, kept nothing *)
+let kept_partition ~__context ~self =
+  match Ref.to_option (get_binding ~__context ~self Resident) with
+  | None ->
+      None
+  | Some partition -> (
+      let vm = Db.VGPU.get_VM ~__context ~self in
+      match Db.VM.get_power_state ~__context ~self:vm with
+      | `Suspended ->
+          Some partition
+      | `Halted | `Paused | `Running ->
+          None
+      | exception Db_exn.DBCache_NotFound _ ->
+          None
+    )
+
 type 'held hold = ('held -> unit) -> [`Ran | `Busy]
 
 (* The operation that the host's evaluations are named by when a caller that

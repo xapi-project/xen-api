@@ -174,6 +174,15 @@ val occupants :
     A VGPU whose binding is stale does not occupy the partition, so counting
     it would refuse VMs that fit. Empty if [self] no longer exists. *)
 
+val kept_partition :
+  __context:Context.t -> self:API.ref_VGPU -> API.ref_GPU_partition option
+(** [kept_partition ~__context ~self] is the partition [self] kept when its VM
+    was suspended: its resident reference, while its VM is [Suspended]. A
+    VGPU of a VM in any other state, or of no VM, or that holds no partition,
+    kept none. The reference is given as it is: the partition may since have
+    gone, left the host or stopped being [present], and a resume must then be
+    refused, never placed on another one. *)
+
 (** {2 Destroying a row} *)
 
 (** Runs a function holding the lock that keeps the GPU's partitions from

@@ -24,8 +24,9 @@ let string_of_outcome e =
    Create             xapi_vgpu.ml, create'
    Reserve            vgpuops.ml
    Confirm            message_forwarding.ml, atomic_set_resident_on
-   Release_halted     xapi_vm_lifecycle.ml, force_state_reset
-   Release_suspended  the same branch as Release_halted covers both
+   Release_halted     xapi_vm_lifecycle.ml, force_state_reset, on halt
+   Release_suspended  the same branch, on suspend: the pGPU pair is cleared
+                      as on halt
    Abort              message_forwarding.ml, clear_reservations
    Restart_sweep      dbsync_master.ml
    Attach, Checkpoint no site touches the pair
