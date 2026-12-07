@@ -161,8 +161,10 @@ val record_probe :
     GPU_PARTITIONS_NOT_RECORDED names them and the next step, once for each GPU
     and set of partitions and request: a repeat read of the same set sends
     nothing, and a read that withholds none, or another request, resets it. A
-    GPU that follows [`adopted] gets no message here: its adoption step reads
-    it and tells. Rows that exist are updated as before, whatever the request *)
+    GPU that follows [`adopted] gets no message here: when the read shows
+    partitions that no row stands for, the GPU is made to owe a run of its
+    request, so that the evaluation that read it runs its adoption step, which
+    tells. Rows that exist are updated as before, whatever the request *)
 
 val send_alert :
   (msg:string * int64 -> cls:API.cls -> obj_uuid:string -> body:string -> unit)

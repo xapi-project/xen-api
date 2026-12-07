@@ -312,6 +312,18 @@ let tell_not_recorded ~__context ~self ~request withheld =
     )
   )
 
+(* Makes the GPU owe a run of its request, unless it owes one already: the
+   evaluation that read the GPU converges the GPUs that owe one after its
+   reads *)
+let ask_for_a_run ~__context ~self =
+  let requested = Db.PGPU.get_partition_requested ~__context ~self in
+  if
+    Int64.compare requested (Db.PGPU.get_partition_applied ~__context ~self)
+    <= 0
+  then
+    Db.PGPU.set_partition_requested ~__context ~self
+      ~value:(Int64.succ requested)
+
 let record_probe ~__context ~self probe =
   Xapi_pgpu.update_partition_mode ~__context ~self
     (Gpu_partition_probe.axes probe) ;
@@ -319,11 +331,19 @@ let record_probe ~__context ~self probe =
     let request = Db.PGPU.get_partition_mode_intent ~__context ~self in
     let resolved = resolved_request ~__context ~self in
     let new_rows = new_rows_of resolved in
-    (* A GPU that follows [adopted] is told by its adoption step, which reads
-       it next: an alert here would ask for the [enabled] that adoption sets *)
+    (* A GPU that follows [adopted] and shows partitions to take over is left
+       to its adoption step, which tells what it does: the GPU is made to owe
+       a run, so that the evaluation that read it adopts it after its reads.
+       An alert here would ask for the [enabled] that adoption sets *)
     let withheld =
       match resolved with
-      | `enabled | `adopted ->
+      | `enabled ->
+          []
+      | `adopted ->
+          if
+            Xapi_gpu_partition_reconcile.unrecorded ~__context ~self probe <> []
+          then
+            ask_for_a_run ~__context ~self ;
           []
       | `disabled | `not_checked | `delegated ->
           Xapi_gpu_partition_reconcile.unrecorded ~__context ~self probe
@@ -639,9 +659,9 @@ let tell_not_adopted ~__context ~self why =
       ~body:
         (Printf.sprintf
            "GPU %s was not adopted: its %s. Nothing was recorded and its \
-            partitions are left as they are; the GPU stays adopted, and is \
-            adopted once a read shows partitions that can all be recorded. To \
-            stop adopting it, set its request to disabled: %s"
+            partitions are left as they are; the GPU stays adopted, and a \
+            later read that shows partitions that can all be recorded adopts \
+            them. To stop adopting it, set its request to disabled: %s"
            uuid why
            (set_request_command ~uuid `disabled)
         ) ;

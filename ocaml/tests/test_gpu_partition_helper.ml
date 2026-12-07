@@ -1080,6 +1080,39 @@ let a_read_of_a_card_waiting_for_adoption_records_no_row_and_sends_nothing () =
         (profiles_of ~__context self, List.length sent)
   )
 
+(* The GPU's requested and applied run counts, after reading it once with the
+   helper answering [reply], from counts [requested] and [applied] *)
+let runs_after_a_read ?(requested = 0L) ?(applied = 0L) ~request reply =
+  read_asking ~request reply @@ fun ~__context ~self ~read ~sent:_ ->
+  Db.PGPU.set_partition_requested ~__context ~self ~value:requested ;
+  Db.PGPU.set_partition_applied ~__context ~self ~value:applied ;
+  let (_ : API.ref_PGPU list) = read () in
+  ( Db.PGPU.get_partition_requested ~__context ~self
+  , Db.PGPU.get_partition_applied ~__context ~self
+  )
+
+(* Planted fault: [record_probe] withholds the partitions of a GPU waiting for
+   adoption and asks for nothing, so that the evaluation that read it does not
+   adopt it unless it owed a run already *)
+let a_read_of_a_card_waiting_for_adoption_that_shows_partitions_asks_for_a_run
+    () =
+  Alcotest.(check (list (pair int64 int64)))
+    "the requested and applied counts after a read that shows partitions, one \
+     that shows none, and one that shows partitions of a GPU owing a run"
+    [(1L, 0L); (0L, 0L); (3L, 2L)]
+    [
+      runs_after_a_read ~request:`adopted partitions
+    ; runs_after_a_read ~request:`adopted mig_on_none_carved
+    ; runs_after_a_read ~requested:3L ~applied:2L ~request:`adopted partitions
+    ]
+
+(* Planted fault: [record_probe] asks for a run for every GPU that shows
+   partitions with no row *)
+let a_read_of_a_disabled_card_that_shows_partitions_asks_for_no_run () =
+  Alcotest.(check (pair int64 int64))
+    "the requested and applied counts" (0L, 0L)
+    (runs_after_a_read ~request:`disabled partitions)
+
 (* Planted fault: [record_probe] alerts for a GPU that follows [adopted], as for
    one that follows [disabled] *)
 let a_read_of_a_card_that_follows_an_adopted_group_records_no_row_and_sends_nothing
@@ -1142,6 +1175,14 @@ let recording_by_request =
         "a read of a card waiting for adoption records no row and sends nothing"
         `Quick
         a_read_of_a_card_waiting_for_adoption_records_no_row_and_sends_nothing
+    ; test_case
+        "a read of a card waiting for adoption that shows partitions asks for \
+         a run"
+        `Quick
+        a_read_of_a_card_waiting_for_adoption_that_shows_partitions_asks_for_a_run
+    ; test_case
+        "a read of a disabled card that shows partitions asks for no run" `Quick
+        a_read_of_a_disabled_card_that_shows_partitions_asks_for_no_run
     ; test_case
         "a read of a card that follows an adopted group records no row and \
          sends nothing"
