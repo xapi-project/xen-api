@@ -245,19 +245,20 @@ let check_kind_requested ~__context ~self ~vgpu_type =
   | None ->
       Ok ()
 
-(* A whole-card type cannot run on a GPU that is divided, or that is to be
-   undivided only at the next reboot *)
+(* A whole-card type cannot run on a GPU that is divided, that is to be
+   undivided only at the next reboot, or that was divided and has not been read
+   as undivided since. A GPU whose read failed with no sign of a division
+   ([`unknown]) is counted as before. *)
 let whole_card_excluded ~__context ~self =
   match Db.PGPU.get_partition_mode ~__context ~self with
-  | (`enabled | `disable_on_reboot) as mode ->
+  | (`enabled | `disable_on_reboot | `possibly_enabled) as mode ->
       Some (API.partition_mode_to_string mode)
   | `not_supported
   | `disabled
   | `enable_on_reboot
   | `unknown
   | `not_checked
-  | `not_in_use
-  | `possibly_enabled ->
+  | `not_in_use ->
       None
 
 (* The try covers the database reads and the division too. A failure that is

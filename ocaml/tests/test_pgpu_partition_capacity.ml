@@ -99,8 +99,8 @@ let test_a_divided_gpu_counts_its_free_slots () =
   check ~__context "two empty partitions" "Ok 4" pgpu t
 
 (* The pair for a time-sliced type. Fault: a time-sliced type is placed on a
-   divided GPU, where its emulator never starts, or refused on an undivided
-   one *)
+   GPU that is or may still be divided, where its emulator never starts, or
+   refused on an undivided one *)
 let test_a_time_sliced_type_needs_an_undivided_gpu () =
   let __context = Test_common.make_test_database () in
   let t = time_sliced_type ~__context () in
@@ -109,6 +109,14 @@ let test_a_time_sliced_type_needs_an_undivided_gpu () =
     t ;
   check ~__context "to be undivided at the next reboot" "Insufficient_capacity"
     (card ~__context ~mode:`disable_on_reboot [t])
+    t ;
+  check ~__context "divided, and not read as undivided since"
+    "Insufficient_capacity"
+    (card ~__context ~mode:`possibly_enabled [t])
+    t ;
+  check ~__context "a failed read with no sign of a division: the old count"
+    "Ok 4"
+    (card ~__context ~mode:`unknown [t])
     t ;
   check ~__context "undivided: the old count" "Ok 4"
     (card ~__context ~mode:`disabled [t])
