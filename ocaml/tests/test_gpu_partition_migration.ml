@@ -307,8 +307,12 @@ let test_dropped_pick_is_not_reserved_by_coincidence () =
 module Through_vgpuops = struct
   module T = Test_common
 
-  (* A destination card with one free SR-IOV function. mxgpu reserves a
-     function without an RPC. *)
+  (* The profile id of the destination's partition and of the type *)
+  let profile_id = 47L
+
+  (* A divided destination card with one free partition and one free SR-IOV
+     function, so that admission gives it room. mxgpu reserves a function
+     without an RPC. *)
   let make_dest ~__context ~vgpu_type ~group =
     let host = T.make_host ~__context ~name_label:"dest" () in
     let pf = T.make_pci ~__context ~host ~pci_id:"0000:0b:00.0" () in
@@ -320,9 +324,9 @@ module Through_vgpuops = struct
       T.make_pgpu ~__context ~host ~pCI:pf ~gPU_group:group ~size:8L
         ~supported_VGPU_types:[vgpu_type] ~enabled_VGPU_types:[vgpu_type]
         ~supported_VGPU_max_capacities:[(vgpu_type, 8L)]
-        ()
+        ~partition_mode:`enabled ()
     in
-    let partition = T.make_gpu_partition ~__context ~pGPU:pgpu () in
+    let partition = T.make_gpu_partition ~__context ~pGPU:pgpu ~profile_id () in
     (host, partition)
 
   let setup ~partition_slices =
@@ -330,7 +334,8 @@ module Through_vgpuops = struct
     let group = T.make_gpu_group ~__context () in
     let vgpu_type =
       T.make_vgpu_type ~__context ~implementation:`mxgpu ~size:1L
-        ~partition_slices ()
+        ~partition_slices ~partition_max_vgpus:1L
+        ~partition_profile_id:profile_id ()
     in
     let host, partition = make_dest ~__context ~vgpu_type ~group in
     let source_partition = T.make_gpu_partition ~__context () in
