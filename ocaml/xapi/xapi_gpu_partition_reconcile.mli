@@ -108,7 +108,7 @@ type unfit =
       (** the kept row of this uuid, before it and fitting, overlaps its
           placement *)
   | Profile_not_offered
-      (** the catalogue has no profile of the row's profile id and name *)
+      (** the catalogue has no profile of the row's profile id *)
   | Placement_not_offered
       (** the row's profile cannot start at the row's placement start *)
   | Over_instance_count of int
@@ -133,9 +133,8 @@ val fit :
 
     A row fits when no partition of the read and no fitting kept row before
     it overlaps its placement, and, with a [catalogue], when the catalogue
-    holds a profile of the row's profile id and name (the id alone when the
-    helper flags the profile's name), that profile may start at the row's
-    placement start, and the read's partitions of the profile and the fitting
+    holds a profile of the row's profile id, whatever its name now, that
+    profile may start at the row's placement start, and the read's partitions of the profile and the fitting
     kept rows of it before the row are fewer than its instance count. A row
     that stores no profile id, a profile that lists no placement, or an
     instance count below 1, is not judged by the catalogue: the helper's

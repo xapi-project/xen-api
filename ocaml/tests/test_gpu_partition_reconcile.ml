@@ -657,12 +657,12 @@ let fitting =
       ~rows:[card_row (bw "MIG 1g.24gb+gfx") 1]
       ~catalogue:blackwell mig_off
       ~unfit:[(1, "placement not offered")]
-    (* Planted fault: looking the profile up by id alone makes the row with the
-       driver's new profile under the old name *)
-  ; refuses "a row whose profile the driver now names otherwise"
+    (* Planted fault: looking the profile up by its name too refuses the row
+       of a profile that the driver has renamed *)
+  ; fits "a row whose profile the driver now names otherwise is made by its id"
       ~rows:[row ~profile:"MIG 1g.24gb" ~size:3 ~profile_id:47L 0]
       ~catalogue:blackwell mig_off
-      ~unfit:[(0, "profile not offered")]
+      ~kept:[(0, Some 47)]
   ; refuses "a row whose profile id the catalogue does not hold"
       ~rows:[row ~profile:"MIG 1g.24gb+gfx" ~size:3 ~profile_id:99L 0]
       ~catalogue:blackwell mig_off
@@ -700,7 +700,7 @@ let fitting =
       ~kept:[(0, Some 14); (3, Some 14)]
     (* Planted fault: comparing a flagged name refuses every row of the
        profile *)
-  ; fits "a profile whose name the helper flags is named by its id alone"
+  ; fits "a profile whose name the helper flags is matched by its id"
       ~rows:[card_row (bw "MIG 1g.24gb+gfx") 0]
       ~catalogue:
         [

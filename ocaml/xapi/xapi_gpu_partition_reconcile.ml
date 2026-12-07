@@ -174,28 +174,19 @@ type unfit =
 
 type unsatisfiable = (kept * unfit) list
 
-(* The catalogue's profile that the row names, by its stored profile id and
-   its name: an id that the driver now gives another profile is not the
-   row's profile. A name that the helper flags cannot be compared, so the id
-   alone names that profile *)
-let offered_profile catalogue ((_, r) : row) id =
+(* The catalogue's profile that the row names, by its stored profile id
+   alone: the create command takes the id, so a profile that the driver has
+   renamed is made again under its new name *)
+let offered_profile catalogue id =
   List.find_opt
-    (fun (p : Geometry.profile) ->
-      Int.equal p.profile_id id
-      &&
-      match p.name_status with
-      | None ->
-          String.equal p.name r.Db_actions.gPU_partition_profile
-      | Some _ ->
-          true
-    )
+    (fun (p : Geometry.profile) -> Int.equal p.profile_id id)
     catalogue
 
 (* The catalogue's reason why the row, of profile [id], does not fit, given
    the read's partitions and the kept rows before it. A profile that lists no
    placement, or no instance count, does not judge them *)
 let catalogue_unfit ~present ~earlier catalogue row id =
-  match offered_profile catalogue row id with
+  match offered_profile catalogue id with
   | None ->
       Some Profile_not_offered
   | Some profile ->
@@ -425,7 +416,7 @@ let string_of_unfit = function
   | Overlaps uuid ->
       "the kept row " ^ uuid ^ " holds its place"
   | Profile_not_offered ->
-      "the GPU offers no profile of its profile id and name"
+      "the GPU offers no profile of its profile id"
   | Placement_not_offered ->
       "its profile cannot start there"
   | Over_instance_count count ->
