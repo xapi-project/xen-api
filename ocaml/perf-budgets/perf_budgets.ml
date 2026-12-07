@@ -926,6 +926,14 @@ let period ~dark samples =
   |> Stats.of_samples
   |> Option.map (fun (s : Stats.t) -> s.p50)
 
+(* A series whose period cannot be measured: every gap between two of its
+   samples has the collector stopped in it *)
+let no_live_gap what =
+  No_samples
+    (Printf.sprintf "a gap of %s that the collector ran through, for its period"
+       what
+    )
+
 let cadence (b : Budget.cadence) (r : Cadence_record.t) =
   let invalid =
     ( if r.start < r.finish then
@@ -1028,21 +1036,12 @@ let cadence (b : Budget.cadence) (r : Cadence_record.t) =
             let samples s = List.sort Float.compare s.Cadence_record.samples in
             match period ~dark (samples reference) with
             | None ->
-                ( []
-                , [
-                    Too_few
-                      {
-                        what= "reference series " ^ reference.name
-                      ; n= List.length reference.samples
-                      ; min_n= 2
-                      }
-                  ]
-                )
+                ([], [no_live_gap ("reference series " ^ reference.name)])
             | Some reference_period ->
                 let each (s : Cadence_record.series) =
                   match period ~dark (samples s) with
                   | None ->
-                      (None, [])
+                      (None, [no_live_gap ("series " ^ s.name)])
                   | Some p when Float.abs (p -. reference_period) > tolerance ->
                       ( Some p
                       , [

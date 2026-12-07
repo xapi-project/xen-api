@@ -550,7 +550,32 @@ let test_cadence_alignment () =
   let r =
     P.cadence (gap ~align ()) (record [series "share" (every 5. 2. 300.)])
   in
-  check_verdict "nothing to align with" P.Not_measured r
+  check_verdict "nothing to align with" P.Not_measured r ;
+  let down = [(10., 50.); (60., 100.)] in
+  let r =
+    P.cadence (gap ~align ())
+      (record ~down ~finish:110.
+         [
+           series ~reference:true "whole card" (every 5. 1. 106.)
+         ; series "share" [5.; 55.; 105.]
+         ]
+      )
+  in
+  check_verdict "a share whose every gap is dark is not aligned unseen"
+    P.Not_measured r ;
+  let r =
+    P.cadence (gap ~align ())
+      (record
+         ~down:[(0., 299.)]
+         [
+           series ~reference:true "whole card" [1.; 150.; 299.5]
+         ; series "share" [2.; 299.6]
+         ]
+      )
+  in
+  check_verdict "a reference whose every gap is dark" P.Not_measured r ;
+  check_line "says why" r
+    "a gap of reference series whole card that the collector ran through"
 
 let test_cadence_invalid () =
   check_verdict "a sample outside the window" P.Not_measured
