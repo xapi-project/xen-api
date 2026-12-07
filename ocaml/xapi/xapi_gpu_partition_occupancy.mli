@@ -1,0 +1,68 @@
+(*
+ * Copyright (C) Cloud Software Group
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; version 2.1 only. with the special
+ * exception on linking described in file LICENSE.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *)
+
+(** Which vGPUs hold each partition of a GPU, read from the database: the one
+    reader that admission and the choice of a partition share, so that a GPU
+    has room for a vGPU exactly when a partition can be chosen for it.
+
+    A partition is a [present] GPU_partition row of the GPU; a row that is
+    [pending] or [destroying] names no GPU instance a vGPU could use, and is
+    never counted. Each row's occupants are its resident and its scheduled
+    vGPUs, every binding counted: a vGPU moving from one partition of a GPU to
+    another holds both until the move ends, as the driver does. No vGPU is
+    left out, the one being placed included. *)
+
+(** A vGPU type's needs: the profile id of its partition, the type, and how
+    many vGPUs of it share one partition *)
+type request = (int64, API.ref_VGPU_type) Gpu.Gpu_capacity.request
+
+type instance = (int64, API.ref_VGPU_type) Gpu.Gpu_capacity.instance
+
+val serves : type_profile_id:int64 -> Db_actions.gPU_partition_t -> bool
+(** Whether a partition can hold a vGPU of a type whose partition profile id
+    is [type_profile_id]: both ids are known (not negative) and equal. A row or
+    a type whose id is not known yet serves nothing. *)
+
+val request_of :
+  __context:Context.t -> vgpu_type:API.ref_VGPU_type -> (request, string) result
+(** The needs of a partition-backed vGPU type, or why it has none that can be
+    counted: the type is not partition-backed, the profile id of its partition
+    is not known yet (no read of a GPU has given it), or the manifest gives no
+    number of vGPUs per partition. *)
+
+val instances :
+     __context:Context.t
+  -> pgpu:API.ref_PGPU
+  -> ?pre_allocated:API.ref_VGPU list
+  -> request
+  -> (instance * API.ref_GPU_partition) list
+(** The partitions of [pgpu] that serve [request], each with its occupancy, in
+    a stable order.
+
+    A partition-backed vGPU that the GPU holds (resident or scheduled) with no
+    binding to one of these partitions, and each of [pre_allocated] (vGPUs a
+    dry run has placed on [pgpu] but not booked), is placed first, in turn, by
+    {!Gpu.Gpu_capacity.choose_instance}: it takes a slot as the chooser would
+    have given it one. *)
+
+val geometry :
+     __context:Context.t
+  -> pgpu:API.ref_PGPU
+  -> ?pre_allocated:API.ref_VGPU list
+  -> request
+  -> (int64, API.ref_VGPU_type) Gpu.Gpu_capacity.geometry
+(** The GPU as {!Gpu.Gpu_capacity.free_slots} counts it, by its stored
+    [partition_mode]: the {!instances} of a GPU that is [enabled]; [Unreadable]
+    when its division is not known ([unknown], [possibly_enabled]); none for
+    any other mode, a GPU that is divided with no partition included. *)
