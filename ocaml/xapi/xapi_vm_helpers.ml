@@ -1124,6 +1124,7 @@ let choose_host_for_vm_no_wlb ~__context ~vm ~snapshot =
         [all_hosts]
     | `AntiAffinity group ->
         rank_hosts_by_placement ~__context ~vm ~group
+        |> prefer_kept_host ~__context ~vm
     | `VGPU vgpu ->
         let can_host_vm ~__context host vm =
           try
