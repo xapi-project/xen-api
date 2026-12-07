@@ -1778,24 +1778,26 @@ let migrate_send_unwrapped ~mark_moved ~__context ~vm ~dest ~live:_ ~vdi_map
               ~vif_map ~vgpu_map ~dry_run:false ~live:true ~copy
               ~check_cpu:((not force) && power_state <> `Halted)
           in
+          (* Read here, of the VM in this pool: from the next line [vm] names
+             the VM's record in the destination pool, which this pool's
+             database does not hold. Only a VM that runs arrives live, and
+             only that one is booked a GPU partition there; a halted or
+             suspended one books when it next starts or resumes *)
+          let live =
+            match Db.VM.get_power_state ~__context ~self:vm with
+            | `Running | `Paused ->
+                true
+            | `Halted | `Suspended ->
+                false
+          in
           let vm = List.hd vms in
           let () =
             if ha_always_run_reset then
               XenAPI.VM.set_ha_always_run ~rpc:remote.rpc
                 ~session_id:remote.session ~self:vm ~value:false
           in
-          (* Reserve resources for the new VM on the destination pool's host.
-             Only a VM that runs arrives live, and only that one is booked a
-             GPU partition there; a halted or suspended one books when it
-             next starts or resumes *)
+          (* Reserve resources for the new VM on the destination pool's host *)
           let () =
-            let live =
-              match Db.VM.get_power_state ~__context ~self:vm with
-              | `Running | `Paused ->
-                  true
-              | `Halted | `Suspended ->
-                  false
-            in
             XenAPI.Host.allocate_resources_for_vm ~rpc:remote.rpc
               ~session_id:remote.session ~self:remote.dest_host ~vm ~live
           in
