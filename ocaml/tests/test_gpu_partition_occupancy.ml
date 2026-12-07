@@ -179,8 +179,9 @@ let test_only_rows_that_serve_the_type_are_listed () =
     "only the row of the type's profile"
 
 (* Fault: a partition-backed vGPU the GPU holds with no partition booked is
-   not counted, so the GPU looks emptier than it is *)
-let test_an_unbound_holder_takes_the_slot_the_chooser_would_give () =
+   not counted, or is packed next to another where the driver may not have put
+   it, so the GPU looks emptier than it is *)
+let test_an_unbound_holder_takes_a_whole_empty_partition () =
   let __context = Test_common.make_test_database () in
   let pgpu = card ~__context () in
   let t = partition_type ~__context ~max_vgpus:2L () in
@@ -194,15 +195,55 @@ let test_an_unbound_holder_takes_the_slot_the_chooser_would_give () =
     Test_common.make_vgpu ~__context ~_type:t ~scheduled_to_be_resident_on:pgpu
       ()
   in
-  check_occupancy ~__context ~pgpu t ["0:2"; "1:0"]
-    "best fit puts it next to the other one" ;
+  check_occupancy ~__context ~pgpu t ["0:1"; "1:2"]
+    "it takes all of the empty partition" ;
+  let _second =
+    Test_common.make_vgpu ~__context ~_type:t ~resident_on:pgpu ()
+  in
+  check_occupancy ~__context ~pgpu t ["0:2"; "1:2"]
+    "with no empty partition left, it takes a slot next to its type" ;
   let _time_sliced =
     Test_common.make_vgpu ~__context
       ~_type:(time_sliced_type ~__context ())
       ~resident_on:pgpu ()
   in
-  check_occupancy ~__context ~pgpu t ["0:2"; "1:0"]
+  check_occupancy ~__context ~pgpu t ["0:2"; "1:2"]
     "a time-sliced vGPU holds no partition"
+
+let is_unreadable = function C.Unreadable _ -> true | _ -> false
+
+(* Fault: a vGPU the GPU holds that cannot be placed is left out, so its
+   partition is offered to another type *)
+let test_a_holder_that_cannot_be_placed_makes_the_gpu_unjudgeable () =
+  let __context = Test_common.make_test_database () in
+  let t = partition_type ~__context () in
+  let r = request ~__context t in
+  let check msg pgpu =
+    Alcotest.(check bool)
+      (msg ^ ": cannot be judged")
+      true
+      (is_unreadable (O.geometry ~__context ~pgpu r)) ;
+    Alcotest.(check int)
+      (msg ^ ": no partition offered")
+      0
+      (List.length (O.instances ~__context ~pgpu r))
+  in
+  let unknown_profile = card ~__context () in
+  let _ = row ~__context ~pgpu:unknown_profile 0L in
+  let _ =
+    Test_common.make_vgpu ~__context
+      ~_type:(partition_type ~__context ~profile_id:(-1L) ())
+      ~resident_on:unknown_profile ()
+  in
+  check "a type whose profile id is not known" unknown_profile ;
+  let no_room = card ~__context () in
+  let a = row ~__context ~pgpu:no_room 0L in
+  let _ =
+    Test_common.make_vgpu ~__context ~_type:t ~resident_on:no_room
+      ~resident_on_partition:a ()
+  in
+  let _ = Test_common.make_vgpu ~__context ~_type:t ~resident_on:no_room () in
+  check "no partition left for it" no_room
 
 (* Fault: the dry run's placements are ignored, so a VM's second vGPU is
    admitted to the slot its first one took *)
@@ -306,9 +347,13 @@ let test =
     , `Quick
     , test_only_rows_that_serve_the_type_are_listed
     )
-  ; ( "an unbound holder takes the slot the chooser would give"
+  ; ( "an unbound holder takes a whole empty partition"
     , `Quick
-    , test_an_unbound_holder_takes_the_slot_the_chooser_would_give
+    , test_an_unbound_holder_takes_a_whole_empty_partition
+    )
+  ; ( "a holder that cannot be placed makes the GPU unjudgeable"
+    , `Quick
+    , test_a_holder_that_cannot_be_placed_makes_the_gpu_unjudgeable
     )
   ; ( "pre-allocated vGPUs are placed in turn"
     , `Quick

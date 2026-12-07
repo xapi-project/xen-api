@@ -65,7 +65,7 @@ let occupancy_of ~__context partition (record : Db_actions.gPU_partition_t) =
   | [vgpu_type] ->
       Capacity.Bound {vgpu_type; occupants= List.length types}
   | vgpu_type :: _ ->
-      warn
+      debug
         "%s: partition %s holds vGPUs of more than one type; it is counted as \
          holding %d vGPUs of type %s"
         __FUNCTION__ (Ref.string_of partition) (List.length types)
@@ -122,57 +122,97 @@ let unbound_holders ~__context ~pgpu rows =
   unbound (fun row -> row.record.gPU_partition_resident_VGPUs) resident
   @ unbound (fun row -> row.record.gPU_partition_scheduled_VGPUs) scheduled
 
-let take = function
+let take ~vgpu_type ~slots = function
   | Capacity.Empty ->
-      fun vgpu_type -> Capacity.Bound {vgpu_type; occupants= 1}
+      Capacity.Bound {vgpu_type; occupants= slots}
   | Capacity.Bound {vgpu_type; occupants} ->
-      fun _ -> Capacity.Bound {vgpu_type; occupants= occupants + 1}
+      Capacity.Bound {vgpu_type; occupants= occupants + slots}
 
-(* Give [vgpu] the slot the chooser would: a time-sliced vGPU holds no
-   partition, and one whose type cannot be counted is logged and left out *)
-let place ~__context ~pgpu rows vgpu =
+(* How a vGPU with no partition booked is given one. [Best_fit] is the slot
+   the chooser would give, for the vGPUs a dry run has placed. A vGPU running
+   on the GPU went where the driver put it, which no read shows: [Whole] takes
+   all of an empty partition when there is one, so that the count is never
+   more than the GPU has. *)
+type placement = Best_fit | Whole
+
+(* A time-sliced vGPU holds no partition. A partition-backed one that cannot
+   be placed is an [Error]: the GPU cannot be judged with it left out. *)
+let place ~__context ~how rows vgpu =
   let vgpu_type = Db.VGPU.get_type ~__context ~self:vgpu in
   if not (Xapi_vgpu_type.is_mig_backed ~__context ~self:vgpu_type) then
-    rows
+    Ok rows
   else
-    match request_of ~__context ~vgpu_type with
-    | Error why ->
-        warn "%s: vGPU %s on GPU %s is not counted on a partition: %s"
-          __FUNCTION__ (Ref.string_of vgpu) (Ref.string_of pgpu) why ;
-        rows
-    | Ok request -> (
-        let geometry =
-          List.mapi (fun i row -> (i, row)) rows
-          |> List.filter (fun (_, row) ->
-              serves ~type_profile_id:request.profile row.record
-          )
-          |> List.map (fun (i, row) ->
-              ({Capacity.profile= request.profile; occupancy= row.occupancy}, i)
-          )
-        in
-        match Capacity.choose_instance ~geometry ~request with
-        | None ->
-            warn
-              "%s: vGPU %s on GPU %s has no free partition left for it; it is \
-               not counted on one"
-              __FUNCTION__ (Ref.string_of vgpu) (Ref.string_of pgpu) ;
-            rows
-        | Some chosen ->
-            List.mapi
-              (fun i row ->
-                if i = chosen then
-                  {row with occupancy= take row.occupancy vgpu_type}
-                else
-                  row
-              )
-              rows
+    let ( let* ) = Result.bind in
+    let* request =
+      request_of ~__context ~vgpu_type
+      |> Result.map_error (fun why ->
+          Printf.sprintf "vGPU %s cannot be counted: %s" (Ref.string_of vgpu)
+            why
       )
+    in
+    let serving =
+      List.mapi (fun i row -> (i, row)) rows
+      |> List.filter (fun (_, row) ->
+          serves ~type_profile_id:request.profile row.record
+      )
+    in
+    let empty =
+      List.find_map
+        (function i, {occupancy= Capacity.Empty; _} -> Some i | _ -> None)
+        serving
+    in
+    let chosen =
+      match (how, empty) with
+      | Whole, Some i ->
+          Some (i, request.weight)
+      | Whole, None | Best_fit, _ ->
+          List.map
+            (fun (i, row) ->
+              ({Capacity.profile= request.profile; occupancy= row.occupancy}, i)
+            )
+            serving
+          |> fun geometry ->
+          Capacity.choose_instance ~geometry ~request
+          |> Option.map (fun i -> (i, 1))
+    in
+    match chosen with
+    | None ->
+        Error
+          (Printf.sprintf "vGPU %s has no free partition left for it"
+             (Ref.string_of vgpu)
+          )
+    | Some (chosen, slots) ->
+        Ok
+          (List.mapi
+             (fun i row ->
+               if i = chosen then
+                 {row with occupancy= take ~vgpu_type ~slots row.occupancy}
+               else
+                 row
+             )
+             rows
+          )
 
-let instances ~__context ~pgpu ?(pre_allocated = []) (request : request) =
+(* The GPU's present rows with every vGPU it holds placed, or why a vGPU
+   cannot be *)
+let placed_rows ~__context ~pgpu ~pre_allocated =
+  let ( let* ) = Result.bind in
   let rows = present_rows ~__context ~pgpu in
-  unbound_holders ~__context ~pgpu rows @ pre_allocated
-  |> List.fold_left (place ~__context ~pgpu) rows
-  |> List.filter (fun row -> serves ~type_profile_id:request.profile row.record)
+  let place how rows vgpus =
+    List.fold_left
+      (fun rows vgpu ->
+        let* rows = rows in
+        place ~__context ~how rows vgpu
+      )
+      (Ok rows) vgpus
+  in
+  let* rows = place Whole rows (unbound_holders ~__context ~pgpu rows) in
+  place Best_fit rows pre_allocated
+
+let instances_of (request : request) rows =
+  List.filter
+    (fun row -> serves ~type_profile_id:request.profile row.record)
+    rows
   |> List.map (fun row ->
       ( {
           Capacity.profile= row.record.gPU_partition_profile_id
@@ -182,11 +222,24 @@ let instances ~__context ~pgpu ?(pre_allocated = []) (request : request) =
       )
   )
 
-let geometry ~__context ~pgpu ?pre_allocated request =
+let instances ~__context ~pgpu ?(pre_allocated = []) request =
+  match placed_rows ~__context ~pgpu ~pre_allocated with
+  | Ok rows ->
+      instances_of request rows
+  | Error why ->
+      debug "%s: GPU %s: no partition is offered: %s" __FUNCTION__
+        (Ref.string_of pgpu) why ;
+      []
+
+let geometry ~__context ~pgpu ?(pre_allocated = []) request =
   match Db.PGPU.get_partition_mode ~__context ~self:pgpu with
-  | `enabled ->
-      Capacity.Partitions
-        (instances ~__context ~pgpu ?pre_allocated request |> List.map fst)
+  | `enabled -> (
+    match placed_rows ~__context ~pgpu ~pre_allocated with
+    | Ok rows ->
+        Capacity.Partitions (instances_of request rows |> List.map fst)
+    | Error why ->
+        Capacity.Unreadable why
+  )
   | `unknown ->
       Capacity.Unreadable "the division of the GPU could not be read"
   | `possibly_enabled ->

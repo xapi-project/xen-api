@@ -51,10 +51,15 @@ val instances :
     a stable order.
 
     A partition-backed vGPU that the GPU holds (resident or scheduled) with no
-    binding to one of these partitions, and each of [pre_allocated] (vGPUs a
-    dry run has placed on [pgpu] but not booked), is placed first, in turn, by
-    {!Gpu.Gpu_capacity.choose_instance}: it takes a slot as the chooser would
-    have given it one. *)
+    binding to one of its present partitions went where the driver put it,
+    which no read shows: it takes all of an empty partition of its profile
+    when there is one, else a slot as {!Gpu.Gpu_capacity.choose_instance}
+    gives it, so that the count is never more than the GPU has. Then each of
+    [pre_allocated] (vGPUs a dry run has placed on [pgpu] but not booked) takes
+    the slot the chooser would give it, in turn.
+
+    Empty when one of those vGPUs cannot be placed: its type cannot be counted,
+    or no partition is left for it. {!geometry} then says why. *)
 
 val geometry :
      __context:Context.t
@@ -64,5 +69,8 @@ val geometry :
   -> (int64, API.ref_VGPU_type) Gpu.Gpu_capacity.geometry
 (** The GPU as {!Gpu.Gpu_capacity.free_slots} counts it, by its stored
     [partition_mode]: the {!instances} of a GPU that is [enabled]; [Unreadable]
-    when its division is not known ([unknown], [possibly_enabled]); none for
-    any other mode, a GPU that is divided with no partition included. *)
+    when its division is not known ([unknown], [possibly_enabled]) or a vGPU it
+    holds cannot be placed; none for any other mode, a GPU that is divided with
+    no partition included. For an [enabled] GPU, [free_slots] of it is
+    positive exactly when {!Gpu.Gpu_capacity.choose_instance} over {!instances}
+    finds a partition; a chooser reads [geometry] first for any other mode. *)
