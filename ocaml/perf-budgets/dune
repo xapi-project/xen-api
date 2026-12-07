@@ -1,0 +1,12 @@
+; Timing budgets, and the command that judges measurements against them.
+; Exit status: 0 met, 1 broken, 2 nothing usable measured, 3 bad input.
+
+(library
+ (name perf_budgets)
+ (modules perf_budgets)
+ (libraries yojson))
+
+(executable
+ (name perf_spans_reduce)
+ (modules perf_spans_reduce)
+ (libraries perf_budgets))

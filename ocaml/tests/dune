@@ -25,6 +25,7 @@
     mirage-crypto
     mtime
     pam
+    perf_budgets
     record_util
     result
     rpclib.core
