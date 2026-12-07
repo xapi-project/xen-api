@@ -662,8 +662,7 @@ module Move = struct
      the call began *)
   let fail ~__context ~vm ~before =
     Helpers.with_global_lock (fun () ->
-        F.VM.clear_reservations_from ~before:(Some before) ~failed:true
-          ~__context ~vm
+        F.VM.clear_reservations_from ~before ~failed:true ~__context ~vm
     )
 
   (* Fault: a resume on another host is refused, as if the VM were tied to
@@ -796,6 +795,26 @@ module Move = struct
     check_refs ~__context "the next resume books one anew"
       (Ref.null, first_row target_rows)
       vgpu
+
+  (* Fault: a source that can no longer be booked (its type cannot be read)
+     stops the clean-up of the failed call, or leaves the VM on the target's
+     partition *)
+  let test_a_source_that_cannot_be_booked_leaves_none () =
+    let (__context, (_, vgpu_type, _), _, _, vm, vgpu), elsewhere, target, _ =
+      setup ()
+    in
+    let before = P.resident_partitions ~__context ~vm in
+    resume ~__context ~host:elsewhere vm () ;
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu:target
+    ) ;
+    (* the source cannot be read for its type any more *)
+    Db.VGPU_type.destroy ~__context ~self:vgpu_type ;
+    fail ~__context ~vm ~before ;
+    check_refs ~__context "released" (Ref.null, Ref.null) vgpu ;
+    Alcotest.(check (ref_t ()))
+      "the VM is not scheduled to the host" Ref.null
+      (Db.VM.get_scheduled_to_be_resident_on ~__context ~self:vm)
 
   (* Fault: a kept partition that is gone still ties the VM to no partition
      at all, so it can never resume *)
@@ -958,4 +977,8 @@ let test =
     , Move.test_a_move_gives_up_a_partition_kept_elsewhere
     )
   ; ("held: the GPU keeps its group", `Quick, Held.test_the_gpu_keeps_its_group)
+  ; ( "move: a source that cannot be booked leaves none"
+    , `Quick
+    , Move.test_a_source_that_cannot_be_booked_leaves_none
+    )
   ]

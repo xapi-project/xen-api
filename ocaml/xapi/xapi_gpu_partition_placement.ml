@@ -170,7 +170,7 @@ let rebook_nolock ~__context ~self partition =
           false
     )
 
-let restore_after_failure_nolock ~__context ~self ~before =
+let restore_nolock ~__context ~self ~before =
   let now = Xapi_gpu_partition.kept_partition ~__context ~self in
   match (before, now) with
   | Some b, Some n when Ref.compare b n = 0 ->
@@ -197,3 +197,13 @@ let restore_after_failure_nolock ~__context ~self ~before =
              suspended with no partition, and its next resume books one"
             (Ref.string_of self) (Ref.string_of partition)
     )
+
+(* It runs in the clean-up of a failed call, which must finish and must not
+   hide that call's error: if it fails, the VGPU is left with no partition *)
+let restore_after_failure_nolock ~__context ~self ~before =
+  try restore_nolock ~__context ~self ~before
+  with e ->
+    warn "VGPU %s: its partition could not be restored, so it is released: %s"
+      (Ref.string_of self) (Printexc.to_string e) ;
+    Xapi_gpu_partition.apply_nolock ~__context ~self
+      Gpu.Gpu_partition_lifecycle.Release_halted
