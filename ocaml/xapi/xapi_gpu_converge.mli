@@ -86,8 +86,9 @@ type failure =
           names them by uuid *)
   | Unsatisfiable of Xapi_gpu_partition_reconcile.unsatisfiable
       (** kept rows cannot be made again on the card as it is, so no step
-          ran, not even one that the rest of the rows needed: a person must
-          free their places or destroy them *)
+          that divides the card or makes a partition ran, not even one that
+          the rest of the rows needed; the VFs may have been enabled first. A
+          person must free their places or destroy them *)
   | Vfs_not_enabled of vf_failure
 
 type answer = Done | Owed of owed | Failed of failure
@@ -122,9 +123,10 @@ val converge_card :
     rows missing in its read: [restore] runs after [record], and the kept
     partitions are made again at their stored placements, with
     [create_instances] taking the pairs of profile id and placement start.
-    When [restore] answers that a kept row cannot be made again, no step runs,
-    whatever the card's state, and the answer is [Unsatisfiable]: the card is
-    never rebuilt in part. A
+    When [restore] answers, at the first read, that a kept row cannot be made
+    again, no step runs, whatever the card's state, and the answer is
+    [Unsatisfiable]: the card is never rebuilt in part. At the read after a
+    step that changed the card, such rows are rows still missing. A
     GPU whose VFs are down has them enabled by [vf_enable] only when it shows
     no partitions, and is read again before it is divided; once. A kept row
     that stores no profile id refuses the step before the card is touched, and

@@ -329,7 +329,9 @@ type failure =
           names them by uuid *)
   | Unsatisfiable of Reconcile.unsatisfiable
       (** kept rows cannot be made again on the card as it is, so no step
-          ran: a person must free their places or destroy them *)
+          that divides the card or makes a partition ran; the VFs may have
+          been enabled first. A person must free their places or destroy
+          them *)
   | Vfs_not_enabled of vf_failure
 
 type answer = Done | Owed of owed | Failed of failure
@@ -379,14 +381,24 @@ let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
               Done
           | Skip Mode_waiting ->
               Owed (Reset_needed already_waiting)
-          | Skip (Unfit unsatisfiable) ->
-              Failed (Unsatisfiable unsatisfiable)
-          | Defer | Skip (Refused_by_order _) | Enable_vfs _ | Turn_on _ -> (
+          | Defer
+          | Skip (Refused_by_order _ | Unfit _)
+          | Enable_vfs _
+          | Turn_on _ -> (
+              (* the step has changed the card, so rows that no longer fit
+                 are rows still missing, not a refusal that ran nothing *)
               let incomplete = Failed (Incomplete {message; read= true}) in
+              let still_missing =
+                match still_missing with
+                | Ok kept ->
+                    kept
+                | Error unsatisfiable ->
+                    List.map fst unsatisfiable
+              in
               match still_missing with
-              | Ok [] | Error _ ->
+              | [] ->
                   incomplete
-              | Ok (_ :: _ as still_missing) -> (
+              | _ :: _ -> (
                 match mode with
                 | Some Gpu.Partition_mode.Enabled ->
                     Failed

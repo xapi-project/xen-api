@@ -339,12 +339,21 @@ let unsatisfiable =
       ~occupied:true
       ~verdicts:[Error (taken 0)]
       [divided] ~answer:unsatisfiable_at_0 ~calls:read_restore
-    (* Planted fault: mapping the re-read's verdict to [Incomplete], as for a
-       card the step left off, hides the rows *)
-  ; case "a re-read after the step that finds a row unfit answers it"
+    (* Planted fault: answering the re-read's verdict as [Unsatisfiable] says
+       that no step ran after the mode step and the create did, so a create's
+       row would be deleted *)
+  ; case
+      "a row that no longer fits after the mode step is a row not restored, \
+       not a refusal"
       ~verdicts:[Ok [kept 2]; Error (taken 0)]
-      [undivided; divided] ~answer:unsatisfiable_at_0
+      [undivided; divided] ~answer:"failed: rows not restored: row-0"
       ~calls:(read_restore @ ["mode on"; "create 47:2"] @ read_restore)
+  ; case
+      "a row that no longer fits after the VF step alone is refused before the \
+       mode step"
+      ~verdicts:[Ok [kept 0]; Error (taken 0)]
+      [vfs_down; undivided] ~answer:unsatisfiable_at_0
+      ~calls:(read_restore @ ["vf enable"] @ read_restore)
   ; case "a card with no start is refused for that, before the rows"
       ~verdicts:[Error (taken 0)]
       [sees ~vfs:None [H.none_carved]]
