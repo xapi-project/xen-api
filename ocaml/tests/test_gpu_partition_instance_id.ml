@@ -168,6 +168,19 @@ let test_unpinning_drops_only_the_instance_id () =
     ; ("", "")
     ]
 
+(* Fault: an id an administrator set on a running VM's vGPU makes every
+   refresh of the VM's config fail, so nothing reaches xenopsd and the VM can
+   no longer be migrated *)
+let test_a_running_vgpus_refresh_replaces_an_administrators_id () =
+  let __context = Test_common.make_test_database () in
+  let _, row = card_with_row ~__context 3L in
+  Alcotest.(check string)
+    "the id it runs on replaces the administrator's"
+    "other=1,mig-gpu-instance-id=3"
+    (start_args ~__context ~resident:row ~scheduled:Ref.null
+       "mig-gpu-instance-id=6,other=1"
+    )
+
 let test =
   [
     ( "a start on a present row passes its GPU-instance id"
@@ -213,5 +226,9 @@ let test =
   ; ( "unpinning drops only the GPU-instance id"
     , `Quick
     , test_unpinning_drops_only_the_instance_id
+    )
+  ; ( "a running vGPU's refresh replaces an administrator's id"
+    , `Quick
+    , test_a_running_vgpus_refresh_replaces_an_administrators_id
     )
   ]

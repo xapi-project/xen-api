@@ -388,8 +388,10 @@ val start_extra_args :
     A [scheduled] partition must be [present], or the start is refused with
     GPU_PARTITION_REQUEST_REFUSED; a [resident] one is not checked, as the
     VGPU already runs on it and a refresh of the VM's config must not fail.
-    Refuses with VALUE_NOT_SUPPORTED an [extra_args] that holds an id of its
-    own when a partition is pinned. *)
+    An [extra_args] that holds an id of its own is refused with
+    VALUE_NOT_SUPPORTED when [scheduled] is pinned; when [resident] is, the
+    id is replaced by the resident partition's, with a warning, so that the
+    refresh of a running VM's config never fails on it. *)
 
 val start_extra_args_of_record :
   __context:Context.t -> Db_actions.vGPU_t -> string

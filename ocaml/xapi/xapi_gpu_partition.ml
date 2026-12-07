@@ -1066,44 +1066,58 @@ let without_instance_id extra_args =
   |> List.filter (fun arg -> not (is_instance_id_argument arg))
   |> String.concat ","
 
-(* The partition whose GPU-instance id is pinned: the one the VGPU is booked
-   on for a start or a move, else the one it runs on. Only a booking is
-   checked: the start must not pin an instance the GPU does not show, while a
-   running VM's config is refreshed after every event on the VM and must not
-   fail *)
+(* The partition whose GPU-instance id is pinned, and whether it is booked:
+   the one the VGPU is booked on for a start or a move, else the one it runs
+   on. Only a booking is checked: the start must not pin an instance the GPU
+   does not show, while a running VM's config is refreshed after every event
+   on the VM and must not fail *)
 let pinned_partition ~__context ~scheduled ~resident =
   let is_null r = Ref.compare r Ref.null |> Int.equal 0 in
   if not (is_null scheduled) then (
     assert_partition_present ~__context
       ~card:(Db.GPU_partition.get_PGPU ~__context ~self:scheduled)
       scheduled ;
-    Some scheduled
+    Some (`Booked scheduled)
   ) else if (not (is_null resident)) && Db.is_valid_ref __context resident then
-    Some resident
+    Some (`Running resident)
   else
     None
+
+let value_of_argument arg =
+  match String.index_opt arg '=' with
+  | Some i ->
+      String.sub arg (i + 1) (String.length arg - i - 1)
+  | None ->
+      ""
 
 (* The arguments that xenopsd is given for a VGPU: its own [extra_args] and,
    when it is booked on or runs on a partition, that partition's GPU-instance
    id. The id is never stored in the VGPU: it follows the partition, which can
    be another one at the next start. An id that an administrator put in
-   [extra_args] is refused, because it would name an instance that the
-   booking did not choose *)
+   [extra_args] would name an instance that the booking did not choose: a
+   booking refuses it, and a running VM's refresh, which must not fail,
+   replaces it with the instance the VGPU runs on *)
 let start_extra_args ~__context ~scheduled ~resident ~extra_args =
   match pinned_partition ~__context ~scheduled ~resident with
   | None ->
       extra_args
-  | Some partition -> (
+  | Some pinned -> (
       let args = split_args extra_args in
-      match List.find_opt is_instance_id_argument args with
-      | Some arg ->
-          let value =
-            match String.index_opt arg '=' with
-            | Some i ->
-                String.sub arg (i + 1) (String.length arg - i - 1)
-            | None ->
-                ""
-          in
+      let pin partition args =
+        let id = instance_id_of_row ~__context ~partition in
+        String.concat "," (args @ [Printf.sprintf "%s=%Ld" instance_id_key id])
+      in
+      match (List.find_opt is_instance_id_argument args, pinned) with
+      | None, (`Booked partition | `Running partition) ->
+          pin partition args
+      | Some arg, `Running partition ->
+          warn
+            "%s: the extra_args hold %s=%s, which only the partition's booking \
+             may set; the instance the VGPU runs on is kept"
+            __FUNCTION__ instance_id_key (value_of_argument arg) ;
+          pin partition
+            (List.filter (fun arg -> not (is_instance_id_argument arg)) args)
+      | Some arg, `Booked _ ->
           warn
             "%s: the extra_args hold %s, which only the partition's booking \
              may set"
@@ -1114,15 +1128,12 @@ let start_extra_args ~__context ~scheduled ~resident ~extra_args =
                 ( value_not_supported
                 , [
                     instance_id_key
-                  ; value
+                  ; value_of_argument arg
                   ; "the GPU instance is chosen by the partition that the VGPU \
                      is booked on"
                   ]
                 )
             )
-      | None ->
-          let id = instance_id_of_row ~__context ~partition in
-          String.concat "," (args @ [Printf.sprintf "%s=%Ld" instance_id_key id])
     )
 
 let start_extra_args_of_record ~__context (vgpu : Db_actions.vGPU_t) =
