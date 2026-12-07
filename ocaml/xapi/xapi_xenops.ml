@@ -1992,7 +1992,9 @@ module Xenopsd_metadata = struct
      booked instance's id from this pool's database, to another pool with
      the ids that pool booked. A VM none of whose vGPUs holds a partition,
      here or at the destination, is not touched *)
-  let refresh_before_move ~__context ~self ~booked_elsewhere =
+  let push_now ~__context ~self = update ~__context ~self ()
+
+  let refresh_before_move ~push ~__context ~self ~booked_elsewhere =
     let holds_partition vgpu =
       Xapi_gpu_partition.holds_partition ~__context ~self:vgpu
     in
@@ -2000,23 +2002,39 @@ module Xenopsd_metadata = struct
       booked_elsewhere
       || List.exists holds_partition (Db.VM.get_VGPUs ~__context ~self)
     then
-      update ~__context ~self ()
+      push ~__context ~self
 
   (* Send the VM with [f], after refresh_before_move. To another pool the VM
      is marked as moving there, with the destination's instance ids, until
      [f] ends, so that every push in that time, the refresh's or one on an
-     event, pins each vGPU to the instance booked for it there *)
-  let move ~__context ~self ~destination f =
+     event, pins each vGPU to the instance booked for it there. When [f]
+     fails, the VM still runs here, and its stored config names the other
+     pool's instances: it is pushed again once unmarked, so a reboot inside
+     xenopsd does not wait for an event to start it on its own instance. A
+     VM that has left xenopsd here is not pushed. [push] is for tests *)
+  let move ?(push = push_now) ~__context ~self ~destination f =
     match destination with
     | Within_pool ->
-        refresh_before_move ~__context ~self ~booked_elsewhere:false ;
+        refresh_before_move ~push ~__context ~self ~booked_elsewhere:false ;
         f ()
-    | Other_pool instance_ids ->
+    | Other_pool instance_ids -> (
+      try
         while_moving_to_another_pool ~__context ~self ~instance_ids (fun () ->
-            refresh_before_move ~__context ~self
+            refresh_before_move ~push ~__context ~self
               ~booked_elsewhere:(instance_ids <> []) ;
             f ()
         )
+      with e ->
+        Backtrace.is_important e ;
+        ( try push ~__context ~self
+          with e' ->
+            warn
+              "VM %s: its own GPU instances not pushed after a failed move: %s"
+              (id_of_vm ~__context ~self)
+              (Printexc.to_string e')
+        ) ;
+        raise e
+    )
 end
 
 let add_caches id =

@@ -264,6 +264,43 @@ let test_a_failed_move_to_another_pool_pins_again () =
     "pinned to its own instance again" ["mig-gpu-instance-id=3"]
     (pushed_args ~__context vm)
 
+(* What each push of [move] carries, in order *)
+let recording_push pushes ~__context ~self =
+  pushes := pushed_args ~__context self :: !pushes
+
+(* Fault: after a failed move to another pool nothing is pushed until the
+   next event on the VM, so xenopsd keeps the other pool's instance id for a
+   VM that runs here; or the push is made before the mark is removed and
+   sends that id again *)
+let test_a_failed_move_to_another_pool_pushes_the_vms_own_instance () =
+  let __context = Test_common.make_test_database () in
+  let vm = vm_on_partition ~__context in
+  let pushes = ref [] in
+  ( try
+      Md.move ~push:(recording_push pushes) ~__context ~self:vm
+        ~destination:(Md.Other_pool [("0", 5L)])
+        (fun () -> raise Move_failed)
+    with Move_failed -> ()
+  ) ;
+  Alcotest.(check (list (list string)))
+    "the destination's before the move, its own after the failure"
+    [["mig-gpu-instance-id=5"]; ["mig-gpu-instance-id=3"]]
+    (List.rev !pushes)
+
+(* Fault: a move that succeeds is pushed again, which sends the metadata of a
+   VM that has left *)
+let test_a_move_to_another_pool_that_succeeds_is_pushed_once () =
+  let __context = Test_common.make_test_database () in
+  let vm = vm_on_partition ~__context in
+  let pushes = ref [] in
+  Md.move ~push:(recording_push pushes) ~__context ~self:vm
+    ~destination:(Md.Other_pool [("0", 5L)])
+    ignore ;
+  Alcotest.(check (list (list string)))
+    "the destination's, once"
+    [["mig-gpu-instance-id=5"]]
+    (List.rev !pushes)
+
 (* Fault: the destination's id is added next to the source's, or replaces
    other arguments *)
 let test_pinning_replaces_only_the_instance_id () =
@@ -339,6 +376,14 @@ let test =
   ; ( "a failed move to another pool pins again"
     , `Quick
     , test_a_failed_move_to_another_pool_pins_again
+    )
+  ; ( "a failed move to another pool pushes the VM's own instance"
+    , `Quick
+    , test_a_failed_move_to_another_pool_pushes_the_vms_own_instance
+    )
+  ; ( "a move to another pool that succeeds is pushed once"
+    , `Quick
+    , test_a_move_to_another_pool_that_succeeds_is_pushed_once
     )
   ; ( "pinning replaces only the GPU-instance id"
     , `Quick
