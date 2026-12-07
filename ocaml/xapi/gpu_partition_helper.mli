@@ -220,6 +220,11 @@ val adopt_reply :
     divided and recorded under the caller's hold. Callers hold
     gpu_partitioning_m, as for {!record_reply} *)
 
+val forget_not_adopted : self:API.ref_PGPU -> unit
+(** Forgets why the GPU's last adoption was refused, so that the next refusal
+    sends GPU_PARTITIONS_NOT_ADOPTED again. Called for a GPU that is converged,
+    or read, under a request other than [`adopted] *)
+
 val adopt_read :
      __context:Context.t
   -> self:API.ref_PGPU

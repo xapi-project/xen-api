@@ -3343,28 +3343,31 @@ let converge_by_intent ~__context ~host ~pgpu ~value ~owed ~adopt ~converge
     else
       turn_off ()
   in
+  (* A GPU that is asked for adoption again is told again why it is refused *)
+  let forget () = Gpu_partition_helper.forget_not_adopted ~self:pgpu in
   if Xapi_pgpu.sync_held_back ~__context ~host then
     owed Xapi_gpu_converge.Host_behind
   else
     match value with
     | `disabled ->
-        take_back ()
+        forget () ; take_back ()
     | `inherited | `enabled | `adopted | `not_checked | `delegated -> (
       match Xapi_partition_mode_intent.resolve ~has_rows ~group value with
       | `enabled ->
-          converge ()
+          forget () ; converge ()
       | `disabled -> (
-        (* only a GPU that follows its group resolves here *)
-        match group () with
-        | `disabled ->
-            take_back ()
-        | `inherited | `enabled | `adopted | `not_checked | `delegated ->
-            nothing ()
-      )
+          forget () ;
+          (* only a GPU that follows its group resolves here *)
+          match group () with
+          | `disabled ->
+              take_back ()
+          | `inherited | `enabled | `adopted | `not_checked | `delegated ->
+              nothing ()
+        )
       | `adopted ->
           adopt () ; nothing ()
       | `inherited | `not_checked | `delegated ->
-          nothing ()
+          forget () ; nothing ()
     )
 
 (* One [run] for each of [cards], whatever one of them raises, except what

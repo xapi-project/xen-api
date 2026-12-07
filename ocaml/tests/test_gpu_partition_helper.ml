@@ -1950,6 +1950,29 @@ let the_message_for_a_partition_without_a_compute_instance_names_it () =
         !sent
     )
 
+(* Planted fault: [record_probe] forgets nothing that adoption told, so that a
+   GPU read under another request and asked for adoption again is refused in
+   silence *)
+let a_read_under_another_request_forgets_why_adoption_was_refused () =
+  read_asking ~request:`adopted overlapping
+  @@ fun ~__context ~self ~read ~sent ->
+  let adopt () =
+    Gpu_partition_helper.adopt_reply ~__context ~self
+      (observed ~vfs:(Some 16) [overlapping]).Gpu_partition_helper.reply
+  in
+  adopt () ;
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`enabled ;
+  let (_ : API.ref_PGPU list) = read ~answer:mig_on_none_carved () in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`adopted ;
+  adopt () ;
+  Alcotest.(check (list string))
+    "the messages sent"
+    [
+      fst Api_messages.gpu_partitions_not_adopted
+    ; fst Api_messages.gpu_partitions_not_adopted
+    ]
+    (List.map fst !sent)
+
 let adoption =
   [
     Alcotest.test_case "a read that shows partitions is adopted" `Quick
@@ -1987,6 +2010,9 @@ let adoption =
       the_same_unrepresentable_layout_read_twice_sends_one_message
   ; Alcotest.test_case "an unrepresentable layout made again is told again"
       `Quick an_unrepresentable_layout_made_again_is_told_again
+  ; Alcotest.test_case
+      "a read under another request forgets why adoption was refused" `Quick
+      a_read_under_another_request_forgets_why_adoption_was_refused
   ; Alcotest.test_case
       "a partition without exactly one compute instance cannot be adopted"
       `Quick a_partition_without_exactly_one_compute_instance_cannot_be_adopted

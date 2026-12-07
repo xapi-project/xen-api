@@ -312,6 +312,18 @@ let tell_not_recorded ~__context ~self ~request withheld =
     )
   )
 
+(* Why each GPU's last adoption was refused, as its message told. A GPU whose
+   read refuses adoption for the same reason sends nothing. A read that adopts,
+   or has nothing to adopt, forgets it, and so does a read or a converge of the
+   GPU under another request, so that asking for adoption again tells again.
+   Taken by callers that hold the host's partitioning lock, and by [told_m] *)
+let told_not_adopted : (API.ref_PGPU, string) Hashtbl.t = Hashtbl.create 16
+
+let forget_not_adopted ~self =
+  Xapi_stdext_threads.Threadext.Mutex.execute told_m (fun () ->
+      Hashtbl.remove told_not_adopted self
+  )
+
 (* Makes the GPU owe a run of its request, unless it owes one already: the
    evaluation that read the GPU converges the GPUs that owe one after its
    reads *)
@@ -338,7 +350,7 @@ let record_probe ~__context ~self probe =
     let withheld =
       match resolved with
       | `enabled ->
-          []
+          forget_not_adopted ~self ; []
       | `adopted ->
           if
             Xapi_gpu_partition_reconcile.unrecorded ~__context ~self probe <> []
@@ -346,6 +358,7 @@ let record_probe ~__context ~self probe =
             ask_for_a_run ~__context ~self ;
           []
       | `disabled | `not_checked | `delegated ->
+          forget_not_adopted ~self ;
           Xapi_gpu_partition_reconcile.unrecorded ~__context ~self probe
     in
     Xapi_gpu_partition_reconcile.apply_manual ~new_rows ~__context ~self probe ;
@@ -628,17 +641,6 @@ let run_steps (type c d e)
     )
   in
   run (ordered :> (c, d) Gpu.Gpu_partition_order.step list)
-
-(* Why each GPU's last adoption was refused, as its message told. A GPU whose
-   read refuses adoption for the same reason sends nothing; a read that adopts,
-   or has nothing to adopt, forgets it. Taken by callers that hold the host's
-   partitioning lock, and by [told_m] *)
-let told_not_adopted : (API.ref_PGPU, string) Hashtbl.t = Hashtbl.create 16
-
-let forget_not_adopted ~self =
-  Xapi_stdext_threads.Threadext.Mutex.execute told_m (fun () ->
-      Hashtbl.remove told_not_adopted self
-  )
 
 let tell_not_adopted ~__context ~self why =
   let to_tell =

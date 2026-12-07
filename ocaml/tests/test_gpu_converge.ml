@@ -1742,6 +1742,27 @@ let a_gpu_never_adopted_and_set_back_to_inherited_follows_its_adopted_group () =
     "the steps of the next discovery" ["adopt"]
     (discover ~__context ~host ~pgpu ~adopt:nothing_shown)
 
+(* Planted fault: [converge_by_intent] forgets nothing that adoption told, so
+   that adoption asked for again on the same layout is refused in silence *)
+let a_gpu_asked_for_adoption_again_is_told_again_why_it_is_refused () =
+  Test_gpu_partition_helper.collecting_messages @@ fun sent ->
+  let __context, host, pgpu, _ =
+    adoption_setup ~group_request:`inherited ~own:`adopted
+  in
+  let adopt () =
+    Gpu_partition_helper.adopt_reply ~__context ~self:pgpu
+      Test_gpu_partition_helper.(observed ~vfs:(Some 16) [overlapping])
+        .Gpu_partition_helper.reply
+  in
+  let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`disabled ;
+  let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`adopted ;
+  let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+  Alcotest.(check (pair string int))
+    "the own request, and the messages sent" ("adopted", 2)
+    (own_request ~__context pgpu, List.length !sent)
+
 let adopting =
   [
     Alcotest.test_case
@@ -1769,6 +1790,9 @@ let adopting =
       "a GPU never adopted and set back to inherited follows its adopted group"
       `Quick
       a_gpu_never_adopted_and_set_back_to_inherited_follows_its_adopted_group
+  ; Alcotest.test_case
+      "a GPU asked for adoption again is told again why it is refused" `Quick
+      a_gpu_asked_for_adoption_again_is_told_again_why_it_is_refused
   ]
 
 let test =
