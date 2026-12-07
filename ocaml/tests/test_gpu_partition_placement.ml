@@ -372,14 +372,30 @@ module Placed = struct
     try f () ; None with Api_errors.Server_error (code, _) -> Some code
 
   (* Fault: Host.allocate_resources_for_vm, the receive of a VM from another
-     pool, books with no policy, so the VM runs on an instance nothing booked *)
-  let test_a_vm_from_another_pool_is_booked () =
+     pool, books a partition although the vGPU arrives with no GPU-instance
+     id, so the driver may put it on another one than the booked; or it
+     reserves no PGPU, so admission does not count the arriving vGPU *)
+  let test_a_vm_from_another_pool_is_not_booked () =
     let __context, group, vgpu_type, host = setup () in
-    let _, rows = gpu ~__context ~host ~group ~vgpu_type [0L] in
+    let pgpu, _ = gpu ~__context ~host ~group ~vgpu_type [0L] in
     let vm, vgpu = vm_with_vgpu ~__context ~group ~vgpu_type () in
     F.Host.allocate_resources_for_vm ~__context ~self:host ~vm ~live:true ;
-    Alcotest.(check (ref_t ()))
-      "the GPU's partition is booked" (first_row rows) (booked ~__context vgpu)
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "the PGPU is reserved, no partition is booked" (pgpu, Ref.null)
+      ( Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self:vgpu
+      , booked ~__context vgpu
+      ) ;
+    let other, _ = vm_with_vgpu ~__context ~group ~vgpu_type () in
+    Alcotest.(check (option string))
+      "the arriving vGPU takes the GPU's only partition"
+      (Some Api_errors.vm_requires_vgpu)
+      (refused_code (fun () ->
+           F.VM.allocate_vm_to_host ~placement:F.VM.start_placement ~__context
+             ~vm:other ~host
+             ~snapshot:(Db.VM.get_record ~__context ~self:other)
+             ()
+       )
+      )
 
   (* Fault: the migration sites book with no policy, so the source's booking
      is never moved and the destination's instance is booked by nothing *)
@@ -715,9 +731,9 @@ let test =
     , `Quick
     , test_choose_by_policy_is_the_choice
     )
-  ; ( "placed: a VM from another pool is booked"
+  ; ( "placed: a VM from another pool is not booked"
     , `Quick
-    , Placed.test_a_vm_from_another_pool_is_booked
+    , Placed.test_a_vm_from_another_pool_is_not_booked
     )
   ; ( "placed: a migration books the destination"
     , `Quick
