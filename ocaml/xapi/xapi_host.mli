@@ -525,6 +525,12 @@ val write_gpu_partitioning_at_start :
     GPU is marked. It takes no lock and never waits, and when it ends, raise or
     not, evaluations begin: until then they do nothing *)
 
+val mark_being_divided :
+  (__context:Context.t -> pgpu:API.ref_PGPU -> value:bool -> unit) ref
+(** Sets or clears a GPU's being-divided mark on the pool coordinator, which
+    keeps VMs off the GPU while this host changes its division. Each
+    evaluation's converge of a card toward divided holds it. Tests replace it *)
+
 val sync_gpu_partitioning : __context:Context.t -> unit
 (** Computes this host's GPU partitioning status and reason and writes both;
     on a host where partitioning is not wanted it first releases the GPU lock,

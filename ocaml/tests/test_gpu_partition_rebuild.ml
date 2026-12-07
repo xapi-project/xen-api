@@ -105,23 +105,30 @@ let open_gate () =
   C.Gate.make ~wanted:(Ok ()) ~status:`active ~bound_to_nvidia:true
 
 (* The host's converge of one GPU, with the card standing in for the helper
-   and the VF set-up; [before] runs first, when the start's read is done *)
-let converge ~__context ?(before = ignore) card ~held:_ ~pgpu =
+   and the VF set-up; [before] runs first, when the start's read is done, and
+   [during] before each read of the card and each step *)
+let converge ~__context ?(before = ignore) ?(during = ignore) card ~held:_ ~pgpu
+    =
   before pgpu ;
   C.converge_card ~gate:open_gate
     ~occupied:(fun () ->
       Xapi_gpu_drain.card_occupied_by_shown_rows ~__context ~card:pgpu
     )
     ~restore:(Xapi_gpu_partition_reconcile.restore ~__context ~self:pgpu)
-    ~observe:(fun () -> Ok (observe card))
+    ~observe:(fun () ->
+      during () ;
+      Ok (observe card)
+    )
     ~create_offered:(fun () -> Ok ())
     ~mode_on:(fun () ->
+      during () ;
       note card "mode on" ;
       card.mig <- true ;
       Gpu_partition_probe.Mode_set None
     )
-    ~create_instances:(create_on card)
+    ~create_instances:(fun pairs -> during () ; create_on card pairs)
     ~vf_enable:(fun () ->
+      during () ;
       note card "vf enable" ;
       card.vfs <- 16 ;
       Ok ()
@@ -137,10 +144,10 @@ let read card ~__context ~host ~read_card:_ =
 (* The evaluation that xapi's start asks for: [rebuild] is the request for
    every card that [Xapi_host.sync_gpu_partitioning] makes, which Test_host
    checks *)
-let start ~__context ?(rebuild = true) ?(retry = ignore) ?before card =
+let start ~__context ?(rebuild = true) ?(retry = ignore) ?before ?during card =
   Atomic.set Xapi_host.every_card_requested rebuild ;
   Test_host.evaluate_owed ~__context ~retry ~read:(read card)
-    ~converge:(converge ~__context ?before card)
+    ~converge:(converge ~__context ?before ?during card)
     ~turn_off:(Test_host.not_called "turn_off")
     ()
 
@@ -501,6 +508,129 @@ let a_vgpu_vm_is_placed_on_the_host_only_once_its_partitions_are_rebuilt () =
     "after the start's read" Api_errors.vm_requires_vgpu !seen ;
   Alcotest.(check string) "after the rebuild" "placed" (placed ())
 
+(* The coordinator's being-divided mark, as the host sets and clears it *)
+let marked f = Db.PGPU.get_being_divided ~__context:f.context ~self:f.pgpu
+
+let mark f value =
+  Xapi_pgpu.mark_being_divided ~__context:f.context ~self:f.pgpu ~value
+
+(* The call that the host makes to the coordinator, replaced for one test *)
+let with_mark_call call f =
+  let configured = !Xapi_host.mark_being_divided in
+  Xapi_host.mark_being_divided := call ;
+  Fun.protect ~finally:(fun () -> Xapi_host.mark_being_divided := configured) f
+
+(* Faults: the converge runs without the mark, or takes it after its first
+   read, or clears it before its last step: a VM could be placed on the GPU
+   while it is being divided. Or the mark is kept after the rebuild, and the
+   GPU never takes a VM again *)
+let the_rebuild_holds_the_mark_from_its_first_read_to_its_last_step () =
+  let f = setup () in
+  reboot f ;
+  let seen = ref [] in
+  let during () = seen := (marked f, admission f) :: !seen in
+  start ~__context:f.context ~during f.card ;
+  Alcotest.check strings "the steps"
+    ["vf enable"; "mode on"; "create 47:0,47:1"]
+    f.card.steps ;
+  Alcotest.(check (list (pair bool string)))
+    "marked, and no room, at each read and step"
+    (List.map (fun _ -> (true, "refused")) !seen)
+    !seen ;
+  Alcotest.(check bool)
+    "the card was read and changed" true
+    (List.length !seen >= 4) ;
+  Alcotest.(check bool) "not marked after the rebuild" false (marked f) ;
+  Alcotest.(check string)
+    "admission after the rebuild" "room for 2" (admission f)
+
+(* Fault: placement does not look at the mark, so a VM is placed on a GPU
+   whose host is dividing it, by a start or by HA's dry run *)
+let a_marked_gpu_takes_no_vm () =
+  let f = setup () in
+  let placed = vm_placement f in
+  mark f true ;
+  Alcotest.(check string) "admission while marked" "refused" (admission f) ;
+  Alcotest.(check string)
+    "dry run while marked" Api_errors.vm_requires_vgpu (placed ()) ;
+  mark f false ;
+  Alcotest.(check string) "admission once cleared" "room for 2" (admission f) ;
+  Alcotest.(check string) "dry run once cleared" "placed" (placed ())
+
+(* Fault: the coordinator sets the mark without the lock that placement holds,
+   so a placement that has chosen the GPU but not yet written its choice is
+   missed by the host's check for a VM on the GPU *)
+let the_coordinators_mark_waits_for_a_placement_in_progress () =
+  let f = setup () in
+  let set_while_placing = ref true in
+  let marker = ref None in
+  Helpers.with_global_lock (fun () ->
+      marker := Some (Thread.create (fun () -> mark f true) ()) ;
+      Thread.delay 0.2 ;
+      set_while_placing := marked f
+  ) ;
+  Option.iter Thread.join !marker ;
+  Alcotest.(check bool)
+    "not set while the placement holds the lock" false !set_while_placing ;
+  Alcotest.(check bool) "set once it is released" true (marked f)
+
+(* Fault: the converge runs when the mark could not be set, or the failed pass
+   is not retried *)
+let a_mark_that_cannot_be_set_runs_no_step () =
+  let f = setup () in
+  reboot f ;
+  let retries = ref 0 in
+  with_mark_call
+    (fun ~__context:_ ~pgpu:_ ~value:_ -> failwith "the coordinator is away")
+    (fun () -> start ~__context:f.context ~retry:(fun () -> incr retries) f.card) ;
+  Alcotest.check strings "no step" [] f.card.steps ;
+  Alcotest.check strings "rows pending" ["pending"; "pending"] (states f) ;
+  Alcotest.(check bool)
+    "the request is still owed" true
+    (Int64.compare (applied f) (requested f) < 0) ;
+  Alcotest.(check int) "a retry is asked" 1 !retries
+
+(* Fault: the host does not look for a VM placed before the mark: a VM that
+   the coordinator placed just before is started on a GPU that is then
+   divided under it *)
+let a_vm_placed_before_the_mark_keeps_the_gpu_from_being_divided () =
+  let f = setup () in
+  reboot f ;
+  let (_ : API.ref_VGPU) =
+    Test_common.make_vgpu ~__context:f.context ~_type:f.vgpu_type
+      ~scheduled_to_be_resident_on:f.pgpu ()
+  in
+  start ~__context:f.context f.card ;
+  Alcotest.(check bool)
+    "no mode step and no create" false
+    (List.exists
+       (fun step -> step = "mode on" || String.starts_with ~prefix:"create" step)
+       f.card.steps
+    ) ;
+  Alcotest.check strings "rows pending" ["pending"; "pending"] (states f) ;
+  Alcotest.(check bool) "not marked afterwards" false (marked f)
+
+(* Faults: a mark that cannot be cleared fails the converge that ran, or is
+   never cleared: the GPU would take no VM until the coordinator restarts *)
+let a_mark_left_behind_is_cleared_at_the_hosts_next_start () =
+  let f = setup () in
+  reboot f ;
+  with_mark_call
+    (fun ~__context ~pgpu ~value ->
+      if value then
+        Xapi_pgpu.mark_being_divided ~__context ~self:pgpu ~value
+      else
+        failwith "the coordinator is away"
+    )
+    (fun () -> start ~__context:f.context f.card) ;
+  Alcotest.check strings "rows present" ["present"; "present"] (states f) ;
+  Alcotest.(check int64) "the request is applied" (requested f) (applied f) ;
+  Alcotest.(check bool) "still marked" true (marked f) ;
+  Alcotest.(check string) "admission while marked" "refused" (admission f) ;
+  restart f ;
+  Alcotest.(check bool) "cleared at the next start" false (marked f) ;
+  Alcotest.(check string) "admission" "room for 2" (admission f)
+
 let test =
   [
     ( "a reboot rebuilds the kept partitions and admission admits again"
@@ -544,5 +674,26 @@ let test =
   ; ( "a vGPU VM is placed on the host only once its partitions are rebuilt"
     , `Quick
     , a_vgpu_vm_is_placed_on_the_host_only_once_its_partitions_are_rebuilt
+    )
+  ; ( "the rebuild holds the mark from its first read to its last step"
+    , `Quick
+    , the_rebuild_holds_the_mark_from_its_first_read_to_its_last_step
+    )
+  ; ("a marked GPU takes no VM", `Quick, a_marked_gpu_takes_no_vm)
+  ; ( "the coordinator's mark waits for a placement in progress"
+    , `Quick
+    , the_coordinators_mark_waits_for_a_placement_in_progress
+    )
+  ; ( "a mark that cannot be set runs no step"
+    , `Quick
+    , a_mark_that_cannot_be_set_runs_no_step
+    )
+  ; ( "a VM placed before the mark keeps the GPU from being divided"
+    , `Quick
+    , a_vm_placed_before_the_mark_keeps_the_gpu_from_being_divided
+    )
+  ; ( "a mark left behind is cleared at the host's next start"
+    , `Quick
+    , a_mark_left_behind_is_cleared_at_the_hosts_next_start
     )
   ]

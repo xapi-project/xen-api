@@ -476,7 +476,7 @@ let make_pgpu ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
     ~partition_applied:0L ~partition_last_write:"" ~compatibility_metadata:[]
     ~partition_mode ~supported_partition_profiles:[]
     ~remaining_partition_profiles:[] ~partition_layout_generation
-    ~requires_reset:false ;
+    ~requires_reset:false ~being_divided:false ;
   Db.PGPU.set_supported_VGPU_types ~__context ~self:ref
     ~value:supported_VGPU_types ;
   Db.PGPU.set_enabled_VGPU_types ~__context ~self:ref ~value:enabled_VGPU_types ;

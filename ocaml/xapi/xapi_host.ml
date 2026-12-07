@@ -3463,6 +3463,49 @@ let tell_held_cards ~__context ~host held =
             (Printexc.to_string e)
     )
 
+(* Asks the pool coordinator to set or clear the mark that keeps VMs off a GPU
+   while this host changes its division: on the coordinator itself, at once;
+   tests replace it *)
+let mark_being_divided =
+  ref (fun ~__context ~pgpu ~value ->
+      if Pool_role.is_master () then
+        Xapi_pgpu.mark_being_divided ~__context ~self:pgpu ~value
+      else
+        Helpers.call_api_functions ~__context (fun rpc session_id ->
+            Client.Client.PGPU.mark_being_divided ~rpc ~session_id ~self:pgpu
+              ~value
+        )
+  )
+
+(* Runs [f] with the GPU marked as being divided, from before its first read to
+   after its last step, so that the coordinator places no VM on the GPU
+   meanwhile. A mark that cannot be set raises, and [f] does not run. A mark
+   that cannot be cleared is logged: the host clears its GPUs' marks at its
+   next start, and the coordinator's restart clears them all *)
+let with_being_divided ~__context ~pgpu f =
+  !mark_being_divided ~__context ~pgpu ~value:true ;
+  Fun.protect f ~finally:(fun () ->
+      try !mark_being_divided ~__context ~pgpu ~value:false
+      with e ->
+        warn "%s: GPU %s: its being-divided mark was not cleared: %s"
+          __FUNCTION__ (Ref.string_of pgpu) (Printexc.to_string e)
+  )
+
+(* Clears the being-divided marks of this host's GPUs: at xapi's start no
+   converge of this host runs, so a mark is left from one that xapi's end
+   stopped *)
+let clear_being_divided_marks ~__context ~host =
+  List.iter
+    (fun self ->
+      if Db.PGPU.get_being_divided ~__context ~self then (
+        info "%s: GPU %s: a being-divided mark left from before is cleared"
+          __FUNCTION__
+          (Db.PGPU.get_uuid ~__context ~self) ;
+        Db.PGPU.set_being_divided ~__context ~self ~value:false
+      )
+    )
+    (Db.Host.get_PGPUs ~__context ~self:host)
+
 (* Carries out the request that each owed card has stored, under the hold the
    evaluation has. A card whose request fails [gpu_drain_attempt_cap] times in a
    row in a way that asks for a retry, or raises, is held: its failure is
@@ -3513,7 +3556,9 @@ let converge_owed_cards ~held ~__context ~host ~retry ~converge ~turn_off =
           ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
           ~owed:(fun reason -> C.Owed reason)
           ~adopt:(fun () -> adopt_gpu ~held ~__context ~pgpu)
-          ~converge:(fun () -> converge ~held ~pgpu)
+          ~converge:(fun () ->
+            with_being_divided ~__context ~pgpu (fun () -> converge ~held ~pgpu)
+          )
           ~turn_off:(fun () -> turn_off ~held ~pgpu)
           ~nothing:C.Done
       with
@@ -3687,6 +3732,11 @@ let write_gpu_partitioning_at_start ~__context ~after_boot =
   Fun.protect ~finally:(fun () -> Atomic.set gpu_partitioning_started true)
   @@ fun () ->
   let self = Helpers.get_localhost ~__context in
+  ( try clear_being_divided_marks ~__context ~host:self
+    with e ->
+      warn "%s: the GPUs' being-divided marks were not cleared: %s" __FUNCTION__
+        (Printexc.to_string e)
+  ) ;
   let mark () =
     if after_boot then Xapi_pgpu.partitioning_ended ~__context ~host:self
   in

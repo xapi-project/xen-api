@@ -86,6 +86,13 @@ val passthrough_users :
 val assert_not_passed_through : __context:Context.t -> self:API.ref_PGPU -> unit
 (** Raises PGPU_IN_USE_BY_VM naming {!passthrough_users}, when there are any *)
 
+val mark_being_divided :
+  __context:Context.t -> self:API.ref_PGPU -> value:bool -> unit
+(** On the pool coordinator: sets or clears the GPU's [being_divided] mark under
+    the global lock that VM placement holds. While it is set,
+    {!Xapi_pgpu_helpers.get_remaining_capacity_internal} gives the GPU no room
+    for any type *)
+
 val set_partition_mode_intent :
      __context:Context.t
   -> self:API.ref_PGPU
