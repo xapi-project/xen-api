@@ -4568,6 +4568,18 @@ let pgpu_record rpc session_id pgpu =
             Record_util.partition_mode_to_string (x ()).API.pGPU_partition_mode
           )
           ()
+      ; make_field ~name:"supported-partition-profiles"
+          ~get:(fun () ->
+            concat_with_semi (x ()).API.pGPU_supported_partition_profiles
+          )
+          ~get_set:(fun () -> (x ()).API.pGPU_supported_partition_profiles)
+          ()
+      ; make_field ~name:"remaining-partition-profiles"
+          ~get:(fun () ->
+            concat_with_semi (x ()).API.pGPU_remaining_partition_profiles
+          )
+          ~get_set:(fun () -> (x ()).API.pGPU_remaining_partition_profiles)
+          ()
       ; make_field ~name:"partition-mode-intent"
           ~get:(fun () ->
             Record_util.partition_mode_intent_to_string
@@ -4829,6 +4841,9 @@ let gpu_partition_record rpc session_id gpu_partition =
           ~get:(fun () ->
             Int64.to_string (x ()).API.gPU_partition_vendor_slot_id
           )
+          ()
+      ; make_field ~name:"profile-id"
+          ~get:(fun () -> Int64.to_string (x ()).API.gPU_partition_profile_id)
           ()
       ; make_field ~name:"state"
           ~get:(fun () ->
