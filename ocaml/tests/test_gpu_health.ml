@@ -717,6 +717,104 @@ let health_alone () =
     "health" (Some "healthy")
     (Option.map string_of_health (health (report ~holdings:[] reply)))
 
+(* xapi's records, read from the database *)
+let holding =
+  Alcotest.testable
+    (Fmt.of_to_string (function
+      | Not_recorded ->
+          "not recorded"
+      | Unused ->
+          "unused"
+      | Used ->
+          "used"
+      ))
+    ( = )
+
+let with_card f () =
+  let __context = Test_common.make_test_database () in
+  let host = Test_common.make_host ~__context () in
+  let card = Test_common.make_pgpu ~__context ~host () in
+  f ~__context ~card
+
+let row ~__context ~card ?state slot =
+  Test_common.make_gpu_partition ~__context ~pGPU:card ?state
+    ~vendor_slot_id:(Int64.of_int slot) ()
+
+let holdings_are ~__context ~card expected =
+  Xapi_gpu_health.holdings ~__context ~card
+  |> Alcotest.(check (list (pair int holding))) "holdings" expected
+
+let records =
+  [
+    Alcotest.test_case "a card with no row has no holding" `Quick
+      (with_card @@ fun ~__context ~card -> holdings_are ~__context ~card [])
+  ; Alcotest.test_case "a row with no VGPU is unused" `Quick
+      ( with_card @@ fun ~__context ~card ->
+        ignore (row ~__context ~card 3) ;
+        holdings_are ~__context ~card [(3, Unused)]
+      )
+  ; Alcotest.test_case "a row with a VGPU running on it is used" `Quick
+      ( with_card @@ fun ~__context ~card ->
+        let partition = row ~__context ~card 3 in
+        ignore
+          (Test_common.make_vgpu ~__context ~resident_on_partition:partition ()) ;
+        holdings_are ~__context ~card [(3, Used)]
+      )
+  ; Alcotest.test_case "a row a VGPU has reserved is used" `Quick
+      ( with_card @@ fun ~__context ~card ->
+        let partition = row ~__context ~card 3 in
+        ignore
+          (Test_common.make_vgpu ~__context
+             ~scheduled_to_be_resident_on_partition:partition ()
+          ) ;
+        holdings_are ~__context ~card [(3, Used)]
+      )
+  ; Alcotest.test_case "two rows with one slot leave it not recorded" `Quick
+      ( with_card @@ fun ~__context ~card ->
+        ignore (row ~__context ~card 3) ;
+        ignore (row ~__context ~card 3) ;
+        holdings_are ~__context ~card [(3, Not_recorded)]
+      )
+  ; Alcotest.test_case "a row being destroyed leaves its slot not recorded"
+      `Quick
+      ( with_card @@ fun ~__context ~card ->
+        ignore (row ~__context ~card ~state:`destroying 3) ;
+        holdings_are ~__context ~card [(3, Not_recorded)]
+      )
+  ; Alcotest.test_case "a row the last read did not show names no slot" `Quick
+      ( with_card @@ fun ~__context ~card ->
+        ignore (row ~__context ~card ~state:`pending 3) ;
+        holdings_are ~__context ~card []
+      )
+  ; Alcotest.test_case "another card's rows are not this card's" `Quick
+      ( with_card @@ fun ~__context ~card ->
+        let host = Test_common.make_host ~__context () in
+        let other = Test_common.make_pgpu ~__context ~host () in
+        ignore (row ~__context ~card:other 3) ;
+        ignore (row ~__context ~card 4) ;
+        holdings_are ~__context ~card [(4, Unused)]
+      )
+  ; Alcotest.test_case "a dead GPU instance with its unused row is wedged"
+      `Quick
+      ( with_card @@ fun ~__context ~card ->
+        ignore (row ~__context ~card 3) ;
+        let holdings = Xapi_gpu_health.holdings ~__context ~card in
+        Alcotest.check verdict "verdict"
+          (one Wedged Nothing_creatable)
+          (classified ~holdings (dead ()))
+      )
+  ; Alcotest.test_case
+      "a dead-looking GPU instance whose row a VGPU holds is unknown" `Quick
+      ( with_card @@ fun ~__context ~card ->
+        let partition = row ~__context ~card 3 in
+        ignore
+          (Test_common.make_vgpu ~__context ~resident_on_partition:partition ()) ;
+        let holdings = Xapi_gpu_health.holdings ~__context ~card in
+        Alcotest.check verdict "verdict" (one Unknown Arriving)
+          (classified ~holdings (dead ()))
+      )
+  ]
+
 let test =
   full_and_busy
   @ stuck
@@ -727,3 +825,4 @@ let test =
   @ [
       Alcotest.test_case "health is the card's verdict alone" `Quick health_alone
     ]
+  @ records
