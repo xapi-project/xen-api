@@ -1492,19 +1492,23 @@ let create_metadata ~__context ~self =
 
 let id_of_vm ~__context ~self = Db.VM.get_uuid ~__context ~self
 
-(* The metadata with no vGPU pinned to a GPU instance *)
-let without_instance_ids (md : Metadata.t) =
-  let unpinned (vgpu : Vgpu.t) =
+(* The metadata with each NVIDIA vGPU pinned to the GPU instance that
+   [instance_ids] gives for its device, and a vGPU it gives none for pinned
+   to no instance *)
+let pinned_to ~instance_ids (md : Metadata.t) =
+  let pinned (vgpu : Vgpu.t) =
     match vgpu.Vgpu.implementation with
     | Vgpu.Nvidia nvidia ->
         let extra_args =
-          Xapi_gpu_partition.without_instance_id nvidia.Vgpu.extra_args
+          Xapi_gpu_partition.with_instance_id
+            (List.assoc_opt (snd vgpu.Vgpu.id) instance_ids)
+            nvidia.Vgpu.extra_args
         in
         {vgpu with implementation= Vgpu.Nvidia {nvidia with extra_args}}
     | Vgpu.GVT_g _ | Vgpu.MxGPU _ | Vgpu.Empty ->
         vgpu
   in
-  {md with Metadata.vgpus= List.map unpinned md.Metadata.vgpus}
+  {md with Metadata.vgpus= List.map pinned md.Metadata.vgpus}
 
 (* The SR-IOV function of a vGPU cannot change while its domain exists: a
    migrated domain gets the destination's function from the remapped
@@ -1904,34 +1908,45 @@ module Xenopsd_metadata = struct
     let@ __context = Context.with_tracing ~__context __FUNCTION__ in
     with_lock metadata_m (fun () -> delete_nolock ~__context id)
 
-  (* The VMs this host is sending live to another pool, by uuid. Guarded by
-     metadata_m *)
-  let moving_to_another_pool = ref StringSet.empty
+  (* Where a VM is sent. To another pool: the GPU-instance id that the
+     destination booked for each vGPU, by device, read from the destination
+     pool; a vGPU with none listed is sent pinned to no instance, as is every
+     vGPU sent to a pool that cannot book *)
+  type destination = Within_pool | Other_pool of (string * int64) list
 
-  (* The metadata pushed for a VM: with no vGPU pinned to a GPU instance while
-     the VM moves to another pool, whose booking this pool does not know.
-     Every push, from the refresh before the move or from an event on the VM
-     during it, carries the same, or the receiving xenopsd may build the
-     destination on the source's instance id. The caller holds metadata_m *)
+  (* The VMs this host is sending live to another pool, by uuid, with the
+     destination's instance ids. Guarded by metadata_m *)
+  let moving_to_another_pool = ref StringMap.empty
+
+  (* The metadata pushed for a VM. While the VM moves to another pool, each
+     vGPU is pinned to the instance booked for it there, which this pool's
+     database does not hold. Every push, from the refresh before the move or
+     from an event on the VM during it, carries the same, or the receiving
+     xenopsd may build the destination on the source's instance id. The
+     caller holds metadata_m *)
   let metadata_to_push ~__context ~self =
     let md = create_metadata ~__context ~self in
-    if StringSet.mem (id_of_vm ~__context ~self) !moving_to_another_pool then
-      without_instance_ids md
-    else
-      md
+    match
+      StringMap.find_opt (id_of_vm ~__context ~self) !moving_to_another_pool
+    with
+    | Some instance_ids ->
+        pinned_to ~instance_ids md
+    | None ->
+        md
 
-  (* Run [f] with the VM marked as moving to another pool, and unmark it
-     however [f] ends. The next push after a failed move pins the vGPUs
+  (* Run [f] with the VM marked as moving to another pool, with the
+     destination's [instance_ids], and unmark it however [f] ends. The next
+     push after a failed move pins the vGPUs to the instances they run on
      again *)
-  let while_moving_to_another_pool ~__context ~self f =
+  let while_moving_to_another_pool ~__context ~self ~instance_ids f =
     let id = id_of_vm ~__context ~self in
     let set g =
       with_lock metadata_m (fun () ->
-          moving_to_another_pool := g id !moving_to_another_pool
+          moving_to_another_pool := g !moving_to_another_pool
       )
     in
-    set StringSet.add ;
-    Fun.protect ~finally:(fun () -> set StringSet.remove) f
+    set (StringMap.add id instance_ids) ;
+    Fun.protect ~finally:(fun () -> set (StringMap.remove id)) f
 
   let update ~__context ~self () =
     let@ __context = Context.with_tracing ~__context __FUNCTION__ in
@@ -1973,29 +1988,35 @@ module Xenopsd_metadata = struct
      host stored, with only their PCI addresses mapped, so the destination's
      GPU-instance ids are the ones pushed here last. A refresh on an event on
      the VM may or may not have run since the destination was booked, so the
-     metadata is pushed again before the VM is sent: with the booked
-     instance's id within the pool, and with none to another pool, whose
-     booking this pool does not know. A VM none of whose vGPUs holds a
-     partition is not touched *)
-  let refresh_before_move ~__context ~self =
+     metadata is pushed again before the VM is sent: within the pool with the
+     booked instance's id from this pool's database, to another pool with
+     the ids that pool booked. A VM none of whose vGPUs holds a partition,
+     here or at the destination, is not touched *)
+  let refresh_before_move ~__context ~self ~booked_elsewhere =
     let holds_partition vgpu =
       Xapi_gpu_partition.holds_partition ~__context ~self:vgpu
     in
-    if List.exists holds_partition (Db.VM.get_VGPUs ~__context ~self) then
+    if
+      booked_elsewhere
+      || List.exists holds_partition (Db.VM.get_VGPUs ~__context ~self)
+    then
       update ~__context ~self ()
 
-  (* Send the VM with [f], after refresh_before_move. To another pool the
-     VM is marked as moving there until [f] ends, so that no push in that
-     time, the refresh's or one on an event, pins a vGPU *)
-  let move ~__context ~self ~intra_pool f =
-    let move () =
-      refresh_before_move ~__context ~self ;
-      f ()
-    in
-    if intra_pool then
-      move ()
-    else
-      while_moving_to_another_pool ~__context ~self move
+  (* Send the VM with [f], after refresh_before_move. To another pool the VM
+     is marked as moving there, with the destination's instance ids, until
+     [f] ends, so that every push in that time, the refresh's or one on an
+     event, pins each vGPU to the instance booked for it there *)
+  let move ~__context ~self ~destination f =
+    match destination with
+    | Within_pool ->
+        refresh_before_move ~__context ~self ~booked_elsewhere:false ;
+        f ()
+    | Other_pool instance_ids ->
+        while_moving_to_another_pool ~__context ~self ~instance_ids (fun () ->
+            refresh_before_move ~__context ~self
+              ~booked_elsewhere:(instance_ids <> []) ;
+            f ()
+        )
 end
 
 let add_caches id =

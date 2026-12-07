@@ -465,6 +465,49 @@ let infer_vgpu_map ~__context ?remote vm =
       with e -> raise (VGPU_mapping (Printexc.to_string e))
     )
 
+exception Destination_instances_unread of string
+
+(* The GPU-instance id that the destination pool booked for each vGPU of
+   [vm], the VM's record there, by device: read from the destination with one
+   read of the booked partition per vGPU, and one of its id when there is
+   one. Host.allocate_resources_for_vm has booked them, and the receiving
+   xenopsd starts each vGPU on the id this host sends, so a vGPU sent with no
+   id could run on another instance than its booking.
+
+   A destination that does not know partitions (an older one) books none:
+   the VM is sent pinned to no instance, and there the driver chooses. Any
+   other failure to read raises Destination_instances_unread, which refuses
+   the migration before the VM moves; its cleanup destroys the VM's record
+   at the destination, and with it the bookings *)
+let destination_instance_ids ~(rpc : Rpc.call -> Rpc.response) ~session_id vm =
+  let booked vgpu =
+    let partition =
+      XenAPI.VGPU.get_scheduled_to_be_resident_on_partition ~rpc ~session_id
+        ~self:vgpu
+    in
+    if partition = API.Ref.null then
+      None
+    else
+      Some
+        ( XenAPI.VGPU.get_device ~rpc ~session_id ~self:vgpu
+        , XenAPI.GPU_partition.get_vendor_slot_id ~rpc ~session_id
+            ~self:partition
+        )
+  in
+  try
+    Xapi_xenops.Xenopsd_metadata.Other_pool
+      (XenAPI.VM.get_VGPUs ~rpc ~session_id ~self:vm |> List.filter_map booked)
+  with
+  | Api_errors.Server_error (code, _)
+    when code = Api_errors.message_method_unknown ->
+      info
+        "%s: the destination does not book GPU partitions: VM %s is sent with \
+         its vGPUs pinned to no GPU instance"
+        __FUNCTION__ (Ref.string_of vm) ;
+      Xapi_xenops.Xenopsd_metadata.Other_pool []
+  | e ->
+      raise (Destination_instances_unread (Printexc.to_string e))
+
 (* The function each vGPU of [vm] is using, according to this host's
    xenopsd: device -> function. *)
 let attached_vgpu_vfs ~__context ~vm () =
@@ -541,7 +584,7 @@ let pool_migrate_unwrapped ~mark_moved ~__context ~vm ~host ~options =
               (fun () ->
                 let verify_cert = Stunnel_client.pool () in
                 Xapi_xenops.Xenopsd_metadata.move ~__context ~self:vm
-                  ~intra_pool:true (fun () ->
+                  ~destination:Within_pool (fun () ->
                     migrate_with_retry ~__context ~queue_name ~dbg ~vm_uuid
                       ~xenops_vdi_map:[] ~xenops_vif_map:[] ~xenops_vgpu_map
                       ~xenops_url ~compress ~verify_cert ~localhost_migration ;
@@ -1800,8 +1843,16 @@ let migrate_send_unwrapped ~mark_moved ~__context ~vm ~dest ~live:_ ~vdi_map
                   None
               in
               let dbg = Context.string_of_task __context in
-              Xapi_xenops.Xenopsd_metadata.move ~__context ~self:vm
-                ~intra_pool:is_intra_pool (fun () ->
+              let destination =
+                if is_intra_pool then
+                  Xapi_xenops.Xenopsd_metadata.Within_pool
+                else
+                  (* can raise Destination_instances_unread *)
+                  destination_instance_ids ~rpc:remote.rpc
+                    ~session_id:remote.session new_vm
+              in
+              Xapi_xenops.Xenopsd_metadata.move ~__context ~self:vm ~destination
+                (fun () ->
                   migrate_with_retry ~__context ~queue_name ~dbg ~vm_uuid
                     ~xenops_vdi_map ~xenops_vif_map ~xenops_vgpu_map
                     ~xenops_url:remote.xenops_url ~compress ~verify_cert
@@ -1827,6 +1878,29 @@ let migrate_send_unwrapped ~mark_moved ~__context ~vm ~dest ~live:_ ~vdi_map
                   ; Helpers.get_localhost_uuid ()
                   ; Db.Host.get_uuid ~__context ~self:remote.dest_host
                   ; "The VM changed its power state during migration"
+                  ]
+                )
+            )
+      | Destination_instances_unread msg ->
+          info "%s: VM %s - can't read the GPU instances booked for it: %s"
+            "vm_migrate_send" vm_uuid msg ;
+          let destination =
+            try
+              XenAPI.Host.get_uuid ~rpc:remote.rpc ~session_id:remote.session
+                ~self:remote.dest_host
+            with _ -> Ref.string_of remote.dest_host
+          in
+          raise
+            Api_errors.(
+              Server_error
+                ( vm_migrate_failed
+                , [
+                    vm_uuid
+                  ; Helpers.get_localhost_uuid ()
+                  ; destination
+                  ; "The GPU instances booked at the destination could not be \
+                     read: "
+                    ^ msg
                   ]
                 )
             )

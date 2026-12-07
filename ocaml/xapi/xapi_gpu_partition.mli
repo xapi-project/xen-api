@@ -401,6 +401,11 @@ val start_extra_args_of_record :
 val without_instance_id : string -> string
 (** [extra_args] with any GPU-instance id left out *)
 
+val with_instance_id : int64 option -> string -> string
+(** [with_instance_id id extra_args] is [extra_args] with any GPU-instance id
+    replaced by [id], or left out when [id] is [None]. For a vGPU moving to
+    another pool, whose booking there names the instance it is to run on *)
+
 val assert_placement :
      card:[`PGPU] Ref.t
   -> taken:(int * int) list

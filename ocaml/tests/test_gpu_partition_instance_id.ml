@@ -213,39 +213,70 @@ let pushed_args ~__context vm =
           Alcotest.fail "the vGPU is not an NVIDIA one"
   )
 
-(* Fault: only the refresh before the move leaves the id out, so a push on an
-   event on the VM during the move, which uses the default, pins the source's
-   instance into the metadata the other pool receives *)
-let test_no_push_pins_a_vgpu_while_its_vm_moves_to_another_pool () =
+(* Fault: only the refresh before the move pins the destination's instance,
+   so a push on an event on the VM during the move, which reads this pool's
+   database, pins the source's instance into the metadata the other pool
+   receives; or the mark is kept by VM, not by device, and pins another VM *)
+let test_a_push_during_a_move_to_another_pool_pins_the_booked_instance () =
   let __context = Test_common.make_test_database () in
   let vm = vm_on_partition ~__context in
   let other = vm_on_partition ~__context in
-  let pinned = ["mig-gpu-instance-id=3"] in
-  Alcotest.(check (list string)) "before" pinned (pushed_args ~__context vm) ;
-  Md.while_moving_to_another_pool ~__context ~self:vm (fun () ->
+  let source = ["mig-gpu-instance-id=3"] in
+  Alcotest.(check (list string)) "before" source (pushed_args ~__context vm) ;
+  Md.while_moving_to_another_pool ~__context ~self:vm
+    ~instance_ids:[("0", 5L)]
+    (fun () ->
       Alcotest.(check (list string))
-        "during the move" [""]
+        "during the move: the destination's instance" ["mig-gpu-instance-id=5"]
         (pushed_args ~__context vm) ;
       Alcotest.(check (list string))
-        "another VM" pinned
+        "another VM keeps its own" source
         (pushed_args ~__context other)
-  ) ;
-  Alcotest.(check (list string)) "after" pinned (pushed_args ~__context vm)
+    ) ;
+  Alcotest.(check (list string)) "after" source (pushed_args ~__context vm)
+
+(* Fault: a vGPU the destination booked nothing for (an older pool, which
+   cannot book) keeps the source's instance id, which names an instance of
+   another card *)
+let test_a_vgpu_booked_nothing_elsewhere_is_pinned_to_no_instance () =
+  let __context = Test_common.make_test_database () in
+  let vm = vm_on_partition ~__context in
+  Md.while_moving_to_another_pool ~__context ~self:vm ~instance_ids:[]
+    (fun () ->
+      Alcotest.(check (list string))
+        "no instance id" [""]
+        (pushed_args ~__context vm)
+  )
 
 (* Fault: the mark outlives a move that fails, so the VM, still running here,
-   is never pinned again and a reboot inside xenopsd starts it unpinned *)
+   is pinned to the destination's instance and a reboot inside xenopsd
+   starts it on an instance of another card *)
 let test_a_failed_move_to_another_pool_pins_again () =
   let __context = Test_common.make_test_database () in
   let vm = vm_on_partition ~__context in
   ( try
-      Md.while_moving_to_another_pool ~__context ~self:vm (fun () ->
-          raise Move_failed
-      )
+      Md.while_moving_to_another_pool ~__context ~self:vm
+        ~instance_ids:[("0", 5L)]
+        (fun () -> raise Move_failed)
     with Move_failed -> ()
   ) ;
   Alcotest.(check (list string))
-    "pinned again" ["mig-gpu-instance-id=3"]
+    "pinned to its own instance again" ["mig-gpu-instance-id=3"]
     (pushed_args ~__context vm)
+
+(* Fault: the destination's id is added next to the source's, or replaces
+   other arguments *)
+let test_pinning_replaces_only_the_instance_id () =
+  List.iter
+    (fun (id, given, expected) ->
+      Alcotest.(check string) given expected (P.with_instance_id id given)
+    )
+    [
+      (Some 5L, "other=1,mig-gpu-instance-id=3", "other=1,mig-gpu-instance-id=5")
+    ; (Some 5L, "", "mig-gpu-instance-id=5")
+    ; (None, "other=1,mig-gpu-instance-id=3", "other=1")
+    ; (None, "other=1", "other=1")
+    ]
 
 let test =
   [
@@ -297,12 +328,20 @@ let test =
     , `Quick
     , test_a_running_vgpus_refresh_replaces_an_administrators_id
     )
-  ; ( "no push pins a vGPU while its VM moves to another pool"
+  ; ( "a push during a move to another pool pins the booked instance"
     , `Quick
-    , test_no_push_pins_a_vgpu_while_its_vm_moves_to_another_pool
+    , test_a_push_during_a_move_to_another_pool_pins_the_booked_instance
+    )
+  ; ( "a vGPU booked nothing elsewhere is pinned to no instance"
+    , `Quick
+    , test_a_vgpu_booked_nothing_elsewhere_is_pinned_to_no_instance
     )
   ; ( "a failed move to another pool pins again"
     , `Quick
     , test_a_failed_move_to_another_pool_pins_again
+    )
+  ; ( "pinning replaces only the GPU-instance id"
+    , `Quick
+    , test_pinning_replaces_only_the_instance_id
     )
   ]

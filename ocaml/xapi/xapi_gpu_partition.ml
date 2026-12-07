@@ -1061,10 +1061,18 @@ let split_args extra_args =
   |> List.map String.trim
   |> List.filter (fun arg -> not (String.equal arg ""))
 
-let without_instance_id extra_args =
-  split_args extra_args
-  |> List.filter (fun arg -> not (is_instance_id_argument arg))
-  |> String.concat ","
+let with_instance_id instance_id extra_args =
+  let args =
+    split_args extra_args
+    |> List.filter (fun arg -> not (is_instance_id_argument arg))
+  in
+  match instance_id with
+  | None ->
+      String.concat "," args
+  | Some id ->
+      String.concat "," (args @ [Printf.sprintf "%s=%Ld" instance_id_key id])
+
+let without_instance_id extra_args = with_instance_id None extra_args
 
 (* The partition whose GPU-instance id is pinned, and whether it is booked:
    the one the VGPU is booked on for a start or a move, else the one it runs

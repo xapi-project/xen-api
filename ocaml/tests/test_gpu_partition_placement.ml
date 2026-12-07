@@ -372,30 +372,70 @@ module Placed = struct
     try f () ; None with Api_errors.Server_error (code, _) -> Some code
 
   (* Fault: Host.allocate_resources_for_vm, the receive of a VM from another
-     pool, books a partition although the vGPU arrives with no GPU-instance
-     id, so the driver may put it on another one than the booked; or it
-     reserves no PGPU, so admission does not count the arriving vGPU *)
-  let test_a_vm_from_another_pool_is_not_booked () =
+     pool, books with no policy, so the sender has no instance to pin the
+     vGPU to, and the driver chooses one that nothing booked; or the arrival
+     does not take up the booking *)
+  let test_a_vm_from_another_pool_is_booked_and_confirmed_on_arrival () =
     let __context, group, vgpu_type, host = setup () in
-    let pgpu, _ = gpu ~__context ~host ~group ~vgpu_type [0L] in
+    let pgpu, rows = gpu ~__context ~host ~group ~vgpu_type [0L] in
     let vm, vgpu = vm_with_vgpu ~__context ~group ~vgpu_type () in
     F.Host.allocate_resources_for_vm ~__context ~self:host ~vm ~live:true ;
+    let partition = first_row rows in
     Alcotest.(check (pair (ref_t ()) (ref_t ())))
-      "the PGPU is reserved, no partition is booked" (pgpu, Ref.null)
+      "the PGPU is reserved and its partition booked" (pgpu, partition)
       ( Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self:vgpu
       , booked ~__context vgpu
       ) ;
-    let other, _ = vm_with_vgpu ~__context ~group ~vgpu_type () in
+    (* The arriving vGPU's plugged event *)
+    Helpers.with_global_lock (fun () ->
+        P.confirm_nolock ~__context ~self:vgpu ~pgpu
+    ) ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "the arrival runs on the booked partition" (partition, Ref.null)
+      ( Db.VGPU.get_resident_on_partition ~__context ~self:vgpu
+      , booked ~__context vgpu
+      )
+
+  (* Fault: a destination with no free partition admits the VM, which then
+     moves and runs on no instance, or on one another VM holds *)
+  let test_a_full_destination_refuses_a_vm_from_another_pool () =
+    let __context, group, vgpu_type, host = setup () in
+    let pgpu, rows = gpu ~__context ~host ~group ~vgpu_type [0L] in
+    let _ =
+      vm_with_vgpu ~__context ~group ~vgpu_type ~resident_on:pgpu
+        ~resident_on_partition:(first_row rows) ()
+    in
+    let vm, _ = vm_with_vgpu ~__context ~group ~vgpu_type () in
     Alcotest.(check (option string))
-      "the arriving vGPU takes the GPU's only partition"
-      (Some Api_errors.vm_requires_vgpu)
+      "refused before the move" (Some Api_errors.vm_requires_vgpu)
       (refused_code (fun () ->
-           F.VM.allocate_vm_to_host ~placement:F.VM.start_placement ~__context
-             ~vm:other ~host
-             ~snapshot:(Db.VM.get_record ~__context ~self:other)
-             ()
+           F.Host.allocate_resources_for_vm ~__context ~self:host ~vm ~live:true
        )
       )
+
+  (* Fault: a move that fails after the booking leaves it held. The sender's
+     cleanup destroys the VM's record at the destination; the booking must
+     go with it, or the partition is lost to every other VM *)
+  let test_a_failed_move_from_another_pool_releases_its_booking () =
+    let __context, group, vgpu_type, host = setup () in
+    let pgpu, rows = gpu ~__context ~host ~group ~vgpu_type [0L] in
+    (* A second function: the destroyed record's function stays reserved,
+       which this case does not test *)
+    let _ =
+      T.make_pci ~__context ~host
+        ~physical_function:(Db.PGPU.get_PCI ~__context ~self:pgpu)
+        ~pci_id:"0000:0b:00.2" ()
+    in
+    let vm, vgpu = vm_with_vgpu ~__context ~group ~vgpu_type () in
+    F.Host.allocate_resources_for_vm ~__context ~self:host ~vm ~live:true ;
+    Alcotest.(check (ref_t ()))
+      "fixture: booked" (first_row rows) (booked ~__context vgpu) ;
+    Xapi_vm_helpers.destroy ~__context ~self:vm ;
+    let other, other_vgpu = vm_with_vgpu ~__context ~group ~vgpu_type () in
+    F.Host.allocate_resources_for_vm ~__context ~self:host ~vm:other ~live:true ;
+    Alcotest.(check (ref_t ()))
+      "the next VM books the partition" (first_row rows)
+      (booked ~__context other_vgpu)
 
   (* Fault: the migration sites book with no policy, so the source's booking
      is never moved and the destination's instance is booked by nothing *)
@@ -522,6 +562,113 @@ module Placed = struct
              true
        )
       )
+end
+
+(* -- the sender of a VM to another pool --------------------------------------
+
+   The test database plays the destination pool, which the sender reads
+   through the XenAPI client. *)
+
+module Sender = struct
+  module F = Api_server_common.Forwarder
+  module Md = Xapi_xenops.Xenopsd_metadata
+
+  (* The destination pool's answers to the sender's reads, from the test
+     database, as its XenAPI server gives them *)
+  let client ~__context =
+    let ok contents = Rpc.{success= true; contents; is_notification= false} in
+    let rpc (call : Rpc.call) =
+      match (call.Rpc.name, call.Rpc.params) with
+      | "VM.get_VGPUs", [_; self] ->
+          ok
+            (API.rpc_of_ref_VGPU_set
+               (Db.VM.get_VGPUs ~__context ~self:(API.ref_VM_of_rpc self))
+            )
+      | "VGPU.get_scheduled_to_be_resident_on_partition", [_; self] ->
+          ok
+            (API.rpc_of_ref_GPU_partition
+               (Db.VGPU.get_scheduled_to_be_resident_on_partition ~__context
+                  ~self:(API.ref_VGPU_of_rpc self)
+               )
+            )
+      | "VGPU.get_device", [_; self] ->
+          ok
+            (API.rpc_of_string
+               (Db.VGPU.get_device ~__context ~self:(API.ref_VGPU_of_rpc self))
+            )
+      | "GPU_partition.get_vendor_slot_id", [_; self] ->
+          ok
+            (API.rpc_of_int64
+               (Db.GPU_partition.get_vendor_slot_id ~__context
+                  ~self:(API.ref_GPU_partition_of_rpc self)
+               )
+            )
+      | name, _ ->
+          Alcotest.failf "the sender made an unexpected call: %s" name
+    in
+    (rpc, Ref.make_secret ())
+
+  (* The destination, with the VM's record booked on instance 4 *)
+  let booked_destination () =
+    let __context, group, vgpu_type, host = Placed.setup () in
+    let _ = Placed.gpu ~__context ~host ~group ~vgpu_type [4L] in
+    let vm, vgpu = Placed.vm_with_vgpu ~__context ~group ~vgpu_type () in
+    F.Host.allocate_resources_for_vm ~__context ~self:host ~vm ~live:true ;
+    (__context, vm, Db.VGPU.get_device ~__context ~self:vgpu)
+
+  let ids = function
+    | Md.Other_pool ids ->
+        ids
+    | Md.Within_pool ->
+        Alcotest.fail "the destination was read as within the pool"
+
+  let instance_ids = Alcotest.(list (pair string int64))
+
+  (* A destination where [call] fails with [code] *)
+  let failing ~call ~code rpc (c : Rpc.call) =
+    if String.equal c.Rpc.name call then
+      API.response_of_failure code [call]
+    else
+      rpc c
+
+  (* Fault: the sender reads its own pool's booking, or the destination's
+     partition and not its instance id, or keys the id by another field than
+     the device the metadata is keyed by *)
+  let test_reads_the_instance_booked_at_the_destination () =
+    let __context, vm, device = booked_destination () in
+    let rpc, session_id = client ~__context in
+    Alcotest.check instance_ids "the booked instance, by device"
+      [(device, 4L)]
+      (ids (Xapi_vm_migrate.destination_instance_ids ~rpc ~session_id vm))
+
+  (* Fault: a destination of a version that does not know partitions fails
+     every migration of a VM with a vGPU, or leaves the source's instance
+     id in *)
+  let test_a_destination_that_cannot_book_sends_the_vm_unpinned () =
+    let __context, vm, _ = booked_destination () in
+    let rpc, session_id = client ~__context in
+    let rpc =
+      failing ~call:"VGPU.get_scheduled_to_be_resident_on_partition"
+        ~code:Api_errors.message_method_unknown rpc
+    in
+    Alcotest.check instance_ids "no instance" []
+      (ids (Xapi_vm_migrate.destination_instance_ids ~rpc ~session_id vm))
+
+  (* Fault: a read that fails is taken for a destination that cannot book,
+     so the VM is sent unpinned to a destination that booked an instance,
+     and the driver may run it on another one *)
+  let test_a_failed_read_refuses_the_move () =
+    let __context, vm, _ = booked_destination () in
+    let rpc, session_id = client ~__context in
+    let rpc =
+      failing ~call:"GPU_partition.get_vendor_slot_id"
+        ~code:Api_errors.internal_error rpc
+    in
+    match Xapi_vm_migrate.destination_instance_ids ~rpc ~session_id vm with
+    | _ ->
+        Alcotest.fail "the move was not refused"
+    | exception Xapi_vm_migrate.Destination_instances_unread _ ->
+        ()
 end
 
 (* -- a start that fails after its booking ----------------------------------
@@ -792,9 +939,29 @@ let test =
     , `Quick
     , test_choose_by_policy_is_the_choice
     )
-  ; ( "placed: a VM from another pool is not booked"
+  ; ( "placed: a VM from another pool is booked and confirmed on arrival"
     , `Quick
-    , Placed.test_a_vm_from_another_pool_is_not_booked
+    , Placed.test_a_vm_from_another_pool_is_booked_and_confirmed_on_arrival
+    )
+  ; ( "placed: a full destination refuses a VM from another pool"
+    , `Quick
+    , Placed.test_a_full_destination_refuses_a_vm_from_another_pool
+    )
+  ; ( "placed: a failed move from another pool releases its booking"
+    , `Quick
+    , Placed.test_a_failed_move_from_another_pool_releases_its_booking
+    )
+  ; ( "sender: reads the instance booked at the destination"
+    , `Quick
+    , Sender.test_reads_the_instance_booked_at_the_destination
+    )
+  ; ( "sender: a destination that cannot book sends the VM unpinned"
+    , `Quick
+    , Sender.test_a_destination_that_cannot_book_sends_the_vm_unpinned
+    )
+  ; ( "sender: a failed read refuses the move"
+    , `Quick
+    , Sender.test_a_failed_read_refuses_the_move
     )
   ; ( "placed: a migration books the destination"
     , `Quick

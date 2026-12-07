@@ -1595,8 +1595,8 @@ functor
          set 'scheduled_to_be_resident_on' which prevents concurrent competing attempts to
          use the same resources from succeeding. *)
 
-      (* Where the partitions of a VM's vGPUs come from when the VM starts
-         or resumes: the placement policy books
+      (* Where the partitions of a VM's vGPUs come from when the VM starts,
+         resumes or arrives from another pool: the placement policy books
          one on the PGPU each vGPU is reserved on, and a vGPU that needs one
          and gets none is refused with VM_REQUIRES_VGPU before the VM runs *)
       let start_placement = Xapi_gpu_partition_placement.placement
@@ -4287,15 +4287,16 @@ functor
           (host_uuid ~__context self)
           (vm_uuid ~__context vm) ;
         let snapshot = Db.VM.get_record ~__context ~self:vm in
-        (* No partition is booked. The VM's vGPUs are built here from the
-           metadata of the other pool, which cannot know a booking made in
-           this one, so they arrive with no GPU-instance id and the driver
-           chooses the instance; a booked partition could name another one.
-           Admission counts a vGPU on the PGPU with no partition as taking a
-           whole one. Locked for the same reason as intra-pool
+        (* The VM arriving from another pool holds no partition in this one,
+           so it is placed as a start: a vGPU that needs a partition and gets
+           none is refused with VM_REQUIRES_VGPU, before the VM moves. The
+           sender reads each booked partition's GPU-instance id from here and
+           sends the vGPU pinned to it; the arrival confirms the booking, and
+           a failed move destroys the VM's record here, and with it the
+           booking. Locked for the same reason as intra-pool
            VM.migrate_send. *)
-        VM.allocate_vm_to_host_locked ~placement:Xapi_gpu_partition.Unplaced
-          ~__context ~vm ~host:self ~snapshot ()
+        VM.allocate_vm_to_host_locked ~placement:VM.start_placement ~__context
+          ~vm ~host:self ~snapshot ()
 
       let set_iscsi_iqn ~__context ~host ~value =
         info "Host.set_iscsi_iqn: host='%s' iqn='%s'"
