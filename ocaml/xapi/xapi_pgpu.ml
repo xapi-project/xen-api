@@ -60,6 +60,19 @@ let has_nvidia_gpu ~__context ~host =
       is_nvidia_vendor (Db.PCI.get_vendor_id ~__context ~self:pci)
   )
 
+(* Every partition record is manual in this version, so any record counts *)
+let effective_partition_mode_intent ~__context ~self =
+  let group = Db.PGPU.get_GPU_group ~__context ~self in
+  Gpu.Partition_mode_intent.effective
+    ~own:(Db.PGPU.get_partition_mode_intent ~__context ~self)
+    ~holds_partition:(Db.PGPU.get_partitions ~__context ~self <> [])
+    ~group:
+      ( if Db.is_valid_ref __context group then
+          Db.GPU_group.get_partition_mode_intent ~__context ~self:group
+        else
+          `inherited
+      )
+
 let nvidia_cards ~__context ~host =
   gpus_with_pci ~__context ~host
   |> List.map (fun (self, pci) -> (self, Db.PCI.get_record ~__context ~self:pci))
@@ -108,7 +121,7 @@ let create ~__context ~pCI ~gPU_group ~host ~other_config ~supported_VGPU_types
       (maybe_fetch_compatibility_metadata ~__context ~pgpu_pci:pCI)
     ~partition_mode:`not_in_use ~supported_partition_profiles:[]
     ~remaining_partition_profiles:[] ~partition_layout_generation:0L
-    ~requires_reset:false ;
+    ~requires_reset:false ~partition_mode_intent:`inherited ;
   Db.PGPU.set_supported_VGPU_types ~__context ~self:pgpu
     ~value:supported_VGPU_types ;
   Db.PGPU.set_enabled_VGPU_types ~__context ~self:pgpu

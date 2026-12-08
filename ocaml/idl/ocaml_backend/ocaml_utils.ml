@@ -15,7 +15,7 @@
 open Datamodel_types
 open Printf
 
-let keywords = ["mod"; "type"; "class"; "ref"; "and"]
+let keywords = ["mod"; "type"; "class"; "ref"; "and"; "external"]
 
 let escape x =
   if List.mem x keywords then

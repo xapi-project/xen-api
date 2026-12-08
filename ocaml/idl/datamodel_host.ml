@@ -1939,6 +1939,21 @@ let apply_gpu_partitioning =
     ~params:[(Ref _host, "host", "The host")]
     ~hide_from_docs:true ~pool_internal:true ~allowed_roles:_R_POOL_OP ()
 
+let adopt_gpus =
+  call ~flags:[`Session] ~name:"adopt_gpus" ~lifecycle:[]
+    ~doc:
+      "Make the host read the given GPUs now, adopting each that waits for \
+       adoption."
+    ~params:
+      [
+        (Ref _host, "host", "The host")
+      ; ( Set (Ref _pgpu)
+        , "pgpus"
+        , "The GPUs of the host that the read may adopt"
+        )
+      ]
+    ~hide_from_docs:true ~pool_internal:true ~allowed_roles:_R_POOL_OP ()
+
 let mxgpu_vf_setup =
   call ~name:"mxgpu_vf_setup"
     ~lifecycle:[(Published, rel_falcon, "")]
@@ -2536,6 +2551,7 @@ let t =
       ; set_ssl_legacy
       ; apply_guest_agent_config
       ; apply_gpu_partitioning
+      ; adopt_gpus
       ; mxgpu_vf_setup
       ; nvidia_vf_setup
       ; allocate_resources_for_vm

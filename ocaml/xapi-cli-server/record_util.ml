@@ -429,6 +429,40 @@ let bond_mode_of_string m =
   | s ->
       record_failure "Invalid bond mode. Got %s" s
 
+let partition_mode_intent_to_string = function
+  | `inherited ->
+      "inherited"
+  | `enabled ->
+      "enabled"
+  | `disabled ->
+      "disabled"
+  | `adopted ->
+      "adopted"
+  | `not_checked ->
+      "not_checked"
+  | `_external ->
+      "external"
+
+let partition_mode_intent_of_string s =
+  match String.lowercase_ascii s with
+  | "inherited" ->
+      `inherited
+  | "enabled" ->
+      `enabled
+  | "disabled" ->
+      `disabled
+  | "adopted" ->
+      `adopted
+  | "not_checked" ->
+      `not_checked
+  | "external" ->
+      `_external
+  | _ ->
+      record_failure
+        "Expected 'inherited', 'enabled', 'disabled', 'adopted', 'not_checked' \
+         or 'external', got %s"
+        s
+
 (* Intentional shadowing - inconsistent underscore/dash *)
 let allocation_algorithm_to_string = function
   | `depth_first ->

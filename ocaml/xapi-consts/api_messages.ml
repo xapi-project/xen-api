@@ -390,3 +390,10 @@ let all_running_vms_in_anti_affinity_grp_on_single_host =
   addMessage "ALL_RUNNING_VMS_IN_ANTI_AFFINITY_GRP_ON_SINGLE_HOST" 3L
 
 let sm_gc_no_space = addMessage "SM_GC_NO_SPACE" 3L
+
+(* A GPU divided by hand was adopted, or a read first took over partitions
+   made by hand on a GPU; sent as a warning when they cannot be kept as they
+   are *)
+let gpu_partitions_adopted = addMessage "GPU_PARTITIONS_ADOPTED" 5L
+
+let gpu_partitions_withheld = addMessage "GPU_PARTITIONS_WITHHELD" 3L

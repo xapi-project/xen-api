@@ -41,14 +41,16 @@ val read_card_locked :
     helper crashes. *)
 
 val read_cards_of_host :
-     __context:Context.t
+     may_adopt:(API.ref_PGPU -> bool)
+  -> __context:Context.t
   -> host:API.ref_host
   -> read_card:(string -> Gpu_partition_probe.reply)
   -> API.ref_PGPU list
 (** As {!read_cards_at_start}, with no write before the reads *)
 
 val read_cards_at_start :
-     __context:Context.t
+     may_adopt:(API.ref_PGPU -> bool)
+  -> __context:Context.t
   -> host:API.ref_host
   -> read_card:(string -> Gpu_partition_probe.reply)
   -> API.ref_PGPU list
@@ -58,7 +60,12 @@ val read_cards_at_start :
     the failure is host-wide: then the GPUs not yet read get its reason without
     a read. A GPU whose read waited for the GPU lock in vain is not read:
     nothing is written for it, the other GPUs are still read, and it is
-    returned. The host's other GPUs are set to not_checked. *)
+    returned. The host's other GPUs are set to not_checked.
+
+    What a read records of the partitions made by hand on a GPU keys on the
+    partition_mode_intent the GPU resolves to at the start of its read
+    ({!Xapi_pgpu_adoption.recording}): a GPU for which [may_adopt] holds and that resolves to adopted is adopted after its
+    partitions are recorded. *)
 
 (** A GPU's state before a sequence of operations on it, with the reply that
     the state was read from *)

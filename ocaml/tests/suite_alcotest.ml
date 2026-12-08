@@ -30,6 +30,7 @@ let () =
        )
      ; ("Test_ca91480", Test_ca91480.test)
      ; ("Test_pgpu", Test_pgpu.test)
+     ; ("Test_pgpu_adoption", Test_pgpu_adoption.test)
      ; ("Test_gpu_group", Test_gpu_group.test)
      ; ("Test_gpu_partition", Test_gpu_partition.test)
      ; ("Test_pool_apply_edition", Test_pool_apply_edition.test)

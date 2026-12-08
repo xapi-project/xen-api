@@ -919,8 +919,56 @@ let test_sync_held_back =
   ; ("scan: pool operators only", `Quick, test_scan_roles)
   ]
 
+(* The API sends and reads each partition_mode_intent value by its datamodel
+   name, although OCaml spells external `_external *)
+let test_partition_mode_intent_wire =
+  let names =
+    match Datamodel.partition_mode_intent with
+    | Datamodel_types.Enum (_, values) ->
+        List.map fst values
+    | _ ->
+        Alcotest.fail "partition_mode_intent is not an enum"
+  in
+  let intent =
+    Alcotest.testable
+      (Fmt.of_to_string Record_util.partition_mode_intent_to_string)
+      ( = )
+  in
+  let case name f = (name, `Quick, f) in
+  [
+    case "each value is sent by its datamodel name" (fun () ->
+        List.iter2
+          (fun value name ->
+            Alcotest.(check string)
+              name
+              (Rpc.to_string (Rpc.String name))
+              (Rpc.to_string (API.rpc_of_partition_mode_intent value))
+          )
+          API.all_partition_mode_intent names
+    )
+  ; case "each datamodel name is read as its value" (fun () ->
+        List.iter2
+          (fun value name ->
+            Alcotest.check intent name value
+              (API.partition_mode_intent_of_rpc (Rpc.String name))
+          )
+          API.all_partition_mode_intent names
+    )
+  ; case "a name is read whatever its case" (fun () ->
+        Alcotest.check intent "EXTERNAL" `_external
+          (API.partition_mode_intent_of_rpc (Rpc.String "EXTERNAL"))
+    )
+  ; case "the escaped spelling is not a name" (fun () ->
+        Alcotest.check_raises "_external" (Failure "Unknown tag/contents")
+          (fun () ->
+            ignore (API.partition_mode_intent_of_rpc (Rpc.String "_external"))
+        )
+    )
+  ]
+
 let test =
   test_can_run_vgpu
+  @ test_partition_mode_intent_wire
   @ test_remaining_capacity
   @ test_set_GPU_group
   @ test_partition_mode

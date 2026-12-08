@@ -677,7 +677,9 @@ let a_gpu_whose_pci_record_is_gone_is_not_read () =
     failwith "not read"
   in
   let (_ : API.ref_PGPU list) =
-    Gpu_partition_helper.read_cards_at_start ~__context ~host ~read_card
+    Gpu_partition_helper.read_cards_at_start
+      ~may_adopt:(fun _ -> false)
+      ~__context ~host ~read_card
   in
   Alcotest.(check (pair (list string) (list string)))
     "GPUs read; partition modes"
@@ -725,7 +727,9 @@ let read_at_start () =
   in
   let (_ : API.ref_PGPU list) =
     Gpu_partition_helper.(
-      read_cards_at_start ~__context ~host
+      read_cards_at_start
+        ~may_adopt:(fun _ -> false)
+        ~__context ~host
         ~read_card:(read_card ~run ~lock_args:no_lock_args)
     )
   in
@@ -787,7 +791,9 @@ let read_failing ?(stored = [`enabled; `disabled; `enable_on_reboot]) reply =
   let run _ = incr asked ; reply in
   let (_ : API.ref_PGPU list) =
     Gpu_partition_helper.(
-      read_cards_at_start ~__context ~host
+      read_cards_at_start
+        ~may_adopt:(fun _ -> false)
+        ~__context ~host
         ~read_card:(read_card ~run ~lock_args:no_lock_args)
     )
   in
@@ -814,21 +820,65 @@ let a_reason_of_the_host_does_not_copy_the_first_gpus_mode () =
     (1, ["enabled"; "unknown"; "unknown"])
     (asked, List.sort String.compare modes)
 
-(* A GPU's rows come from the same answer as its partition mode *)
-let the_start_up_read_records_the_partitions_it_reads () =
+(* A start-up read of one GPU answering one partition, the GPU holding [own]
+   in a group holding [group]: the profiles of its rows after the read, and
+   its own partition_mode_intent *)
+let start_up_read ?(own = `inherited) ?(group = `inherited) ?(may_adopt = false)
+    () =
   let __context = Test_common.make_test_database () in
   let host = Helpers.get_localhost ~__context in
   let self = gpu ~__context ~host card in
+  let gPU_group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:group ()
+  in
+  Db.PGPU.set_GPU_group ~__context ~self ~value:gPU_group ;
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:own ;
   let run _ = Ok {exit= Some 0; stdout= lines [partitions]} in
   let (_ : API.ref_PGPU list) =
     Gpu_partition_helper.(
-      read_cards_at_start ~__context ~host
+      read_cards_at_start
+        ~may_adopt:(fun _ -> may_adopt)
+        ~__context ~host
         ~read_card:(read_card ~run ~lock_args:no_lock_args)
     )
   in
-  Db.PGPU.get_partitions ~__context ~self
-  |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
-  |> Alcotest.(check (list string)) "the GPU's rows" ["MIG 1g.24gb"]
+  ( Db.PGPU.get_partitions ~__context ~self
+    |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
+  , Db.PGPU.get_partition_mode_intent ~__context ~self
+    |> Record_util.partition_mode_intent_to_string
+  )
+
+let rows_and_intent = Alcotest.(pair (list string) string)
+
+(* A GPU's rows come from the same answer as its partition mode *)
+let the_start_up_read_records_the_partitions_it_reads () =
+  Alcotest.check rows_and_intent "the GPU's rows; its own intent"
+    (["MIG 1g.24gb"], "enabled")
+    (start_up_read ~own:`enabled ())
+
+let a_gpu_left_at_the_default_keeps_its_partitions_unrecorded () =
+  Alcotest.check rows_and_intent "the GPU's rows; its own intent"
+    ([], "inherited") (start_up_read ())
+
+let a_read_that_does_not_adopt_leaves_a_gpu_waiting_for_adoption () =
+  Alcotest.check rows_and_intent "the GPU's rows; its own intent"
+    ([], "inherited")
+    (start_up_read ~group:`adopted ())
+
+let a_read_that_adopts_records_the_partitions_and_the_gpus_own_value () =
+  Alcotest.check rows_and_intent "the GPU's rows; its own intent"
+    (["MIG 1g.24gb"], "enabled")
+    (start_up_read ~group:`adopted ~may_adopt:true ())
+
+let a_gpus_own_value_overrides_its_adopted_group () =
+  Alcotest.check rows_and_intent "the GPU's rows; its own intent"
+    ([], "disabled")
+    (start_up_read ~own:`disabled ~group:`adopted ~may_adopt:true ())
+
+let a_read_that_may_adopt_adopts_only_a_gpu_waiting_for_adoption () =
+  Alcotest.check rows_and_intent "the GPU's rows; its own intent"
+    ([], "inherited")
+    (start_up_read ~group:`disabled ~may_adopt:true ())
 
 (* Three GPUs, the middle one stored as divided: its read finds the GPU lock
    busy, the others answer *)
@@ -850,7 +900,9 @@ let a_read_refused_at_the_lock_wait_writes_nothing_and_is_reported () =
   in
   let unread =
     Gpu_partition_helper.(
-      read_cards_at_start ~__context ~host
+      read_cards_at_start
+        ~may_adopt:(fun _ -> false)
+        ~__context ~host
         ~read_card:(read_card ~run ~lock_args:no_lock_args)
     )
   in
@@ -897,6 +949,17 @@ let starting_up =
         `Quick a_reason_of_the_host_does_not_copy_the_first_gpus_mode
     ; test_case "the start-up read records the partitions it reads" `Quick
         the_start_up_read_records_the_partitions_it_reads
+    ; test_case "a GPU left at the default keeps its partitions unrecorded"
+        `Quick a_gpu_left_at_the_default_keeps_its_partitions_unrecorded
+    ; test_case "a read that does not adopt leaves a GPU waiting for adoption"
+        `Quick a_read_that_does_not_adopt_leaves_a_gpu_waiting_for_adoption
+    ; test_case
+        "a read that adopts records the partitions and the GPU's own value"
+        `Quick a_read_that_adopts_records_the_partitions_and_the_gpus_own_value
+    ; test_case "a GPU's own value overrides its adopted group" `Quick
+        a_gpus_own_value_overrides_its_adopted_group
+    ; test_case "a read that may adopt adopts only a GPU waiting for adoption"
+        `Quick a_read_that_may_adopt_adopts_only_a_gpu_waiting_for_adoption
     ]
 
 let asking_no_section_adds_no_sections_argument () =
@@ -1145,4 +1208,157 @@ let observing =
       a_vf_count_that_cannot_be_read_raises_before_the_gpu_is_read
   ]
 
-let test = starting_up @ decoding @ asking @ answering @ observing
+(* What adoption decides on, from a decoded reply *)
+module Adoption = Gpu.Gpu_partition_adoption
+
+let profile ?(slice_count = Wire.Member.Value 1) profile_id :
+    Wire.Geometry.profile =
+  let null = Wire.Member.Null in
+  {
+    profile_id
+  ; name= "MIG 1g.24gb"
+  ; name_status= None
+  ; instance_count= 4
+  ; remaining= null
+  ; placements= []
+  ; signature=
+      Value
+        {
+          slice_count
+        ; multiprocessor_count= null
+        ; copy_engine_count= null
+        ; decoder_count= null
+        ; encoder_count= null
+        ; jpeg_count= null
+        ; ofa_count= null
+        ; memory_size_mb= null
+        ; capabilities= null
+        }
+  }
+
+let with_profiles ?(status = Wire.Geometry.Profiles_status.Ok) profiles
+    (r : Probe.reply) =
+  let geometry =
+    Option.map
+      (fun (g : Wire.Geometry.t) ->
+        {g with profiles_status= Known status; profiles= Value profiles}
+      )
+      r.data.geometry
+  in
+  {r with data= {r.data with geometry}}
+
+(* As the helper writes them, with the profiles that [lines] makes unreadable *)
+let with_their_profiles replies =
+  String.concat ""
+    (List.map
+       (fun r ->
+         Jsonrpc.to_string (Rpcmarshal.marshal Probe.typ_of_reply r) ^ "\n"
+       )
+       replies
+    )
+
+let adoption_observed ?(vfs = Some 16) ?(write = with_their_profiles) replies =
+  decode
+    (request ~page_size:4096 card)
+    (Ok {exit= Some 0; stdout= write replies})
+  |> Xapi_pgpu_adoption.observation ~vfs:(fun () -> vfs)
+
+let observation =
+  Alcotest.testable
+    (Fmt.of_to_string (function None -> "none" | Some o -> Adoption.describe o))
+    ( = )
+
+let one_instance =
+  Adoption.
+    {
+      profile= 47
+    ; name= "MIG 1g.24gb"
+    ; placement= {start= 0; size= 1}
+    ; compute_instances= []
+    }
+
+let adopts_from name ?vfs ?write replies expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.check observation "the observation" expected
+    (adoption_observed ?vfs ?write replies)
+
+let adopting =
+  [
+    adopts_from "a divided GPU, with its profiles and VF count"
+      [with_profiles [profile 47] partitions]
+      (Some
+         (Adoption.Divided
+            {
+              disable_pending= false
+            ; vfs= Some 16
+            ; gpu_instances= [one_instance]
+            ; profiles= Some [{id= 47; slice_count= Some 1}]
+            }
+         )
+      )
+  ; adopts_from "profiles not all read are not known"
+      [with_profiles ~status:Error [profile 47] partitions]
+      (Some
+         (Adoption.Divided
+            {
+              disable_pending= false
+            ; vfs= Some 16
+            ; gpu_instances= [one_instance]
+            ; profiles= None
+            }
+         )
+      )
+  ; adopts_from "a slice count not reported is not known"
+      [with_profiles [profile ~slice_count:Null 47] partitions]
+      (Some
+         (Adoption.Divided
+            {
+              disable_pending= false
+            ; vfs= Some 16
+            ; gpu_instances= [one_instance]
+            ; profiles= Some [{id= 47; slice_count= None}]
+            }
+         )
+      )
+  ; adopts_from "MIG off at the next reset is a pending disable"
+      [
+        with_profiles
+          [profile 47]
+          {
+            partitions with
+            data=
+              {partitions.data with mig_mode= Some (mig_mode Enabled Disabled)}
+          }
+      ]
+      (Some
+         (Adoption.Divided
+            {
+              disable_pending= true
+            ; vfs= Some 16
+            ; gpu_instances= [one_instance]
+            ; profiles= Some [{id= 47; slice_count= Some 1}]
+            }
+         )
+      )
+  ; adopts_from "profiles that cannot be read are not known" ~write:lines
+      [with_profiles [profile 47] partitions]
+      (Some
+         (Adoption.Divided
+            {
+              disable_pending= false
+            ; vfs= Some 16
+            ; gpu_instances= [one_instance]
+            ; profiles= None
+            }
+         )
+      )
+  ; adopts_from "undivided" [none_carved]
+      (Some (Adoption.Undivided {mode= Gpu.Partition_mode.Disabled}))
+  ; adopts_from "cannot be divided" [not_applicable]
+      (Some Adoption.Not_divisible)
+  ; adopts_from "a failed read is no observation"
+      [failed (Known Lock_timeout)]
+      None
+  ]
+
+let test = starting_up @ decoding @ asking @ answering @ observing @ adopting

@@ -7440,6 +7440,33 @@ let partition_mode =
       ]
     )
 
+(* What is wanted of a GPU's division, as against partition_mode, what a read
+   found. A GPU group's value covers its member GPUs, and a GPU's own value
+   overrides it. Lists every value from the first release on, as
+   partition_mode does, although this version accepts only the first four *)
+let partition_mode_intent =
+  Enum
+    ( "partition_mode_intent"
+    , [
+        ( "inherited"
+        , "On a GPU, follow its GPU group's value. On a GPU group, this \
+           version's default, which is disabled"
+        )
+      ; ( "enabled"
+        , "Divided into partitions: after a reboot the host restores the \
+           partitions recorded for the GPU"
+        )
+      ; ("disabled", "Not divided into partitions, for time-sliced vGPUs")
+      ; ( "adopted"
+        , "Adoption pending: the next read that adopts the GPU replaces this \
+           value by the GPU's own enabled or disabled, from the MIG mode it \
+           finds, and keeps the partitions found on it"
+        )
+      ; ("not_checked", "Left alone by the host. Not accepted in this version")
+      ; ("external", "Managed outside the host. Not accepted in this version")
+      ]
+    )
+
 module PGPU = struct
   let add_enabled_VGPU_types =
     call ~name:"add_enabled_VGPU_types"
@@ -7772,6 +7799,11 @@ module PGPU = struct
             ~default_value:(Some (VBool false)) "requires_reset"
             "This GPU has stopped serving work and needs to be reset before it \
              can be used again"
+        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent ~lifecycle:[]
+            ~default_value:(Some (VEnum "inherited")) "partition_mode_intent"
+            "What is wanted of this GPU's division into partitions. \
+             'inherited' follows the GPU group's value, unless the GPU holds a \
+             partition record, in which case it means 'enabled'"
         ]
       ()
 end
@@ -7827,6 +7859,25 @@ module GPU_group = struct
       ~params:[(Ref _gpu_group, "self", "The GPU group to update")]
       ~allowed_roles:_R_POOL_OP ()
 
+  let set_partition_mode_intent =
+    call ~name:"set_partition_mode_intent" ~lifecycle:[]
+      ~doc:
+        "Set what is wanted of the division into partitions of the pGPUs in \
+         this group that do not hold a value of their own. This version \
+         accepts inherited and adopted. With adopted, each host reads its \
+         pGPUs in the group and adopts them: each gets its own value, enabled \
+         or disabled, from the MIG mode it is found in, and its partitions are \
+         kept as they are. A host that GPU partitioning is not active on \
+         adopts nothing until it is."
+      ~params:
+        [
+          (Ref _gpu_group, "self", "The GPU group")
+        ; (partition_mode_intent, "value", "The value to set")
+        ]
+      ~errs:
+        [Api_errors.value_not_supported; Api_errors.operation_partially_failed]
+      ~allowed_roles:_R_POOL_OP ()
+
   let get_remaining_capacity =
     call ~name:"get_remaining_capacity"
       ~lifecycle:[(Published, rel_vgpu_tech_preview, "")]
@@ -7873,6 +7924,7 @@ module GPU_group = struct
         ; update_enabled_VGPU_types
         ; update_supported_VGPU_types
         ; get_remaining_capacity
+        ; set_partition_mode_intent
         ]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
@@ -7911,6 +7963,10 @@ module GPU_group = struct
             ~lifecycle:[(Published, rel_vgpu_productisation, "")]
             "enabled_VGPU_types"
             "vGPU types supported on at least one of the pGPUs in this group"
+        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent ~lifecycle:[]
+            ~default_value:(Some (VEnum "inherited")) "partition_mode_intent"
+            "What is wanted of the division into partitions of the pGPUs in \
+             this group that do not hold a value of their own"
         ]
       ()
 end

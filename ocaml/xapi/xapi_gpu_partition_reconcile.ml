@@ -102,12 +102,50 @@ let string_of_renumbered (((_, r) as row : row), id) =
   Printf.sprintf "%s, vendor id %Ld to %Ld" (string_of_row row)
     r.gPU_partition_vendor_slot_id id
 
-let apply_manual ~__context ~self read =
+type recording = Record | Record_quietly | Withhold
+
+type send =
+  msg:string * int64 -> cls:API.cls -> obj_uuid:string -> body:string -> unit
+
+(* One message on the GPU's host, naming the GPU by its address and uuid. A
+   message that cannot be sent costs only itself *)
+let tell ~(send : send) ~__context ~self msg text =
+  try
+    let pci = Db.PGPU.get_PCI ~__context ~self in
+    let address =
+      if Db.is_valid_ref __context pci then
+        Db.PCI.get_pci_id ~__context ~self:pci
+      else
+        "with no PCI record"
+    in
+    let host = Db.PGPU.get_host ~__context ~self in
+    send ~msg ~cls:`Host
+      ~obj_uuid:(Db.Host.get_uuid ~__context ~self:host)
+      ~body:
+        (Printf.sprintf "GPU %s (PGPU %s) %s" address
+           (Db.PGPU.get_uuid ~__context ~self)
+           text
+        )
+  with e ->
+    D.warn "%s: GPU %s: message %s not sent: %s" __FUNCTION__
+      (Ref.string_of self) (fst msg) (Printexc.to_string e)
+
+let names f l = String.concat "; " (List.map f l)
+
+let apply_manual ?(send : send = Xapi_alert.add) ?(recording = Record)
+    ~__context ~self read =
   let rows =
     Db.GPU_partition.get_internal_records_where ~__context
       ~expr:(Eq (Field "PGPU", Literal (Ref.string_of self)))
   in
-  let {create; withheld; unseen; renumbered} = plan_manual ~rows read in
+  let plan = plan_manual ~rows read in
+  let {create; withheld; unseen; renumbered}, held_back =
+    match recording with
+    | Record | Record_quietly ->
+        (plan, [])
+    | Withhold ->
+        ({plan with create= []}, plan.create)
+  in
   List.iter
     (fun (gi : Geometry.gpu_instance) ->
       Db.GPU_partition.create ~__context ~ref:(Ref.make ())
@@ -123,14 +161,46 @@ let apply_manual ~__context ~self read =
       Db.GPU_partition.set_vendor_slot_id ~__context ~self:partition ~value
     )
     renumbered ;
-  let names f l = String.concat "; " (List.map f l) in
-  if create <> [] || withheld <> [] || unseen <> [] || renumbered <> [] then
+  if
+    create <> []
+    || withheld <> []
+    || unseen <> []
+    || renumbered <> []
+    || held_back <> []
+  then
     D.info
       "%s: GPU %s: recorded [%s]; withheld, as a row is in their way: [%s]; \
-       rows the read did not show: [%s]; rows the vendor renumbered: [%s]"
+       withheld, as the GPU's partition_mode_intent does not let them be \
+       recorded: [%s]; rows the read did not show: [%s]; rows the vendor \
+       renumbered: [%s]"
       __FUNCTION__
       (Db.PGPU.get_uuid ~__context ~self)
       (names string_of_instance create)
       (names string_of_instance withheld)
+      (names string_of_instance held_back)
       (names string_of_row unseen)
-      (names string_of_renumbered renumbered)
+      (names string_of_renumbered renumbered) ;
+  match (recording, rows, create, held_back) with
+  | Record, [], _ :: _, _ ->
+      tell ~send ~__context ~self Api_messages.gpu_partitions_adopted
+        (Printf.sprintf
+           "had no partition record; xapi now keeps the partitions made on it \
+            by hand: %s"
+           (names string_of_instance create)
+        )
+  | Withhold, _, _, _ :: _ ->
+      tell ~send ~__context ~self Api_messages.gpu_partitions_withheld
+        (Printf.sprintf
+           "has partitions made by hand that xapi does not record, as its \
+            partition_mode_intent resolves to %s: %s. They are left as they \
+            are. To have xapi keep them, set the partition_mode_intent of the \
+            GPU's group to adopted"
+           (Record_util.partition_mode_intent_to_string
+              ( Xapi_pgpu.effective_partition_mode_intent ~__context ~self
+                :> API.partition_mode_intent
+                )
+           )
+           (names string_of_instance held_back)
+        )
+  | (Record | Record_quietly | Withhold), _, _, _ ->
+      ()

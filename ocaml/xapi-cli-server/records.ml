@@ -4469,6 +4469,12 @@ let pgpu_record rpc session_id pgpu =
             string_of_bool (x ()).API.pGPU_is_system_display_device
           )
           ()
+      ; make_field ~name:"partition-mode-intent"
+          ~get:(fun () ->
+            Record_util.partition_mode_intent_to_string
+              (x ()).API.pGPU_partition_mode_intent
+          )
+          ()
       ; make_field ~name:"gpu-group-uuid"
           ~get:(fun () ->
             try get_uuid_from_ref (x ()).API.pGPU_GPU_group with _ -> nid
@@ -4650,6 +4656,17 @@ let gpu_group_record rpc session_id gpu_group =
             Client.GPU_group.set_allocation_algorithm ~rpc ~session_id
               ~self:gpu_group
               ~value:(Record_util.allocation_algorithm_of_string ty)
+          )
+          ()
+      ; make_field ~name:"partition-mode-intent"
+          ~get:(fun () ->
+            Record_util.partition_mode_intent_to_string
+              (x ()).API.gPU_group_partition_mode_intent
+          )
+          ~set:(fun value ->
+            Client.GPU_group.set_partition_mode_intent ~rpc ~session_id
+              ~self:!_ref
+              ~value:(Record_util.partition_mode_intent_of_string value)
           )
           ()
       ]

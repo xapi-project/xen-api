@@ -130,6 +130,14 @@ val set_gpu_lock_engaged : timeout:Mtime.Span.t -> bool -> (bool, string) result
 
 val has_nvidia_gpu : __context:Context.t -> host:API.ref_host -> bool
 
+val effective_partition_mode_intent :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> Gpu.Partition_mode_intent.effective
+(** The partition_mode_intent the GPU resolves to: its own value, its
+    partition records and its GPU group's value, by
+    {!Gpu.Partition_mode_intent.effective} *)
+
 val nvidia_cards :
   __context:Context.t -> host:API.ref_host -> (API.ref_PGPU * API.pCI_t) list
 (** The host's NVIDIA GPUs, found by PCI vendor, with their PCI records *)

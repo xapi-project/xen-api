@@ -72,6 +72,20 @@ module Creatable_view = struct
   type t = {data: data} [@@deriving rpcty]
 end
 
+(* The profiles of page 1's geometry section, read after the core. A fault in
+   them is logged and costs only the profiles answer *)
+module Profiles_view = struct
+  type geometry = {
+      profiles_status: Wire.Geometry.Profiles_status.t
+    ; profiles: Wire.Geometry.nullable_profile_list
+  }
+  [@@deriving rpcty]
+
+  type data = {geometry: geometry option} [@@deriving rpcty]
+
+  type t = {data: data} [@@deriving rpcty]
+end
+
 (* The slice of the creatable section that a page after the first holds,
    which it leaves out when it holds none *)
 module Creatable_next_view = struct
@@ -159,6 +173,7 @@ type first_page = {
     core: Wire.Envelope.Core.t
   ; mode: Mode_view.t
   ; creatable: (Wire.Creatable.t option, [`Msg of string]) result
+  ; profiles: (Wire.Geometry.profile list option, [`Msg of string]) result
 }
 
 (* A page after the first as read, built only by [read_next_page] *)
@@ -347,9 +362,32 @@ let next_creatable ~bdf rpc =
   read_section Creatable_next_view.typ_of ~bdf rpc
   |> Result.map (fun ({data= {creatable}} : Creatable_next_view.t) -> creatable)
 
+(* The profiles, when the helper read them all *)
+let first_profiles ~bdf rpc =
+  read_section Profiles_view.typ_of ~bdf rpc
+  |> Result.map (fun ({data= {geometry}} : Profiles_view.t) ->
+      match geometry with
+      | Some {profiles_status= Known Ok; profiles= Value profiles} ->
+          Some profiles
+      | Some
+          {
+            profiles_status=
+              Known (Ok | Mig_disabled | Error | Not_attempted) | Unknown _
+          ; _
+          }
+      | None ->
+          None
+  )
+
 let read_page ~bdf ~no_document (core, rpc) =
   let* mode = read_view Mode_view.typ_of ~bdf ~no_document rpc in
-  Ok {core; mode; creatable= first_creatable ~bdf rpc}
+  Ok
+    {
+      core
+    ; mode
+    ; creatable= first_creatable ~bdf rpc
+    ; profiles= first_profiles ~bdf rpc
+    }
 
 let read_next_page ~bdf ~no_document (_, rpc) =
   let* next = read_view Next_view.typ_of ~bdf ~no_document rpc in
@@ -511,6 +549,7 @@ let creatable_sections {first; next} =
 type _ question =
   | Mode : t question
   | Creatable : Wire.Creatable.view option question
+  | Profiles : Wire.Geometry.profile list option question
 
 let ask : type a. a question -> reply -> a =
  fun question reply ->
@@ -524,3 +563,7 @@ let ask : type a. a question -> reply -> a =
             ~gi_ids:(gpu_instance_ids pages) (creatable_sections pages)
         )
         reply.pages
+  | Profiles ->
+      Option.bind reply.pages (fun {first; _} ->
+          Result.value first.profiles ~default:None
+      )

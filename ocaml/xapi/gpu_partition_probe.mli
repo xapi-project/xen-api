@@ -103,6 +103,12 @@ type _ question =
       (** each GPU instance's creatable vGPU types, read with the sections
           the request asked for; [None] when the case was not read, and
           [Mode] says why *)
+  | Profiles :
+      Gpumon_interface.Partition_helper.V1_0.Geometry.profile list option
+      question
+      (** the driver's GPU instance profiles, with their slice counts, from
+          the first page; [None] when the case was not read, or the helper
+          did not read every profile, or they cannot be read *)
 
 val ask : 'a question -> reply -> 'a
 (** The answer to a question about a decoded reply *)

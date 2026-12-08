@@ -47,3 +47,13 @@ val get_remaining_capacity :
   -> self:[`GPU_group] Ref.t
   -> vgpu_type:[`VGPU_type] Ref.t
   -> int64
+
+val set_partition_mode_intent :
+     __context:Context.t
+  -> self:[`GPU_group] Ref.t
+  -> value:API.partition_mode_intent
+  -> unit
+(** Stores the group's partition_mode_intent; this version accepts inherited
+    and adopted, and raises VALUE_NOT_SUPPORTED for any other value. The GPU
+    group setter's reads that adopt are the coordinator's, in
+    {!Message_forwarding}: they need {!Xapi_pgpu}, which needs this module *)

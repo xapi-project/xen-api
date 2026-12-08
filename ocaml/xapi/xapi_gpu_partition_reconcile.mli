@@ -44,8 +44,34 @@ val plan_manual : rows:row list -> Gpu_partition_probe.t -> manual_plan
     placement starts are equal. Only a read that shows partitions creates
     rows; the rows of a GPU that could not be read are not listed *)
 
+(** What a read does with the partitions that no row has *)
+type recording =
+  | Record
+      (** records them; when the GPU had no row, says so in one message on
+          its host, GPU_PARTITIONS_ADOPTED *)
+  | Record_quietly
+      (** records them, and sends no message: the read adopts the GPU, and
+          adoption sends its own *)
+  | Withhold
+      (** records none, and names them in one message on the GPU's host,
+          GPU_PARTITIONS_WITHHELD; renumbers the rows it has as [Record]
+          does *)
+
 val apply_manual :
-  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
-(** Creates the rows of [plan_manual] for the GPU [self], writes the new vendor
-    ids of the [renumbered] rows and, unless the plan is empty, logs one line
-    naming what it created, withheld, did not see and renumbered *)
+     ?send:
+       (   msg:string * int64
+        -> cls:API.cls
+        -> obj_uuid:string
+        -> body:string
+        -> unit
+       )
+  -> ?recording:recording
+  -> __context:Context.t
+  -> self:API.ref_PGPU
+  -> Gpu_partition_probe.t
+  -> unit
+(** Creates the rows of [plan_manual] for the GPU [self], as [recording]
+    (by default [Record]) says, writes the new vendor ids of the [renumbered]
+    rows and, unless the plan is empty, logs one line naming what it created,
+    withheld, did not see and renumbered. Messages go through [send], by
+    default {!Xapi_alert.add} *)
