@@ -147,6 +147,17 @@ let assert_no_resident_VGPUs_of_type ~__context ~self ~vgpu_type =
            (Api_errors.pgpu_in_use_by_vm, List.map Ref.string_of vms)
         )
 
+(* A GPU found stuck takes no VGPU, whatever room it shows: the room is what
+   is left of a GPU that can no longer serve it. Only a confirmed stuck
+   verdict sets [requires_reset]; a GPU whose health is not known has it
+   unset, and is counted as before. See Xapi_gpu_health for who sets it and
+   for how long it counts. *)
+let check_not_stuck ~__context ~self =
+  if Db.PGPU.get_requires_reset ~__context ~self then
+    Error (Vgpu_refusal.Requires_reset {pgpu= Ref.string_of self})
+  else
+    Ok ()
+
 let no_room ~self ~vgpu_type =
   Vgpu_refusal.Insufficient_capacity
     {pgpu= Ref.string_of self; vgpu_type= Ref.string_of vgpu_type}
@@ -266,6 +277,13 @@ let whole_card_excluded ~__context ~self =
    with it: Import raises it only when no other PGPU fits, and never for
    Division_by_zero.
 
+   A GPU that cannot take the type at all says so first, including a GPU
+   whose partition mode or request rules out the type's kind: a reset would
+   not let it take the type. A GPU that can, but is stuck, is refused for
+   that, before its room is counted, so that a stuck GPU is never reported
+   as full, nor counted as having room. Each arm checks this after its own
+   reasons, and before it counts.
+
    Three arms, chosen by the type, then by the GPU's stored partition mode:
    a whole GPU passed through, a partition-backed type counted from the GPU's
    partitions, and a time-sliced type counted as before. The first and the last
@@ -288,6 +306,7 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
        * VM, the remaining capacity is binary. We simply return 0 if the PCI
        * device is currently passed-through to a VM, or is scheduled to be,
        * and 1 otherwise. *)
+      let* () = check_not_stuck ~__context ~self in
       let pre_allocated =
         List.exists (fun (_, pgpu) -> pgpu = self) pre_allocate_list
       in
@@ -302,6 +321,7 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
         )
     else if Xapi_vgpu_type.is_mig_backed ~__context ~self:vgpu_type then
       let* () = check_kind_requested ~__context ~self ~vgpu_type in
+      let* () = check_not_stuck ~__context ~self in
       (* pre_allocate_list is built by prepending: replay it in order *)
       let pre_allocated =
         List.rev pre_allocate_list
@@ -321,6 +341,7 @@ let get_remaining_capacity_internal ~__context ~self ~vgpu_type
             "a time-sliced type cannot run on a GPU whose partition mode is %s"
             mode
       | None ->
+          let* () = check_not_stuck ~__context ~self in
           (* For virtual VGPUs, we calculate the number of times the VGPU_type's
            * size fits into the PGPU's (size - utilisation). *)
           let pgpu_size = Db.PGPU.get_size ~__context ~self in

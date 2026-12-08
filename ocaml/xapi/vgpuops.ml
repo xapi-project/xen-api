@@ -37,9 +37,9 @@ let vgpus_of_vm ~__context vm_r =
 
 (* [refusals] are the reasons the candidate PGPUs gave. When the best of them
    says more than "no PGPU could host it", that is the error raised, so that
-   the operator is told about a type conflict rather than sent to look for
-   capacity. A full PGPU, or an internal failure, is what the generic errors
-   already say, and they are kept for those.
+   the operator is told about a type conflict, or about a PGPU that is stuck,
+   rather than sent to look for capacity. A full PGPU, or an internal failure,
+   is what the generic errors already say, and they are kept for those.
 
    A whole PGPU passed through can share the card with nothing, so for it a
    PGPU running anything at all is simply in use: that is reported as the
@@ -62,7 +62,8 @@ let fail_creation ?(refusals = []) vm vgpu =
   in
   match Vgpu_refusal.best_refusal refusals with
   | Some
-      ( ( Vgpu_refusal.Type_incompatible_with_running _
+      ( ( Vgpu_refusal.Requires_reset _
+        | Vgpu_refusal.Type_incompatible_with_running _
         | Vgpu_refusal.Type_not_enabled _
         | Vgpu_refusal.Type_not_supported _ ) as r
       ) ->

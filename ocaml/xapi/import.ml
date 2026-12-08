@@ -316,6 +316,8 @@ let assert_can_live_import_vgpu ~__context vgpu_record =
     with
     | Ok _ ->
         `Fits
+    | Error (Vgpu_refusal.Requires_reset _ as r) ->
+        `Stuck r
     | Error
         ( Vgpu_refusal.Type_not_supported _
         | Type_not_enabled _
@@ -334,12 +336,16 @@ let assert_can_live_import_vgpu ~__context vgpu_record =
   (* Every PGPU is checked, so the outcome does not depend on the order the
      database returns them in: one PGPU that fits is enough, and a failure
      on another is only logged. With none that fits, the first failure is
-     raised. *)
+     raised, else a PGPU's being stuck, which says more than that no PGPU
+     has room. *)
   let outcomes = List.map (fun pgpu -> (pgpu, check pgpu)) local_pgpus in
   let failures =
     List.filter_map
       (function
-        | pgpu, `Failed e -> Some (pgpu, e) | _, (`Fits | `Refused) -> None
+        | pgpu, `Failed e ->
+            Some (pgpu, e)
+        | _, (`Fits | `Refused | `Stuck _) ->
+            None
         )
       outcomes
   in
@@ -358,17 +364,28 @@ let assert_can_live_import_vgpu ~__context vgpu_record =
         failures
   | false, (_, e) :: _ ->
       raise e
-  | false, [] ->
-      raise
-        Api_errors.(
-          Server_error
-            ( vm_requires_gpu
-            , [
-                Ref.string_of vgpu_record.API.vGPU_VM
-              ; Ref.string_of vgpu_record.API.vGPU_GPU_group
-              ]
-            )
-        )
+  | false, [] -> (
+    match
+      List.find_map
+        (function
+          | _, `Stuck r -> Some r | _, (`Fits | `Refused | `Failed _) -> None
+          )
+        outcomes
+    with
+    | Some r ->
+        raise (Vgpu_refusal.to_api_error r)
+    | None ->
+        raise
+          Api_errors.(
+            Server_error
+              ( vm_requires_gpu
+              , [
+                  Ref.string_of vgpu_record.API.vGPU_VM
+                ; Ref.string_of vgpu_record.API.vGPU_GPU_group
+                ]
+              )
+          )
+  )
 
 (* The signature for a set of functions which we must provide to be able to import an object type. *)
 module type HandlerTools = sig
