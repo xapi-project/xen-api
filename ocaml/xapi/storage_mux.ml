@@ -144,6 +144,16 @@ module Mux = struct
   module DP = struct
     let create _context ~dbg:_ ~id = id
 
+    let destroy_stale _context ~dbg ~dp ~sr ~vdi ~vm ~allow_leak =
+      with_dbg ~name:"DP.destroy_stale" ~dbg @@ fun di ->
+      info "DP.destroy_stale dbg:%s dp:%s sr:%s vdi:%s allow_leak:%b" dbg dp
+        (s_of_sr sr) (s_of_vdi vdi) allow_leak ;
+      let module C = StorageAPI (Idl.Exn.GenClient (struct
+        let rpc = of_sr sr
+      end)) in
+      C.DP.destroy_stale (Debug_info.to_string di) dp sr vdi vm allow_leak ;
+      DP_info.delete dp
+
     let destroy2 _context ~dbg ~dp ~sr ~vdi ~vm ~allow_leak =
       with_dbg ~name:"DP.destroy2" ~dbg @@ fun di ->
       info "DP.destroy2 dbg:%s dp:%s sr:%s vdi:%s vm:%s allow_leak:%b" dbg dp
@@ -601,8 +611,23 @@ module Mux = struct
       let module C = StorageAPI (Idl.Exn.GenClient (struct
         let rpc = of_sr sr
       end)) in
+      let dbg = Debug_info.to_string di in
+      (* Check if there are stale VDIs using this DP, remove them *)
+      ( try
+          match DP_info.read dp with
+          | Some info when sr <> info.sr || vdi <> info.vdi ->
+              if smapi_version_of_sr info.sr = SMAPIv1 then
+                DP.destroy_stale () ~dbg ~dp ~sr:info.sr ~vdi:info.vdi
+                  ~vm:info.vm ~allow_leak:false
+          | _ ->
+              ()
+        with e ->
+          warn "Ignoring exception: %s while trying to destroy stale datapaths"
+            (ExnHelper.string_of_exn e)
+      ) ;
+
       DP_info.write dp DP_info.{sr; vdi; vm; read_write} ;
-      C.VDI.attach3 (Debug_info.to_string di) dp sr vdi vm read_write
+      C.VDI.attach3 dbg dp sr vdi vm read_write
 
     let activate () ~dbg ~dp ~sr ~vdi =
       with_dbg ~name:"VDI.activate" ~dbg @@ fun di ->
