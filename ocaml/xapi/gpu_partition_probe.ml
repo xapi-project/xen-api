@@ -115,6 +115,32 @@ module Type_profiles_view = struct
   type t = {data: data} [@@deriving rpcty]
 end
 
+(* NVIDIA's map of the card's vGPUs to its GPU instances, as page 1 holds it,
+   read after the core like the creatable section: a fault in it is logged and
+   costs only the map *)
+module Vgpus_view = struct
+  type data = {vgpu: Wire.Vgpu.t option} [@@deriving rpcty]
+
+  type t = {data: data} [@@deriving rpcty]
+end
+
+(* The slice of NVIDIA's map that a page after the first holds, which it
+   leaves out when it holds none *)
+module Vgpus_next_view = struct
+  type vgpu = {vgpus: Wire.Vgpu.entry list option} [@@deriving rpcty]
+
+  type data = {vgpu: vgpu option} [@@deriving rpcty]
+
+  type t = {data: data} [@@deriving rpcty]
+end
+
+(* Which backend wrote page 1: only page 1 names it *)
+module Backend_view = struct
+  type implementation = {backend: Wire.Envelope.Backend.t} [@@deriving rpcty]
+
+  type t = {implementation: implementation} [@@deriving rpcty]
+end
+
 type xapi_kind =
   | Helper_absent
   | Helper_not_executable
@@ -196,6 +222,8 @@ type first_page = {
   ; creatable: (Wire.Creatable.t option, [`Msg of string]) result
   ; catalogue: (Wire.Geometry.profile list option, [`Msg of string]) result
   ; type_profiles: (Wire.Geometry.type_profile list, [`Msg of string]) result
+  ; vgpus: (Wire.Vgpu.t option, [`Msg of string]) result
+  ; backend: (Wire.Envelope.Backend.t, [`Msg of string]) result
 }
 
 (* A page after the first as read, built only by [read_next_page] *)
@@ -204,6 +232,7 @@ type next_page = {
   ; creatable: (Wire.Creatable.Next.t option, [`Msg of string]) result
   ; catalogue: (Wire.Geometry.profile list option, [`Msg of string]) result
   ; type_profiles: (Wire.Geometry.type_profile list, [`Msg of string]) result
+  ; vgpus: (Wire.Vgpu.entry list option, [`Msg of string]) result
 }
 
 (* The pages of one reply, page 1 first *)
@@ -415,6 +444,20 @@ let read_type_profiles ~bdf rpc =
           []
   )
 
+let first_vgpus ~bdf rpc =
+  read_section Vgpus_view.typ_of ~bdf rpc
+  |> Result.map (fun ({data= {vgpu}} : Vgpus_view.t) -> vgpu)
+
+let next_vgpus ~bdf rpc =
+  read_section Vgpus_next_view.typ_of ~bdf rpc
+  |> Result.map (fun ({data= {vgpu}} : Vgpus_next_view.t) ->
+      Option.bind vgpu (fun ({vgpus} : Vgpus_next_view.vgpu) -> vgpus)
+  )
+
+let read_backend ~bdf rpc =
+  read_section Backend_view.typ_of ~bdf rpc
+  |> Result.map (fun ({implementation= {backend}} : Backend_view.t) -> backend)
+
 let read_page ~bdf ~no_document (core, rpc) =
   let* mode = read_view Mode_view.typ_of ~bdf ~no_document rpc in
   Ok
@@ -424,6 +467,8 @@ let read_page ~bdf ~no_document (core, rpc) =
     ; creatable= first_creatable ~bdf rpc
     ; catalogue= first_catalogue ~bdf rpc
     ; type_profiles= read_type_profiles ~bdf rpc
+    ; vgpus= first_vgpus ~bdf rpc
+    ; backend= read_backend ~bdf rpc
     }
 
 let read_next_page ~bdf ~no_document (_, rpc) =
@@ -434,6 +479,7 @@ let read_next_page ~bdf ~no_document (_, rpc) =
       ; creatable= next_creatable ~bdf rpc
       ; catalogue= next_catalogue ~bdf rpc
       ; type_profiles= read_type_profiles ~bdf rpc
+      ; vgpus= next_vgpus ~bdf rpc
       }
       : next_page
       )
@@ -608,11 +654,28 @@ let catalogue {first; next} =
        head
     )
 
+(* NVIDIA's map from every page, page 1's first. Read only when page 1's
+   section is [ok] with its list and every later page's slice is read: a map
+   with a slice missing would show a GPU instance as free that holds a vGPU *)
+let vgpus {first; next} =
+  match first.vgpus with
+  | Ok (Some {status= Known Ok; vgpus= Value head; _}) ->
+      Xapi_stdext_std.Listext.List.try_map (fun (p : next_page) -> p.vgpus) next
+      |> Result.to_option
+      |> Option.map (fun tail ->
+          head @ List.concat_map (Option.value ~default:[]) tail
+      )
+  | Ok (Some _) | Ok None | Error _ ->
+      None
+
 type _ question =
   | Mode : t question
   | Creatable : Wire.Creatable.view option question
   | Catalogue : Wire.Geometry.profile list option question
   | Type_profiles : Wire.Geometry.type_profile list question
+  | Vgpus : Wire.Vgpu.entry list option question
+  | Backend : Wire.Envelope.Backend.t option question
+  | Type_map : Wire.Geometry.type_profile list option question
 
 let ask : type a. a question -> reply -> a =
  fun question reply ->
@@ -640,6 +703,21 @@ let ask : type a. a question -> reply -> a =
       | None ->
           []
     )
+  | Vgpus ->
+      Option.bind reply.pages vgpus
+  | Backend ->
+      Option.bind reply.pages (fun {first; _} -> Result.to_option first.backend)
+  | Type_map ->
+      (* Unlike [Type_profiles], a page whose profiles could not be read
+         leaves the whole map unread *)
+      Option.bind reply.pages (fun {first; next} ->
+          Xapi_stdext_std.Listext.List.try_map Fun.id
+            (first.type_profiles
+            :: List.map (fun (p : next_page) -> p.type_profiles) next
+            )
+          |> Result.to_option
+          |> Option.map List.concat
+      )
 
 (* The write verbs are the helper's minor version 1.1 *)
 module Write_wire = Gpumon_interface.Partition_helper.V1_1
