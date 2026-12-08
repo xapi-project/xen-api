@@ -84,6 +84,11 @@ type failure =
   | Rows_not_restored of string
       (** the mode is on and kept rows are still not on the card; the string
           names them by uuid *)
+  | Unsatisfiable of Xapi_gpu_partition_reconcile.unsatisfiable
+      (** kept rows cannot be made again on the card as it is, so no step
+          that divides the card or makes a partition ran, not even one that
+          the rest of the rows needed; the VFs may have been enabled first. A
+          person must free their places or destroy them *)
   | Vfs_not_enabled of vf_failure
 
 type answer = Done | Owed of owed | Failed of failure
@@ -91,7 +96,13 @@ type answer = Done | Owed of owed | Failed of failure
 val converge_card :
      gate:(unit -> (Gate.t, Gate.closed) result)
   -> occupied:(unit -> bool)
-  -> restore:(Gpu_partition_probe.t -> Xapi_gpu_partition_reconcile.kept list)
+  -> restore:
+       (   Gpu_partition_probe.reply
+        -> ( Xapi_gpu_partition_reconcile.kept list
+           , Xapi_gpu_partition_reconcile.unsatisfiable
+           )
+           result
+       )
   -> observe:
        (   unit
         -> ( ( Xapi_gpu_partition_reconcile.kept list
@@ -111,7 +122,13 @@ val converge_card :
 (** A GPU that is divided already needs nothing, unless [restore] finds kept
     rows missing in its read: [restore] runs after [record], and the kept
     partitions are made again at their stored placements, with
-    [create_instances] taking the pairs of profile id and placement start. A
+    [create_instances] taking the pairs of profile id and placement start.
+    When [restore] answers, at the first read, that a kept row cannot be made
+    again, no step runs, whatever the card's state, and the answer is
+    [Unsatisfiable], or [Occupied] when [occupied] says a VM uses the card:
+    the card is never rebuilt in part, and a card in use is owed before its
+    rows are judged. At the read after a
+    step that changed the card, such rows are rows still missing. A
     GPU whose VFs are down has them enabled by [vf_enable] only when it shows
     no partitions, and is read again before it is divided; once. A kept row
     that stores no profile id refuses the step before the card is touched, and

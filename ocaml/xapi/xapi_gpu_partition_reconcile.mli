@@ -43,11 +43,16 @@ type manual_plan = {
         (** rows whose stored profile id (-1, unknown, included) differs from the
             non-negative id the read gives their partition, and that id; a
             negative id in a read lists none *)
+  ; renamed: (row * string) list
+        (** rows whose partition the read shows under another profile name,
+            for the same profile id, and that name *)
 }
 
 val plan_manual : rows:row list -> Gpu_partition_probe.t -> manual_plan
-(** A row and a partition are the same partition when their profiles and
-    placement starts are equal. Only a read that shows partitions creates
+(** A row and a partition are the same partition when their placement starts
+    are equal and so are their profile names or, when the row stores one and
+    the read gives one, their profile ids: a profile that the driver renamed
+    keeps its id. Only a read that shows partitions creates
     rows; the rows of a GPU that could not be read are not listed *)
 
 val shown_as :
@@ -88,9 +93,10 @@ val apply_manual :
     managed_by [manual] and the read's profile id (none of them under
     [~new_rows:`Withhold]), writes the new
     vendor ids of the [renumbered] rows, the profile ids of the [identified]
-    rows and, unless the plan is empty, logs one line naming what it created,
-    withheld, did not see, shows again (a state change to [present]),
-    renumbered and gave a profile id. The rows of a good read take the state
+    rows, the profile names of the [renamed] rows and, unless the plan is
+    empty, logs one line naming what it created, withheld, did not see, shows
+    again (a state change to [present]), renumbered, gave a profile id and
+    renamed. The rows of a good read take the state
     [present] if it shows them and [pending] if it does not, and a write
     happens only when the state changes; a row that is [destroying] keeps that
     state, and a GPU that could not be read keeps its rows' states *)
@@ -100,17 +106,61 @@ val apply_manual :
     placement start *)
 type kept = {uuid: string; profile_id: int option; start: int}
 
-val restorable : rows:row list -> Gpu_partition_probe.t -> kept list * row list
-(** The rows that [plan_manual] does not see in the read, that are not being
-    destroyed, and whose stored placement overlaps no partition of the read,
-    in [plan_manual]'s order; and the rows left out because a partition of the
-    read holds their place *)
+(** Why a kept row cannot be made again on the GPU as the read shows it *)
+type unfit =
+  | Place_taken of Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+      (** a partition of the read overlaps the row's stored placement *)
+  | Overlaps of string
+      (** the kept row of this uuid, before it and fitting, overlaps its
+          placement *)
+  | Profile_not_offered
+      (** the catalogue has no profile of the row's profile id *)
+  | Placement_not_offered
+      (** the row's profile cannot start at the row's placement start *)
+  | Over_instance_count of int
+      (** the GPU holds at most this many partitions of the row's profile, and
+          the read's partitions and the kept rows before it reach it *)
+
+(** The kept rows that cannot be made again, each with its first reason, by
+    placement start; never empty *)
+type unsatisfiable = (kept * unfit) list
+
+val fit :
+     rows:row list
+  -> catalogue:
+       Gpumon_interface.Partition_helper.V1_0.Geometry.profile list option
+  -> Gpu_partition_probe.t
+  -> (kept list, unsatisfiable) result
+(** The rows to make again: those that [plan_manual] does not see in the read
+    and that are not being destroyed, by placement start, then uuid, when
+    every one of them fits; otherwise each that does not, and why. There is no answer
+    that makes only some of them: a GPU rebuilt in part shows room that the
+    rows' VMs then cannot have.
+
+    A row fits when no partition of the read and no fitting kept row before
+    it overlaps its placement, and, with a [catalogue], when the catalogue
+    holds a profile of the row's profile id, whatever its name now, that
+    profile may start at the row's placement start, and the read's partitions of the profile and the fitting
+    kept rows of it before the row are fewer than its instance count. A row
+    that stores no profile id, a profile that lists no placement, or an
+    instance count below 1, is not judged by the catalogue, and nor is any row
+    when the catalogue is empty, which the helper's contract never answers for
+    a catalogue it read, whatever the card's MIG mode: the helper's
+    create, which makes all or nothing, is then the check. Pure: the same rows
+    and read give the same answer *)
+
+val string_of_unsatisfiable : unsatisfiable -> string
+(** The rows that cannot be made again, by uuid and placement start, and why *)
 
 val restore :
-  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> kept list
-(** [restorable] for the rows that the database holds for the GPU [self], now:
-    call it after [apply_manual] of the same read. It logs one line naming the
-    rows left out *)
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> Gpu_partition_probe.reply
+  -> (kept list, unsatisfiable) result
+(** [fit] for the rows that the database holds for the GPU [self] now, with
+    the reply's catalogue: call it after [apply_manual] of the same read. It
+    logs one line naming the rows that do not fit, at info: the converge's
+    caller warns of the answer *)
 
 (** A vGPU type's row, as the database holds it *)
 type type_row = API.ref_VGPU_type * Db_actions.vGPU_type_t

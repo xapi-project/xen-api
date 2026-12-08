@@ -110,7 +110,7 @@ let create ~__context ~pCI ~gPU_group ~host ~other_config ~supported_VGPU_types
       (maybe_fetch_compatibility_metadata ~__context ~pgpu_pci:pCI)
     ~partition_mode:`not_in_use ~supported_partition_profiles:[]
     ~remaining_partition_profiles:[] ~partition_layout_generation:0L
-    ~requires_reset:false ;
+    ~requires_reset:false ~being_divided:false ;
   Db.PGPU.set_supported_VGPU_types ~__context ~self:pgpu
     ~value:supported_VGPU_types ;
   Db.PGPU.set_enabled_VGPU_types ~__context ~self:pgpu
@@ -428,6 +428,25 @@ let assert_request_may_be_stored ~__context ~self ~value =
     assert_card_can_be_divided ~__context ~self
   ) else
     Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled ~__context
+
+(* The coordinator's side of the mark that a host holds on one of its GPUs
+   while it changes the GPU's division. Placements hold the global lock from
+   their choice of a GPU to the write of the VM's scheduled GPU, so setting the
+   mark under it means that a placement either has written its choice, which
+   the host's check for a VM on the GPU then finds, or sees the mark and skips
+   the GPU *)
+let mark_being_divided ~__context ~self ~value =
+  Helpers.with_global_lock (fun () ->
+      if Db.PGPU.get_being_divided ~__context ~self <> value then
+        Db.PGPU.set_being_divided ~__context ~self ~value
+  ) ;
+  debug "%s: GPU %s: %s" __FUNCTION__
+    (Db.PGPU.get_uuid ~__context ~self)
+    ( if value then
+        "marked as being divided"
+      else
+        "mark cleared"
+    )
 
 (* The request is stored on the GPU's host, which is told the fence: the
    newest call that names a GPU is the one that stores. Calls that arrive

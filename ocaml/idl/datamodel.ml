@@ -7740,6 +7740,20 @@ module PGPU = struct
         ]
       ~allowed_roles:_R_POOL_OP ()
 
+  let mark_being_divided =
+    call ~flags:[`Session] ~name:"mark_being_divided" ~lifecycle:[]
+      ~doc:
+        "Mark this GPU as being divided by its host, or clear the mark. The \
+         pool coordinator sets it under the lock that its VM placement holds, \
+         so a placement either ends before the mark is set or sees it; no VM \
+         is placed on a marked GPU."
+      ~params:
+        [
+          (Ref _pgpu, "self", "The GPU")
+        ; (Bool, "value", "true to set the mark, false to clear it")
+        ]
+      ~hide_from_docs:true ~pool_internal:true ~allowed_roles:_R_POOL_OP ()
+
   let t =
     create_obj ~name:_pgpu ~descr:"A physical GPU (pGPU)" ~doccomments:[]
       ~gen_constructor_destructor:false ~gen_events:true ~in_db:true
@@ -7755,6 +7769,7 @@ module PGPU = struct
         ; disable_dom0_access
         ; scan
         ; set_partition_mode_intent
+        ; mark_being_divided
         ]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
@@ -7868,6 +7883,12 @@ module PGPU = struct
             ~default_value:(Some (VBool false)) "requires_reset"
             "This GPU has stopped serving work and needs to be reset before it \
              can be used again"
+        ; field ~qualifier:DynamicRO ~ty:Bool ~lifecycle:[] ~persist:false
+            ~internal_only:true ~default_value:(Some (VBool false))
+            "being_divided"
+            "Set while the GPU's host changes its division, from before it \
+             reads the GPU to after its last step: no VM is placed on the GPU \
+             meanwhile. False after a restart of the pool coordinator"
         ]
       ()
 end

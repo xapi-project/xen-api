@@ -525,10 +525,26 @@ val write_gpu_partitioning_at_start :
     GPU is marked. It takes no lock and never waits, and when it ends, raise or
     not, evaluations begin: until then they do nothing *)
 
+val mark_being_divided :
+  (__context:Context.t -> pgpu:API.ref_PGPU -> value:bool -> unit) ref
+(** Sets or clears a GPU's being-divided mark on the pool coordinator, which
+    keeps VMs off the GPU while this host changes its division. The converges
+    toward divided (the evaluation's, the setter's and a scan's, and a new
+    partition row's) and the drain toward undivided hold it. Tests replace it *)
+
+val retry_after_a_mark_failure : (unit -> unit) ref
+(** Called when the setter's mark could not be set, or a mark could not be
+    cleared: asks for the evaluation a minute later, which runs the stored
+    request, and clears every mark of this host that no run holds. Tests
+    replace it *)
+
 val sync_gpu_partitioning : __context:Context.t -> unit
 (** Computes this host's GPU partitioning status and reason and writes both;
     on a host where partitioning is not wanted it first releases the GPU lock,
-    which can wait tens of seconds for the lock's holders and for xenopsd *)
+    which can wait tens of seconds for the lock's holders and for xenopsd.
+    Every GPU bound to the nvidia driver owes a run of its stored request,
+    which makes its kept partitions again after a reboot; the run waits while
+    GPU partitioning is not wanted on the host *)
 
 val apply_gpu_partitioning : __context:Context.t -> host:API.ref_host -> unit
 (** The coordinator's call to each host after the pool's setting is stored *)

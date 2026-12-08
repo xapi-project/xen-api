@@ -3028,11 +3028,104 @@ let gpu_drain_attempt_cap = 5
 
 let gpu_drain_attempts = Xapi_gpu_drain.new_attempts ()
 
+(* Asks the pool coordinator to set or clear the mark that keeps VMs off a GPU
+   while this host changes its division: on the coordinator itself, at once;
+   tests replace it *)
+let mark_being_divided =
+  ref (fun ~__context ~pgpu ~value ->
+      if Pool_role.is_master () then
+        Xapi_pgpu.mark_being_divided ~__context ~self:pgpu ~value
+      else
+        Helpers.call_api_functions ~__context (fun rpc session_id ->
+            Client.Client.PGPU.mark_being_divided ~rpc ~session_id ~self:pgpu
+              ~value
+        )
+  )
+
+(* The GPUs whose mark this host holds, with how many runs hold it, so that a
+   run inside another clears nothing. Read and written under
+   gpu_partitioning_m, which every holder has (the [held] witness) *)
+let being_divided_holds : (API.ref_PGPU, int) Hashtbl.t = Hashtbl.create 4
+
+(* Asks for the evaluation again in a minute, after a mark that could not be
+   set, whose request the evaluation then runs, or cleared, which it then
+   clears; set once the evaluation is defined *)
+let retry_after_a_mark_failure = ref (fun () -> ())
+
+(* The mark could not be set, so nothing ran; the text says why *)
+exception Mark_not_set of string
+
+(* [f ()], or what [not_set] makes of a mark that could not be set *)
+let match_mark_not_set ~not_set f =
+  match f () with
+  | result ->
+      result
+  | exception Mark_not_set why ->
+      warn "the GPU's being-divided mark was not set, so nothing ran: %s" why ;
+      not_set why
+
+(* Runs [f] with the GPU marked as being divided, from before its first read to
+   after its last step, so that the coordinator places no VM on the GPU
+   meanwhile. A mark that cannot be set raises, and [f] does not run, except on
+   a coordinator too old to know the call, which places VMs without looking
+   for a mark: [f] runs without it, as before the mark. A mark that cannot be
+   cleared is logged, and the evaluation a minute later clears it *)
+let with_being_divided ~held:(_ : held) ~__context ~pgpu f =
+  match Hashtbl.find_opt being_divided_holds pgpu with
+  | Some n ->
+      Hashtbl.replace being_divided_holds pgpu (n + 1) ;
+      Fun.protect f ~finally:(fun () ->
+          Hashtbl.replace being_divided_holds pgpu n
+      )
+  | None -> (
+    match !mark_being_divided ~__context ~pgpu ~value:true with
+    | exception Api_errors.Server_error (code, _)
+      when String.equal code Api_errors.message_method_unknown ->
+        warn
+          "%s: GPU %s: the pool coordinator does not know the being-divided \
+           mark, so the GPU is changed without it"
+          __FUNCTION__ (Ref.string_of pgpu) ;
+        f ()
+    | exception ((Out_of_memory | Stack_overflow | Sys.Break) as fatal) ->
+        raise fatal
+    | exception e ->
+        raise
+          (Mark_not_set
+             (Printf.sprintf "GPU %s: %s" (Ref.string_of pgpu)
+                (Printexc.to_string e)
+             )
+          )
+    | () ->
+        Hashtbl.replace being_divided_holds pgpu 1 ;
+        Fun.protect f ~finally:(fun () ->
+            Hashtbl.remove being_divided_holds pgpu ;
+            try !mark_being_divided ~__context ~pgpu ~value:false
+            with e -> (
+              warn
+                "%s: GPU %s: its being-divided mark was not cleared, which the \
+                 next evaluation does: %s"
+                __FUNCTION__ (Ref.string_of pgpu) (Printexc.to_string e) ;
+              try !retry_after_a_mark_failure ()
+              with e ->
+                warn "%s: the retry that clears the mark was not asked: %s"
+                  __FUNCTION__ (Printexc.to_string e)
+            )
+        )
+  )
+
 (* The drain of one GPU that may still be divided. Callers hold
    gpu_partitioning_m, and the mode command runs with gpumon off the GPU: the
    hold, then gpumon, then the helper's GPU lock, which is the order of a VM
-   start that does not take the hold *)
+   start that does not take the hold. It holds the GPU's mark, as a VM placed
+   on the GPU while it is drained would be torn down under it; a mark that
+   cannot be set is a drain that a later pass may finish *)
 let drain_gpu ~held ~__context ~lock ~card =
+  match_mark_not_set ~not_set:(fun why ->
+      Xapi_gpu_drain.Transient
+        ("the GPU's being-divided mark was not set: " ^ why)
+  )
+  @@ fun () ->
+  with_being_divided ~held ~__context ~pgpu:card @@ fun () ->
   Xapi_gpu_drain.drain_card
     ~occupied:(fun () -> Xapi_gpu_drain.card_occupied ~__context ~card)
     ~observe:(fun () -> read_gpu ~held ~__context ~lock ~card)
@@ -3463,6 +3556,36 @@ let tell_held_cards ~__context ~host held =
             (Printexc.to_string e)
     )
 
+(* Clears the being-divided marks of this host's GPUs that no run of this host
+   holds: a mark whose clear failed, or one left from a converge that xapi's
+   end stopped. At xapi's start, and at each evaluation, which holds
+   gpu_partitioning_m, so no run holds a mark then *)
+let clear_being_divided_marks ~__context ~host =
+  let clear all_cleared self =
+    try
+      if
+        (not (Hashtbl.mem being_divided_holds self))
+        && Db.PGPU.get_being_divided ~__context ~self
+      then (
+        info "%s: GPU %s: a being-divided mark left behind is cleared"
+          __FUNCTION__
+          (Db.PGPU.get_uuid ~__context ~self) ;
+        Db.PGPU.set_being_divided ~__context ~self ~value:false
+      ) ;
+      all_cleared
+    with
+    | Db_exn.DBCache_NotFound _ ->
+        (* the GPU is gone *)
+        all_cleared
+    | (Out_of_memory | Stack_overflow | Sys.Break) as fatal ->
+        raise fatal
+    | e ->
+        warn "%s: GPU %s: its being-divided mark was not cleared: %s"
+          __FUNCTION__ (Ref.string_of self) (Printexc.to_string e) ;
+        false
+  in
+  List.fold_left clear true (Db.Host.get_PGPUs ~__context ~self:host)
+
 (* Carries out the request that each owed card has stored, under the hold the
    evaluation has. A card whose request fails [gpu_drain_attempt_cap] times in a
    row in a way that asks for a retry, or raises, is held: its failure is
@@ -3513,7 +3636,11 @@ let converge_owed_cards ~held ~__context ~host ~retry ~converge ~turn_off =
           ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
           ~owed:(fun reason -> C.Owed reason)
           ~adopt:(fun () -> adopt_gpu ~held ~__context ~pgpu)
-          ~converge:(fun () -> converge ~held ~pgpu)
+          ~converge:(fun () ->
+            with_being_divided ~held ~__context ~pgpu (fun () ->
+                converge ~held ~pgpu
+            )
+          )
           ~turn_off:(fun () -> turn_off ~held ~pgpu)
           ~nothing:C.Done
       with
@@ -3618,6 +3745,7 @@ let evaluate_gpu_partitioning ~held ~__context ~lock ~retry ~read ~converge
   in
   try
     let self = Helpers.get_localhost ~__context in
+    if not (clear_being_divided_marks ~__context ~host:self) then retry () ;
     match gpu_partitioning_wanted ~__context ~self with
     | Ok () -> (
         Xapi_gpu_drain.reset_attempts gpu_drain_attempts ;
@@ -3687,6 +3815,21 @@ let write_gpu_partitioning_at_start ~__context ~after_boot =
   Fun.protect ~finally:(fun () -> Atomic.set gpu_partitioning_started true)
   @@ fun () ->
   let self = Helpers.get_localhost ~__context in
+  ( try
+      (* under the hold, so that no run of this host is setting a mark *)
+      with_gpu_partitioning_hold (fun (_ : held) ->
+          ignore (clear_being_divided_marks ~__context ~host:self : bool)
+      )
+      |> function
+      | `Ran ->
+          ()
+      | `Busy ->
+          info "%s: the hold was busy: the first evaluation clears the marks"
+            __FUNCTION__
+    with e ->
+      warn "%s: the GPUs' being-divided marks were not cleared: %s" __FUNCTION__
+        (Printexc.to_string e)
+  ) ;
   let mark () =
     if after_boot then Xapi_pgpu.partitioning_ended ~__context ~host:self
   in
@@ -3758,6 +3901,8 @@ and gpu_partitioning_evaluation =
 
 (* forced once, here, so that two threads never force it together *)
 let () = ignore (Lazy.force gpu_partitioning_evaluation)
+
+let () = retry_after_a_mark_failure := retry_gpu_lock_switch
 
 (* Asks for one more evaluation and gives its number. A request that cannot
    start a thread is served with the next one, which the retry brings; the
@@ -3836,6 +3981,11 @@ let apply_within ~request ~__context ~timeout =
 
 let apply_gpu_partitioning_within = apply_within ~request:request_evaluation
 
+(* Xapi's start step: every card owes a run of its stored request, so that a
+   GPU whose partitions a reboot lost has its kept rows made again, and a card
+   that has them needs no step. It follows the host's GPU partitioning: the
+   evaluation converges cards only when partitioning is wanted on the host, and
+   otherwise keeps the request until it is *)
 let sync_gpu_partitioning ~__context =
   let (_ : gpu_partitioning_outcome) =
     apply_within ~request:request_every_card ~__context ~timeout:None
@@ -3901,7 +4051,16 @@ let refuse_superseded ~pgpu =
         )
     )
 
+(* The converge of the GPU's setter and of a scan, which holds the GPU's mark *)
 let converge_card_run ~held ~__context ~host ~pgpu =
+  match_mark_not_set ~not_set:(fun why ->
+      (* the request is stored and owed: the evaluation runs it *)
+      !retry_after_a_mark_failure () ;
+      raise_not_applied ~self:host
+        ("the GPU's being-divided mark was not set: " ^ why)
+  )
+  @@ fun () ->
+  with_being_divided ~held ~__context ~pgpu @@ fun () ->
   converge_partition_mode ~held ~__context ~host ~pgpu
     ~retry:retry_gpu_lock_switch
 
@@ -3914,14 +4073,36 @@ let converge_card_run ~held ~__context ~host ~pgpu =
 let run_for_new_row ~held ~__context ~host ~pgpu =
   let module C = Xapi_gpu_converge in
   request_partition_run ~__context ~pgpu ;
-  let answer = converge_partition_mode_answer ~held ~__context ~host ~pgpu in
+  match_mark_not_set ~not_set:(fun why ->
+      (* nothing ran on the GPU, so the row that was inserted goes *)
+      Xapi_gpu_partition.Declined
+        Api_errors.(
+          Server_error
+            ( other_operation_in_progress
+            , [
+                "host"
+              ; Ref.string_of host
+              ; Printf.sprintf
+                  "%s, failed: the GPU's being-divided mark was not set: %s"
+                  apply_operation_type why
+              ; Ref.string_of Ref.null
+              ]
+            )
+        )
+  )
+  @@ fun () ->
+  let answer =
+    with_being_divided ~held ~__context ~pgpu @@ fun () ->
+    converge_partition_mode_answer ~held ~__context ~host ~pgpu
+  in
   settle_converge ~__context ~pgpu ~retry:retry_gpu_lock_switch answer ;
   match answer with
   | C.Done ->
       Xapi_gpu_partition.Made
   | C.Owed owed ->
       Xapi_gpu_partition.Waiting (C.describe_owed owed)
-  | C.Failed ((C.Refused _ | C.Step_declined _) as failure) ->
+  | C.Failed ((C.Refused _ | C.Step_declined _ | C.Unsatisfiable _) as failure)
+    ->
       Xapi_gpu_partition.Declined (C.failure_error ~card:pgpu ~host failure)
   | C.Failed
       ( ( C.Not_read _
