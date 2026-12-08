@@ -52,6 +52,19 @@ val allocate_vgpu_to_gpu :
   -> vgpu_t
   -> (API.ref_VGPU * API.ref_PGPU) list
 
+val plan_vgpus :
+     __context:Context.t
+  -> pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
+  -> API.ref_VM
+  -> API.ref_host
+  -> (API.ref_VGPU * API.ref_PGPU) list
+(** [plan_vgpus ~__context ~pre_allocate_list vm host] dry-runs the allocation
+    of each of [vm]'s vGPUs to a pGPU of [host], counting the vGPUs already in
+    [pre_allocate_list] as placed. It returns [pre_allocate_list] with [vm]'s
+    placements added, so that the total can be carried from one VM to the next.
+    It writes nothing to the database. When a vGPU cannot be placed it raises
+    the error [VM.start] would raise, and none of [vm]'s placements is kept. *)
+
 val vgpu_of_ref : __context:Context.t -> API.ref_VGPU -> vgpu_t
 (** Get a vgpu record from vgpu ref *)
 

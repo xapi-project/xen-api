@@ -168,6 +168,16 @@ let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = [])
       ) ;
       (vgpu.vgpu_ref, hd) :: pre_allocate_list
 
+let plan_vgpus ~__context ~pre_allocate_list vm host =
+  Db.VM.get_VGPUs ~__context ~self:vm
+  |> List.map (vgpu_of_ref ~__context)
+  |> List.fold_left
+       (fun pre_allocate_list vgpu ->
+         allocate_vgpu_to_gpu ~dry_run:true ~pre_allocate_list ~__context vm
+           host vgpu
+       )
+       pre_allocate_list
+
 (* Take a PCI device and assign it to the VM *)
 let add_pcis_to_vm ~__context _host vm vgpu pci =
   Db.VGPU.set_PCI ~__context ~self:vgpu.vgpu_ref ~value:pci ;
