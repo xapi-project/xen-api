@@ -21,16 +21,18 @@ module Reconcile = Xapi_gpu_partition_reconcile
 (* The kept rows whose partitions the division makes again *)
 type restore = Reconcile.kept list
 
-(* The request that a GPU follows: its own, or, when it has none, [enabled]
-   while it holds partition rows, else [disabled] *)
-let resolve ~has_rows = function
-  | `inherited ->
-      if has_rows () then
-        `enabled
-      else
-        `disabled
-  | (`enabled | `disabled | `adopted | `not_checked | `delegated) as own ->
-      own
+(* Whether the GPU's stored request makes it divided, which is what a call that
+   needs a divided GPU asks before it writes anything *)
+let resolves_enabled ~__context ~pgpu =
+  match
+    Xapi_pgpu.resolve
+      ~has_rows:(fun () -> Xapi_pgpu.holds_rows ~__context ~pgpu)
+      (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+  with
+  | `enabled ->
+      true
+  | `disabled | `adopted | `not_checked | `delegated ->
+      false
 
 (* Why a step must not run now. No step is run without the value that the
    gate makes for the GPU *)
@@ -93,7 +95,8 @@ and skip =
   | Mode_waiting  (** the mode is already set to turn on at the next reset *)
   | Refused_by_order of Order.refusal
 
-(* A card that a VM uses is not divided or restored now *)
+(* A card that a VM uses is not divided now, nor are its kept rows restored
+   under the whole-card scope *)
 let unless_occupied ~occupied make ~restore plan =
   if occupied () then
     Defer
@@ -103,12 +106,20 @@ let unless_occupied ~occupied make ~restore plan =
 (* A divided card needs a step only when the read shows a kept row missing, and
    then only with its VFs up: a create needs them, and enabling them later
    would destroy what it made *)
-let restore_missing ~occupied ~restore plan =
+let restore_missing ~write_scope ~occupied ~restore plan =
   match restore with
   | [] ->
       Nothing
-  | _ :: _ ->
-      unless_occupied ~occupied Order.restore ~restore plan
+  | _ :: _ -> (
+    (* the restore makes a partition at the place of a kept row, as a create
+         does: under [Targeted] it runs beside the VMs of the GPU, under
+         [Whole_card] it waits for the last of them *)
+    match write_scope with
+    | Xapi_globs.Targeted ->
+        Turn_on (Order.steps (Order.restore restore plan))
+    | Xapi_globs.Whole_card ->
+        unless_occupied ~occupied Order.restore ~restore plan
+  )
 
 (* A divided card with its VFs down shows no partition, so enabling the VFs
    destroys nothing; the kept rows are made after them, never before *)
@@ -125,7 +136,7 @@ let enable_vfs_then_restore ~occupied ~restore plan =
 (* [mode] is the observed mode: only it tells which way a pending mode goes.
    [restore] is what the read shows as missing, so a divided card needs a
    step only when it is not empty *)
-let decide ~occupied ~restore ~mode = function
+let decide ~write_scope ~occupied ~restore ~mode = function
   | Error Order.Mode_pending -> (
     match mode with
     | Some Gpu.Partition_mode.Enable_on_reboot ->
@@ -145,7 +156,7 @@ let decide ~occupied ~restore ~mode = function
   | Ok (Order.Vfs_disabled (Order.Divided plan)) ->
       enable_vfs_then_restore ~occupied ~restore plan
   | Ok (Order.Vfs_enabled (Order.Divided plan)) ->
-      restore_missing ~occupied ~restore plan
+      restore_missing ~write_scope ~occupied ~restore plan
   | Ok (Order.Vfs_disabled (Order.Undivided plan)) ->
       Enable_vfs (Order.steps (Order.vf_enable plan))
   | Ok (Order.Vfs_enabled (Order.Undivided plan)) ->
@@ -273,6 +284,17 @@ type owed =
   | Driver_too_old of string
       (** the host's driver is below the floor, and the card is as it was,
           except for a VF or mode step that ran first *)
+  | Host_behind
+      (** the host's versions are behind the pool's newest: nothing was read and
+          no step ran, and the host's start at the newest version requests every
+          card again. It answers first, so that a host held back at its start
+          and one that fell behind later are owed alike, and never reach the
+          refusal of a helper call *)
+  | Update_running
+      (** a pool update is running and the request takes the card back to
+          undivided: nothing was read and no step ran, and the card is tried
+          again every minute until the update ends. It asks no retry of the
+          count, so the attempt cap never holds it *)
 
 type failure =
   | Not_read of string
@@ -304,8 +326,8 @@ let already_waiting = "the mode is already set to turn on"
    after [record]. A GPU that is divided and misses none needs nothing. The
    effects are arguments, so that the caller chooses the locks they run under
    and tests stand in for the helper *)
-let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
-    ~create_instances ~vf_enable ~record =
+let converge_card ~gate ~write_scope ~occupied ~restore ~observe ~create_offered
+    ~mode_on ~create_instances ~vf_enable ~record =
   let observe = Xapi_gpu_drain.caught "the observation" Result.error observe in
   let mode_on () =
     Xapi_gpu_drain.caught "the mode command"
@@ -352,7 +374,9 @@ let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
         | Error why ->
             unread message why
         | Ok (again, mode, still_missing) -> (
-          match decide ~occupied ~restore:still_missing ~mode again with
+          match
+            decide ~write_scope ~occupied ~restore:still_missing ~mode again
+          with
           | Nothing ->
               Done
           | Skip Mode_waiting ->
@@ -456,7 +480,7 @@ let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
       (* The VFs are enabled once: a card that shows them down again after the
          step is a failure, not a reason to enable them again *)
       let rec from ~vfs_tried (state, mode, missing) =
-        match decide ~occupied ~restore:missing ~mode state with
+        match decide ~write_scope ~occupied ~restore:missing ~mode state with
         | Nothing ->
             Done
         | Defer ->
@@ -548,23 +572,30 @@ let describe_owed = function
             " (" ^ version ^ ")"
         )
         Probe.driver_floor_text
+  | Host_behind ->
+      "this host is behind the pool's newest version; its GPUs converge at its \
+       start at the newest version"
+  | Update_running ->
+      "a pool update is running; the GPU is taken back to undivided once it \
+       ends"
 
-let refuse code args = raise (Api_errors.Server_error (code, args))
-
-(* What the setter's call answers, once the pair and the mode are written *)
-let raise_failure ~card:pgpu ~host failure =
+(* The error that the setter's call answers, once the pair and the mode are
+   written. [Xapi_gpu_partition.create] answers it as well, after a run for
+   a row *)
+let failure_error ~card:pgpu ~host failure =
+  let error code args = Api_errors.Server_error (code, args) in
   let card = Ref.string_of pgpu in
   match failure with
   | Not_read message ->
-      refuse Api_errors.gpu_partition_helper_unavailable
+      error Api_errors.gpu_partition_helper_unavailable
         [Ref.string_of host; Gpu_partition_helper.card_not_read; message]
   | Refused refusal ->
-      refuse Api_errors.gpu_partition_request_refused
+      error Api_errors.gpu_partition_request_refused
         [
           card; Order.reason_of_refusal refusal; Order.message_of_refusal refusal
         ]
   | Step_declined (Probe.No_write_verb as refusal) ->
-      refuse Api_errors.gpu_partition_request_refused
+      error Api_errors.gpu_partition_request_refused
         [
           card
         ; Probe.refusal_reason refusal
@@ -572,17 +603,17 @@ let raise_failure ~card:pgpu ~host failure =
            needs"
         ]
   | Step_declined refusal ->
-      refuse Api_errors.gpu_partition_request_refused
+      error Api_errors.gpu_partition_request_refused
         [card; Probe.refusal_reason refusal; Probe.refusal_message refusal]
   | Incomplete {message= _; read= true} ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [
           card
         ; "mode_not_changed"
         ; "the GPU's MIG mode is still off after the step"
         ]
   | Step_unsure message ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [
           card
         ; "step_outcome_unknown"
@@ -591,7 +622,7 @@ let raise_failure ~card:pgpu ~host failure =
           ^ message
         ]
   | Incomplete {message; read= false} ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [
           card
         ; "mode_outcome_unknown"
@@ -599,29 +630,31 @@ let raise_failure ~card:pgpu ~host failure =
           ^ message
         ]
   | Drain_unsettled message ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [card; "drain_unsettled"; "the GPU is not yet undivided: " ^ message]
   | Drain_partly message ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [card; "drain_partly_done"; "the GPU is not undivided: " ^ message]
   | Drain_stuck message ->
-      refuse Api_errors.gpu_partition_request_refused
+      error Api_errors.gpu_partition_request_refused
         [card; "drain_stuck"; "the GPU is not undivided: " ^ message]
   | Rows_not_restored message ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [
           card
         ; "partitions_not_restored"
         ; "the kept partitions are still not on the card: " ^ message
         ]
   | Vfs_not_enabled Vf_busy ->
-      raise (Xapi_gpu_partition.pgpu_busy pgpu)
+      Xapi_gpu_partition.pgpu_busy pgpu
   | Vfs_not_enabled (Vf_misconfigured message) ->
-      refuse Api_errors.gpu_partition_request_refused
+      error Api_errors.gpu_partition_request_refused
         [card; "nvidia_sriov_misconfigured"; message]
   | Vfs_not_enabled (Vf_failed message) ->
-      refuse Api_errors.gpu_partition_operation_incomplete
+      error Api_errors.gpu_partition_operation_incomplete
         [card; "vf_enable_failed"; "the GPU's VFs are not enabled: " ^ message]
+
+let raise_failure ~card ~host failure = raise (failure_error ~card ~host failure)
 
 (* The failure in words, for a log line *)
 let describe_failure = function
@@ -688,8 +721,15 @@ let record_answer ~__context ~pgpu ~retry = function
         ~value:(Db.PGPU.get_partition_requested ~__context ~self:pgpu)
   | Owed (Reset_needed _) ->
       Db.PGPU.set_partition_mode ~__context ~self:pgpu ~value:`enable_on_reboot
-  | Owed (Occupied | Gate_closed _ | Driver_too_old _ | Reset_needed_off _) ->
+  | Owed
+      ( Occupied
+      | Gate_closed _
+      | Driver_too_old _
+      | Reset_needed_off _
+      | Host_behind ) ->
       ()
+  | Owed Update_running ->
+      retry ()
   | Failed (Incomplete {read= false; _}) ->
       Xapi_pgpu.set_possibly_enabled_or ~__context ~otherwise:`possibly_enabled
         pgpu ;

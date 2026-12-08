@@ -929,8 +929,10 @@ let gpu_partitioning_forced_off_file =
 (* What a write to one GPU's partitions needs of the VMs that run on that GPU:
    [Targeted] only that none uses what the write changes; [Whole_card] that
    none runs on the GPU at all. The scope applies to writes of a GPU's
-   partitions; the per-card setter is not refused under either scope and defers
-   on a busy GPU. *)
+   partitions, the create and the destroy of a partition alike; the per-card
+   setter is not refused under either scope: under either it defers a
+   division, a VF step or a turn-off of a busy GPU, and under [Whole_card] the
+   restore of its kept rows too. *)
 type gpu_partitioning_write_scope = Targeted | Whole_card
 
 let equal_gpu_partitioning_write_scope a b =
@@ -1555,8 +1557,9 @@ let other_options =
     , (fun () ->
         string_of_gpu_partitioning_write_scope !gpu_partitioning_write_scope
       )
-    , "which VMs refuse a write to one GPU's partitions: 'targeted' (a VM that \
-       uses what it changes) or 'whole-card' (any VM that runs on the GPU)"
+    , "which VMs refuse a write to one GPU's partitions, whether a create or a \
+       destroy: 'targeted' (a VM that uses what it changes) or 'whole-card' \
+       (any VM that runs on the GPU)"
     )
   ; ( "nowatchdog"
     , Arg.Set nowatchdog

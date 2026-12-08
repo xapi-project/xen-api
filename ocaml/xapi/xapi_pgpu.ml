@@ -375,6 +375,35 @@ let assert_gpu_partitioning_can_be_turned_on ~__context =
   assert_gpu_partitioning_can_be_enabled ~__context ;
   assert_every_host_reported_gpu_partitioning ~__context
 
+(* The request that a GPU follows: its own, or, when it has none, [enabled]
+   while it holds partition rows, else [disabled] *)
+let resolve ~has_rows = function
+  | `inherited ->
+      if has_rows () then
+        `enabled
+      else
+        `disabled
+  | (`enabled | `disabled | `adopted | `not_checked | `delegated) as own ->
+      own
+
+(* Whether the database holds a partition row of the GPU *)
+let holds_rows ~__context ~pgpu =
+  match Db.PGPU.get_partitions ~__context ~self:pgpu with
+  | [] ->
+      false
+  | _ :: _ ->
+      true
+
+(* Whether storing the request would make the GPU divided, or adopted, by its
+   effect: the pool's checks for turning partitioning on apply then, whatever
+   the value's name *)
+let turns_on ~value ~has_rows =
+  match resolve ~has_rows value with
+  | `enabled | `adopted ->
+      true
+  | `disabled | `inherited | `not_checked | `delegated ->
+      false
+
 (* A call sets one request at a time, and only the ones that the convergence
    is built for are accepted *)
 let assert_partition_mode_intent_accepted ~value =
@@ -392,10 +421,10 @@ let assert_partition_mode_intent_accepted ~value =
       )
   in
   match value with
-  | `enabled | `disabled ->
+  | `enabled | `disabled | `inherited ->
       ()
-  | `inherited | `adopted ->
-      refuse "this release does not accept it yet"
+  | `adopted ->
+      refuse "this release does not adopt a GPU yet"
   | `not_checked | `delegated ->
       refuse "no call sets it"
 
@@ -431,20 +460,58 @@ let assert_card_can_be_divided ~__context ~self =
           )
       )
 
+(* The VMs that have the whole GPU: those the GPU's PCI device is attached to,
+   and those with a vGPU that is resident on the GPU or scheduled to it and
+   whose type needs the whole function passed through. A vGPU of another kind
+   shares the GPU and does not count *)
+let passthrough_users ~__context ~self =
+  let attached =
+    Db.PCI.get_attached_VMs ~__context ~self:(Db.PGPU.get_PCI ~__context ~self)
+  in
+  let takes_whole_function vgpu =
+    match
+      Xapi_vgpu_type.requires_passthrough ~__context
+        ~self:(Db.VGPU.get_type ~__context ~self:vgpu)
+    with
+    | Some `PF ->
+        true
+    | Some `VF | None ->
+        false
+  in
+  let by_vgpu =
+    Xapi_pgpu_helpers.get_allocated_VGPUs ~__context ~self
+    |> List.filter takes_whole_function
+    |> List.map (fun vgpu -> Db.VGPU.get_VM ~__context ~self:vgpu)
+  in
+  Listext.List.setify (attached @ by_vgpu)
+
+(* A GPU that a VM has passed through whole cannot be divided under it *)
+let assert_not_passed_through ~__context ~self =
+  match passthrough_users ~__context ~self with
+  | [] ->
+      ()
+  | vms ->
+      raise
+        Api_errors.(Server_error (pgpu_in_use_by_vm, List.map Ref.string_of vms))
+
+(* The pool's checks follow the effect of the stored value: a request that
+   leaves the GPU undivided needs no licence and no report of every host, only
+   that no update is in progress. The answer is advisory: the card's host
+   resolves the request again when it converges *)
+let assert_request_may_be_stored ~__context ~self ~value =
+  let has_rows () = holds_rows ~__context ~pgpu:self in
+  if turns_on ~value ~has_rows then (
+    assert_gpu_partitioning_can_be_turned_on ~__context ;
+    assert_card_can_be_divided ~__context ~self
+  ) else
+    assert_gpu_partitioning_can_be_enabled ~__context
+
 (* The request is stored on the GPU's host, which is told the fence: the
    newest call that names a GPU is the one that stores. Calls that arrive
    together are ordered by their writes of the fence *)
 let set_partition_mode_intent ~__context ~self ~value =
   assert_partition_mode_intent_accepted ~value ;
-  assert_gpu_partitioning_can_be_turned_on ~__context ;
-  ( match value with
-  | `disabled ->
-      (* a GPU that cannot be divided is undivided already: storing it is a
-         no-op *)
-      ()
-  | `enabled | `inherited | `adopted | `not_checked | `delegated ->
-      assert_card_can_be_divided ~__context ~self
-  ) ;
+  assert_request_may_be_stored ~__context ~self ~value ;
   let fence = Uuidx.(to_string (make ())) in
   debug "%s: GPU %s: request %s, fence %s" __FUNCTION__
     (Db.PGPU.get_uuid ~__context ~self)

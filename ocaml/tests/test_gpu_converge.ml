@@ -75,9 +75,10 @@ let kept ?(profile_id = Some 47) start : R.kept =
    order. [observations] are what the successive observes give; [restores] are
    what the successive restores give, each noted as it runs, and with none
    given nothing is missing and no restore is noted *)
-let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
-    ?(mode_on = mode_on_ok) ?restores ?(create_instances = create_ok)
-    ?(vf_enable = vf_enable_ok) observations =
+let converge ?(gate = open_gate) ?(write_scope = Xapi_globs.Targeted)
+    ?(occupied = false) ?(create_offered = offered) ?(mode_on = mode_on_ok)
+    ?restores ?(create_instances = create_ok) ?(vf_enable = vf_enable_ok)
+    observations =
   let calls = ref [] in
   let note call = calls := call :: !calls in
   let remaining = ref observations in
@@ -109,7 +110,7 @@ let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
     create_instances pairs
   in
   let answer =
-    C.converge_card ~gate
+    C.converge_card ~gate ~write_scope
       ~occupied:(fun () -> occupied)
       ~restore ~observe ~create_offered
       ~mode_on:(fun () -> note "mode on" ; mode_on ())
@@ -119,11 +120,11 @@ let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
   in
   (answer, List.rev !calls)
 
-let case name ?gate ?occupied ?create_offered ?mode_on ?restores
+let case name ?gate ?write_scope ?occupied ?create_offered ?mode_on ?restores
     ?create_instances ?vf_enable observations ~answer ~calls =
   Alcotest.test_case name `Quick @@ fun () ->
   let got, ran =
-    converge ?gate ?occupied ?create_offered ?mode_on ?restores
+    converge ?gate ?write_scope ?occupied ?create_offered ?mode_on ?restores
       ?create_instances ?vf_enable observations
   in
   Alcotest.(check string) "answer" answer (describe got) ;
@@ -297,16 +298,36 @@ let restoring =
         [[kept ~profile_id:(Some 19) 4; kept ~profile_id:(Some 14) 0]; []]
       [undivided; divided] ~answer:"done"
       ~calls:(read_restore @ ["mode on"; "create 19:4,14:0"] @ read_restore)
-  ; case "a kept row missing from a busy GPU is owed, and nothing runs"
-      ~occupied:true
+  ; case
+      "under the targeted scope a kept row missing from a busy undivided GPU \
+       is still owed, and nothing runs"
+      ~write_scope:Xapi_globs.Targeted ~occupied:true
       ~restores:[[kept 0]]
       [undivided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
-    (* Planted fault: the [Restore] arm of [exec] calls [mode_on] first: the
-       calls gain a "mode on" and the test fails *)
+    (* Planted fault: passing the scope into the divide arm of [decide] makes
+       the targeted case run the divide *)
+  ; case
+      "under the whole-card scope a kept row missing from a busy undivided GPU \
+       is owed too, and nothing runs"
+      ~write_scope:Xapi_globs.Whole_card ~occupied:true
+      ~restores:[[kept 0]]
+      [undivided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
+  ; case
+      "under the whole-card scope a free divided GPU with VFs up restores a \
+       missing kept row"
+      ~write_scope:Xapi_globs.Whole_card
+      ~restores:[[kept 2]; []]
+      [divided; divided] ~answer:"done"
+      ~calls:(read_restore @ ["create 47:2"] @ read_restore)
+    (* Planted fault: making the [Whole_card] arm of [restore_missing] always
+       defer leaves the row unmade: the calls lose the "create 47:2" and the
+       answer becomes "owed: a VM uses the GPU" *)
   ; case "a divided GPU with a missing row makes it without the mode step"
       ~restores:[[kept 2]; []]
       [divided; divided] ~answer:"done"
       ~calls:(read_restore @ ["create 47:2"] @ read_restore)
+    (* Planted fault: the [Restore] arm of [exec] calls [mode_on] first: the
+       calls gain a "mode on" and the test fails *)
   ; case "a divided GPU whose create command is not offered makes nothing"
       ~create_offered:(fun () -> Error Probe.No_write_verb)
       ~restores:[[kept 2]]
@@ -314,10 +335,37 @@ let restoring =
     (* Planted fault: the [Restore] arm of [exec] skips the check that the
        create command is offered: the create runs, the calls gain a
        "create 47:2", and the test fails *)
-  ; case "a divided busy GPU that misses a kept row is owed, and nothing runs"
-      ~occupied:true
+  ; case
+      "under the whole-card scope a divided busy GPU with VFs up defers a \
+       missing kept row, and nothing runs"
+      ~write_scope:Xapi_globs.Whole_card ~occupied:true
       ~restores:[[kept 2]]
       [divided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
+    (* Planted fault: making the [Whole_card] arm of [restore_missing] give
+       the occupied answer [false] makes the row, and the calls gain a
+       "create 47:2" *)
+  ; case
+      "under the targeted scope a divided busy GPU with VFs up restores a \
+       missing kept row beside the VMs"
+      ~write_scope:Xapi_globs.Targeted ~occupied:true
+      ~restores:[[kept 2]; []]
+      [divided; divided] ~answer:"done"
+      ~calls:(read_restore @ ["create 47:2"] @ read_restore)
+    (* Planted fault: making the [Targeted] arm of [restore_missing] ask
+       [occupied] defers the row, and the test fails with "owed: a VM uses the
+       GPU" *)
+  ; case
+      "under the targeted scope a divided busy GPU with its VFs down and a \
+       kept row is owed: the VFs are not enabled beside the VMs"
+      ~write_scope:Xapi_globs.Targeted ~occupied:true
+      ~restores:[[kept 2]]
+      [sees ~vfs:(Some 0) [H.mig_on_none_carved]]
+      ~answer:"owed: a VM uses the GPU" ~calls:read_restore
+    (* Planted fault: [enable_vfs_then_restore] ignores [occupied]: the VFs
+       are enabled and the row made beside the VMs, and the calls gain a
+       "vf enable" and a "create 47:2". Routing the [Targeted] short-cut of
+       [restore_missing] into this arm cannot be written: the types of the
+       plans differ *)
   ; case "a busy divided GPU that misses no kept row runs no step"
       ~occupied:true ~restores:[[]] [divided] ~answer:"done" ~calls:read_restore
     (* Planted fault: making the [Vfs_disabled] [Divided] arm build its plan
@@ -545,7 +593,7 @@ let resolve_case name ~has_rows value expected =
   Alcotest.(check string)
     "resolved" expected
     (API.partition_mode_intent_to_string
-       (C.resolve ~has_rows:(fun () -> has_rows) value)
+       (Xapi_pgpu.resolve ~has_rows:(fun () -> has_rows) value)
     )
 
 let resolves =
@@ -982,6 +1030,98 @@ let every_card_runs_before_the_scan_raises_the_first_failure () =
     ~params:[Ref.string_of first]
     answer
 
+(* Planted fault: the host's version check in [converge_by_intent] is deleted *)
+let a_scan_on_a_host_behind_the_newest_version_runs_no_step () =
+  let __context, host = scan_setup () in
+  Db.Pool.set_gpu_partitioning ~__context
+    ~self:(Helpers.get_pool ~__context)
+    ~value:`enabled ;
+  let other = Test_common.make_host ~__context () in
+  List.iter
+    (fun self ->
+      Test_common.set_host_version ~__context ~host:self
+        ~key:Xapi_globs._platform_version "1.0.0" ;
+      Test_common.set_host_version ~__context ~host:self
+        ~key:Xapi_globs._xapi_version "1.0"
+    )
+    [host; other] ;
+  Test_common.set_host_version ~__context ~host:other
+    ~key:Xapi_globs._xapi_version "99.0" ;
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  let turned_off = ref [] in
+  let converged, answer = scan_cards ~turned_off ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.check refs "turned off" [] !turned_off ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+let partition_refusal pgpu =
+  Api_errors.(
+    Server_error
+      (gpu_partition_request_refused, [Ref.string_of pgpu; "reason"; "message"])
+  )
+
+let two_failing_cards ~__context ~host failure =
+  List.iter
+    (fun pci_id ->
+      let (_ : API.ref_PGPU) = card ~__context ~host ~rows:true ~pci_id () in
+      ()
+    )
+    ["0000:01:00.0"; "0000:02:00.0"] ;
+  scan_cards ~__context ~host (fun pgpu -> raise (failure pgpu))
+
+(* Planted fault: the first failure is always given the other cards' names *)
+let a_scan_with_one_failed_card_answers_its_own_error_unchanged () =
+  let __context, host = scan_setup () in
+  let pgpu = card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" () in
+  let _, answer =
+    scan_cards ~__context ~host (fun pgpu -> raise (partition_refusal pgpu))
+  in
+  check_server_error "the card run's error"
+    ~code:Api_errors.gpu_partition_request_refused
+    ~params:[Ref.string_of pgpu; "reason"; "message"]
+    answer
+
+(* Planted fault: the others are not named *)
+let a_scan_with_several_failed_cards_names_the_others_in_its_message () =
+  let __context, host = scan_setup () in
+  let converged, answer =
+    two_failing_cards ~__context ~host partition_refusal
+  in
+  match converged with
+  | [first; second] ->
+      check_server_error "the first failure, naming the other"
+        ~code:Api_errors.gpu_partition_request_refused
+        ~params:
+          [
+            Ref.string_of first
+          ; "reason"
+          ; Printf.sprintf
+              "message; 1 other GPU also failed: %s (see the host log)"
+              (Db.PGPU.get_uuid ~__context ~self:second)
+          ]
+        answer
+  | _ ->
+      Alcotest.fail "both cards must run"
+
+(* Planted fault: the names are added to every error *)
+let a_scans_failure_that_is_not_a_gpu_partition_error_is_raised_unchanged () =
+  let __context, host = scan_setup () in
+  let converged, answer =
+    two_failing_cards ~__context ~host (fun pgpu ->
+        Api_errors.(Server_error (internal_error, [Ref.string_of pgpu]))
+    )
+  in
+  match converged with
+  | first :: _ ->
+      check_server_error "the first failure, unchanged"
+        ~code:Api_errors.internal_error
+        ~params:[Ref.string_of first]
+        answer
+  | [] ->
+      Alcotest.fail "no card ran"
+
 let the_scan_answers_other_operation_in_progress_naming_the_host_when_the_hold_stays_busy
     () =
   let __context, host = scan_setup () in
@@ -1058,6 +1198,18 @@ let scan =
   ; Alcotest.test_case
       "every card runs before the scan raises the first failure" `Quick
       every_card_runs_before_the_scan_raises_the_first_failure
+  ; Alcotest.test_case "a scan on a host behind the newest version runs no step"
+      `Quick a_scan_on_a_host_behind_the_newest_version_runs_no_step
+  ; Alcotest.test_case
+      "a scan with one failed card answers its own error unchanged" `Quick
+      a_scan_with_one_failed_card_answers_its_own_error_unchanged
+  ; Alcotest.test_case
+      "a scan with several failed cards names the others in its message" `Quick
+      a_scan_with_several_failed_cards_names_the_others_in_its_message
+  ; Alcotest.test_case
+      "a scan's failure that is not a GPU-partition error is raised unchanged"
+      `Quick
+      a_scans_failure_that_is_not_a_gpu_partition_error_is_raised_unchanged
   ; Alcotest.test_case
       "the scan answers OTHER_OPERATION_IN_PROGRESS naming the host when the \
        hold stays busy"

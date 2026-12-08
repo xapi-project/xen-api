@@ -1004,7 +1004,7 @@ module MD = struct
       )
     in
     let uuid = vgpu.Db_actions.vGPU_uuid in
-    let extra_args = vgpu.Db_actions.vGPU_extra_args in
+    let extra_args = Xapi_gpu_partition.start_extra_args ~__context vgpu in
     let implementation =
       Nvidia
         {

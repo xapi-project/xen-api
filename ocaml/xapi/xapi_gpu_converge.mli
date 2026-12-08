@@ -16,12 +16,9 @@
     effects are arguments, so that the caller chooses the locks they run under
     and tests stand in for the helper. *)
 
-val resolve :
-     has_rows:(unit -> bool)
-  -> API.partition_mode_intent
-  -> [> `enabled | `disabled | `adopted | `not_checked | `delegated]
-(** The request that a GPU follows: its own, or, when it has none ([`inherited]),
-    [`enabled] while it holds partition rows, else [`disabled] *)
+val resolves_enabled : __context:Context.t -> pgpu:API.ref_PGPU -> bool
+(** Whether the GPU's stored request, once [`inherited] is resolved by
+    {!Xapi_pgpu.holds_rows}, is [`enabled]: the GPU is to be divided *)
 
 (** Why a step must not run now *)
 module Gate : sig
@@ -52,6 +49,15 @@ type owed =
   | Driver_too_old of string
       (** the host's driver is below the floor, and the card is as it was,
           except for a VF or mode step that ran first *)
+  | Host_behind
+      (** the host's versions are behind the pool's newest: nothing was read and
+          no step ran, and the host's start at the newest version requests every
+          card again *)
+  | Update_running
+      (** a pool update is running and the request takes the card back to
+          undivided: nothing was read and no step ran, and the card is tried
+          again every minute until the update ends; the attempt cap does not
+          count it *)
 
 (** Why the VFs were not enabled *)
 type vf_failure =
@@ -86,6 +92,7 @@ type answer = Done | Owed of owed | Failed of failure
 
 val converge_card :
      gate:(unit -> (Gate.t, Gate.closed) result)
+  -> write_scope:Xapi_globs.gpu_partitioning_write_scope
   -> occupied:(unit -> bool)
   -> restore:(Gpu_partition_probe.t -> Xapi_gpu_partition_reconcile.kept list)
   -> observe:
@@ -117,7 +124,10 @@ val converge_card :
     step, after the mode is on, is answered after a read that records the
     card's mode; a create that finds no VFs on the card fails as the VF step
     does. A mode that is set to turn on at the next reset is owed, as is a card
-    whose host driver is too old *)
+    whose host driver is too old. A kept row missing from a divided GPU with its
+    VFs up is made beside the VMs when [write_scope] is [Targeted], and is owed
+    while [occupied] when it is [Whole_card]; a division, or the VF step of a
+    divided GPU, is owed while [occupied] under either scope *)
 
 val turn_off_card :
      gate:(unit -> (Gate.t, Gate.closed) result)
@@ -137,6 +147,9 @@ val asks_retry : answer -> bool
     the GPU, a drain that did not settle, kept partitions that are not yet back
     on the card, or VFs that failed to enable (not a busy card or a card that
     does not report its VF count) *)
+
+val failure_error : card:API.ref_PGPU -> host:API.ref_host -> failure -> exn
+(** The error of {!raise_failure}, not raised *)
 
 val raise_failure : card:API.ref_PGPU -> host:API.ref_host -> failure -> 'a
 (** The error that the setter's call answers. A VF set-up that was not taken in

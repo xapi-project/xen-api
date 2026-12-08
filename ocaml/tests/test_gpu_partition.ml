@@ -661,6 +661,7 @@ let test_destroy_records_withheld () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:card.pgpu ~value:`enabled ;
   let withheld = instance ~profile_name:"1g" ~start:1 ~size:1 in
   destroy ~__context ~self:row
     ~read:(reads (fun () -> shows_partitions [withheld]))
@@ -671,6 +672,32 @@ let test_destroy_records_withheld () =
   in
   Alcotest.(check (list string))
     "the partition the row withheld is now a row" ["1g"] profiles
+
+(* The destroy records what the card shows after the row goes, and it records
+   only what the card's request lets it record. Planted fault: the delete
+   records with no look at the request, as [apply_manual] does when it is not
+   told to withhold *)
+let destroy_and_list_the_recorded ~request =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:card.pgpu ~value:request ;
+  let hand_made = instance ~profile_name:"1g" ~start:1 ~size:1 in
+  destroy ~__context ~self:row
+    ~read:(reads (fun () -> shows_partitions [hand_made]))
+    ~write:writes_nothing ~hold:holds ;
+  Db.PGPU.get_partitions ~__context ~self:card.pgpu
+  |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
+
+let test_destroy_records_nothing_on_a_card_whose_request_is_disabled () =
+  Alcotest.(check (list string))
+    "the partition the row withheld stays without a row" []
+    (destroy_and_list_the_recorded ~request:`disabled)
+
+let test_destroy_of_the_last_row_records_nothing_on_an_inherited_card () =
+  Alcotest.(check (list string))
+    "an inherited card with no row left records nothing" []
+    (destroy_and_list_the_recorded ~request:`inherited)
 
 let test_destroy_live_occupant () =
   let __context = Test_common.make_test_database () in
@@ -948,6 +975,7 @@ let test_destroy_on_card_records_withheld () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:card.pgpu ~value:`enabled ;
   let withheld = instance ~profile_name:"1g" ~start:1 ~size:1 in
   destroy ~__context ~self:row
     ~read:
@@ -1556,6 +1584,7 @@ let test_destroy_shown_without_vfs () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
   let row = make_row ~__context card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:card.pgpu ~value:`enabled ;
   let calls = ref [] in
   let withheld = instance ~profile_name:"1g" ~start:1 ~size:1 in
   destroy ~__context ~self:row
@@ -1822,6 +1851,14 @@ let test =
   ; ( "withheld_partition_is_recorded_after_delete"
     , `Quick
     , test_destroy_records_withheld
+    )
+  ; ( "withheld_partition_stays_unrecorded_after_delete_on_a_disabled_card"
+    , `Quick
+    , test_destroy_records_nothing_on_a_card_whose_request_is_disabled
+    )
+  ; ( "withheld_partition_stays_unrecorded_after_the_last_row_of_an_inherited_card"
+    , `Quick
+    , test_destroy_of_the_last_row_records_nothing_on_an_inherited_card
     )
   ; ( "row_with_live_occupant_is_refused_and_kept"
     , `Quick

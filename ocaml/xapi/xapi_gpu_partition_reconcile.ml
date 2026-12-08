@@ -212,14 +212,21 @@ let set_state ~__context state ((self, _) as row : row) =
   if changes_state state row then
     Db.GPU_partition.set_state ~__context ~self ~value:state
 
-let apply_manual ~__context ~self read =
-  let rows =
-    Db.GPU_partition.get_internal_records_where ~__context
-      ~expr:(Eq (Field "PGPU", Literal (Ref.string_of self)))
-  in
+type new_rows = [`Record | `Withhold]
+
+let rows_of ~__context ~self =
+  Db.GPU_partition.get_internal_records_where ~__context
+    ~expr:(Eq (Field "PGPU", Literal (Ref.string_of self)))
+
+let unrecorded ~__context ~self read =
+  (plan_manual ~rows:(rows_of ~__context ~self) read).create
+
+let apply_manual ~new_rows ~__context ~self read =
+  let rows = rows_of ~__context ~self in
   let {create; withheld; unseen; shown; renumbered; identified} =
     plan_manual ~rows read
   in
+  let create = match new_rows with `Record -> create | `Withhold -> [] in
   List.iter
     (fun (gi : Geometry.gpu_instance) ->
       Db.GPU_partition.create ~__context ~ref:(Ref.make ())
@@ -267,10 +274,7 @@ let apply_manual ~__context ~self read =
       (names string_of_identified identified)
 
 let restore ~__context ~self read =
-  let rows =
-    Db.GPU_partition.get_internal_records_where ~__context
-      ~expr:(Eq (Field "PGPU", Literal (Ref.string_of self)))
-  in
+  let rows = rows_of ~__context ~self in
   let kept, blocked = restorable ~rows read in
   ( match blocked with
   | [] ->

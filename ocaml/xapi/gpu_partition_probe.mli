@@ -103,6 +103,14 @@ type _ question =
       (** each GPU instance's creatable vGPU types, read with the sections
           the request asked for; [None] when the case was not read, and
           [Mode] says why *)
+  | Catalogue :
+      Gpumon_interface.Partition_helper.V1_0.Geometry.profile list option
+      question
+      (** the card's catalogue of profiles, from every page's geometry
+          section, whatever its MIG mode; [None] when the case was not read,
+          when the helper did not read the catalogue, or when any page's
+          section could not be decoded: a catalogue that is only partly known
+          is not a catalogue *)
 
 val ask : 'a question -> reply -> 'a
 (** The answer to a question about a decoded reply *)

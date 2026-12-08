@@ -7694,15 +7694,21 @@ module PGPU = struct
          at a later call that names the GPU. Refused during a pool update or \
          upgrade, also while the hosts' versions differ with no rolling pool \
          upgrade marked, while a host has not reported its GPU partitioning \
-         status, and, for [enabled], for a GPU that cannot be divided. Also \
-         needs a pool license that includes GPU features. A newer call on the \
-         same GPU supersedes an older one that has not been stored yet."
+         status, and, for a request that makes the GPU divided, for a GPU that \
+         cannot be divided. Also needs a pool license that includes GPU \
+         features. A request that does not make the GPU divided ([disabled], \
+         or [inherited] on a GPU with no partitions) is refused only during a \
+         pool update or upgrade. A newer call on the same GPU supersedes an \
+         older one that has not been stored yet."
       ~params:
         [
           (Ref _pgpu, "self", "The GPU")
         ; ( partition_mode_intent
           , "value"
-          , "The request. Only 'enabled' and 'disabled' are accepted"
+          , "The request. 'enabled', 'disabled' and 'inherited' are accepted; \
+             'inherited' makes the GPU divided while it holds partitions and \
+             leaves it as it is otherwise; to take a GPU back to undivided use \
+             'disabled'"
           )
         ]
       ~errs:
@@ -8283,11 +8289,69 @@ let gpu_partition_managed_by =
 (** Partitions of a physical GPU *)
 
 module GPU_partition = struct
+  let create =
+    call ~name:"create" ~lifecycle:[]
+      ~doc:
+        "Record a partition of a pGPU that is divided already, then ask the \
+         pGPU's host to make it: its row is returned, with the state pending \
+         until the pGPU's next read shows the partition. The partition is as \
+         large as the profile and starts at the lowest free slice, or at \
+         placement_start. The pGPU must resolve to partitioned (see \
+         PGPU.set_partition_mode_intent), and no row of the pGPU may be \
+         waiting to be made. Where the host's write scope is whole-card, as \
+         for destroy, the call is refused while a VM runs on the pGPU."
+      ~versioned_params:
+        [
+          {
+            param_type= Ref _pgpu
+          ; param_name= "PGPU"
+          ; param_doc= "The pGPU to partition"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= None
+          }
+        ; {
+            param_type= String
+          ; param_name= "profile"
+          ; param_doc=
+              "The name of the partition's profile, as the pGPU reports it, \
+               for example \"MIG 1g.5gb\""
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= None
+          }
+        ; {
+            param_type= Int
+          ; param_name= "placement_start"
+          ; param_doc=
+              "The start slice of the new partition; one of the profile's \
+               placements. -1, the default, lets xapi choose the lowest free \
+               one"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= Some (VInt (-1L))
+          }
+        ]
+      ~result:(Ref _gpu_partition, "The new partition's row")
+      ~errs:
+        Api_errors.
+          [
+            not_supported_during_upgrade
+          ; feature_restricted
+          ; other_operation_in_progress
+          ; invalid_value
+          ; pgpu_in_use_by_vm
+          ; gpu_partition_helper_unavailable
+          ; gpu_partition_request_refused
+          ; gpu_partition_operation_incomplete
+          ; gpu_partitioning_status_not_reported
+          ; host_offline
+          ]
+      ~allowed_roles:_R_POOL_OP ()
+
   let destroy =
     call ~name:"destroy" ~lifecycle:[]
       ~doc:
         "Remove the partition from its pGPU if it is there, then delete its \
-         row. Refused while a VM uses the partition."
+         row. Refused while a VM uses the partition; where the host's write \
+         scope is whole-card, refused while a VM runs on the pGPU."
       ~params:[(Ref _gpu_partition, "self", "The partition to delete")]
       ~errs:
         Api_errors.
@@ -8305,7 +8369,7 @@ module GPU_partition = struct
     create_obj ~name:_gpu_partition
       ~descr:"A hardware partition of a physical GPU (pGPU)" ~doccomments:[]
       ~gen_constructor_destructor:false ~gen_events:true ~in_db:true
-      ~lifecycle:[] ~messages:[destroy]
+      ~lifecycle:[] ~messages:[create; destroy]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
       ~contents:

@@ -70,17 +70,56 @@ val assert_gpu_partitioning_can_be_turned_on : __context:Context.t -> unit
     does, then GPU_PARTITIONING_STATUS_NOT_REPORTED naming the hosts that have
     not reported their GPU partitioning status *)
 
+val card_can_be_divided : __context:Context.t -> self:API.ref_PGPU -> bool
+(** Whether the GPU can be divided at all: false only when its partition_mode
+    is [`not_supported] *)
+
+val assert_card_can_be_divided :
+  __context:Context.t -> self:API.ref_PGPU -> unit
+(** Raises GPU_PARTITION_REQUEST_REFUSED with the reason not_divisible, when
+    {!card_can_be_divided} is false *)
+
+val passthrough_users :
+  __context:Context.t -> self:API.ref_PGPU -> API.ref_VM list
+(** The VMs that have the whole GPU: those its PCI device is attached to, and
+    those with a vGPU resident on the GPU or scheduled to it whose type needs
+    the whole function passed through *)
+
+val assert_not_passed_through : __context:Context.t -> self:API.ref_PGPU -> unit
+(** Raises PGPU_IN_USE_BY_VM naming {!passthrough_users}, when there are any *)
+
+val resolve :
+     has_rows:(unit -> bool)
+  -> API.partition_mode_intent
+  -> [> `enabled | `disabled | `adopted | `not_checked | `delegated]
+(** The request that a GPU follows: its own, or, when it has none
+    ([`inherited]), [`enabled] while it holds partition rows, else
+    [`disabled] *)
+
+val holds_rows : __context:Context.t -> pgpu:API.ref_PGPU -> bool
+(** Whether the database holds a partition row of the GPU, in any state *)
+
+val turns_on :
+  value:API.partition_mode_intent -> has_rows:(unit -> bool) -> bool
+(** Whether storing [value] on a GPU would make it follow [`enabled] or
+    [`adopted], once {!resolve} has given [`inherited] its meaning: the checks
+    for turning GPU partitioning on apply to such a request and to no other *)
+
 val set_partition_mode_intent :
      __context:Context.t
   -> self:API.ref_PGPU
   -> value:API.partition_mode_intent
   -> unit
-(** Raises VALUE_NOT_SUPPORTED for a value this release does not accept,
+(** Raises VALUE_NOT_SUPPORTED for a value this release does not accept
+    ([`adopted] among them), and NOT_SUPPORTED_DURING_UPGRADE as
+    {!assert_gpu_partitioning_can_be_enabled} does. When {!turns_on} holds for
+    the value and the GPU, it also raises the errors of
+    {!assert_gpu_partitioning_can_be_turned_on} and
     GPU_PARTITION_REQUEST_REFUSED with the reason [not_divisible] for a GPU
-    whose partition_mode is [`not_supported], and the errors of
-    {!assert_gpu_partitioning_can_be_turned_on}. Then it writes a new
-    fence into the GPU's partition_last_write and calls the GPU's host to store
-    the value, naming the GPU, the value and the fence *)
+    whose partition_mode is [`not_supported]; a request that does not turn
+    partitioning on needs neither. Then it writes a new fence into the GPU's partition_last_write and
+    calls the GPU's host to store the value, naming the GPU, the value and the
+    fence *)
 
 val add_enabled_VGPU_types :
   __context:Context.t -> self:API.ref_PGPU -> value:API.ref_VGPU_type -> unit
@@ -283,3 +322,7 @@ val sync_held_back : __context:Context.t -> host:API.ref_host -> bool
 (** Whether the pool's GPU partitioning setting is enabled and [host] is behind
     the pool's newest version, so that its GPU sync must not run. Production
     code calls {!sync_gpus} and {!scan} *)
+
+val pool_is_updating : __context:Context.t -> bool
+(** Whether the pool is being updated or upgraded, or its hosts' versions
+    differ *)

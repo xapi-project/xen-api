@@ -285,7 +285,9 @@ let seen_of row = function
    the next reconcile pass records the rest *)
 let delete_and_record ~__context ~self ~card probe =
   Db.GPU_partition.destroy ~__context ~self ;
-  Xapi_gpu_partition_reconcile.apply_manual ~__context ~self:card probe
+  Xapi_gpu_partition_reconcile.apply_manual
+    ~new_rows:(Gpu_partition_helper.new_rows_for ~__context ~self:card)
+    ~__context ~self:card probe
 
 (* After the row went on the helper's report: what the card shows now, so that
    a partition this row withheld is recorded in the same call. A read that
@@ -295,7 +297,9 @@ let record_after_destroy ~__context ~card seen =
   try
     match seen () with
     | Off_card probe ->
-        Xapi_gpu_partition_reconcile.apply_manual ~__context ~self:card probe
+        Xapi_gpu_partition_reconcile.apply_manual
+          ~new_rows:(Gpu_partition_helper.new_rows_for ~__context ~self:card)
+          ~__context ~self:card probe
     | Not_read _ ->
         info "%s: GPU %s was not read after the destroy, so not recorded"
           __FUNCTION__ (Ref.string_of card)
@@ -374,24 +378,31 @@ let vgpu_resident_reason = "vgpu_resident"
 let vgpu_resident_message =
   "a VM runs on the GPU, and the host allows a write only when none does"
 
+(* Under the whole-card write scope, a write to the card is refused while a VM
+   runs on the card: that scope refuses for the VMs that use other partitions
+   too. Under the targeted scope the write goes ahead. Raises
+   GPU_PARTITION_REQUEST_REFUSED. Used by the removal and by the create, which
+   follow the same scope. The check runs under the host's GPU partitioning lock,
+   which a VM start does not take: a VM that starts during the write is not
+   refused *)
+let assert_write_in_scope ~__context ~card ~card_occupied =
+  match !Xapi_globs.gpu_partitioning_write_scope with
+  | Xapi_globs.Whole_card when card_occupied ~__context ~card ->
+      refuse Api_errors.gpu_partition_request_refused
+        [Ref.string_of card; vgpu_resident_reason; vgpu_resident_message]
+  | Xapi_globs.Whole_card | Xapi_globs.Targeted ->
+      ()
+
 (* The removal's steps, or the observation's own refusal. When the observation
-   allows the removal, the write scope is the whole card and a VM runs on the
-   card, this raises GPU_PARTITION_REQUEST_REFUSED: that scope refuses for the
-   VMs that use other partitions too. The check runs under the host's GPU
-   partitioning lock, which a VM start does not take: a VM that starts during
-   the write is not refused *)
+   allows the removal, [assert_write_in_scope] decides whether the write scope
+   lets it go ahead *)
 let removal_in_scope ~__context ~card ~card_occupied instance state =
   match removal instance state with
   | Error _ as observed ->
       observed
-  | Ok _ as steps -> (
-    match !Xapi_globs.gpu_partitioning_write_scope with
-    | Xapi_globs.Whole_card when card_occupied ~__context ~card ->
-        refuse Api_errors.gpu_partition_request_refused
-          [Ref.string_of card; vgpu_resident_reason; vgpu_resident_message]
-    | Xapi_globs.Whole_card | Xapi_globs.Targeted ->
-        steps
-  )
+  | Ok _ as steps ->
+      assert_write_in_scope ~__context ~card ~card_occupied ;
+      steps
 
 (* Under the hold, with the card observed: a partition that the card does not
    show goes if no VM uses it, and a partition that was withheld from being
@@ -515,6 +526,384 @@ let destroy ~__context ~self ~read ~write ~hold ~card_occupied =
             ]
     )
 
+(* {2 Creating a row} *)
+
+module Geometry = Gpumon_interface.Partition_helper.V1_0.Geometry
+
+(* The reasons of GPU_PARTITION_REQUEST_REFUSED that [create] gives. Each is
+   raised by one guard below, and by no other code *)
+module Create_reason = struct
+  let wrong_partition_mode = "wrong_partition_mode"
+
+  let card_not_enabled = "card_not_enabled"
+
+  let partitions_not_on_card = "partitions_not_on_card"
+
+  let profile_unsupported = "profile_unsupported"
+
+  let profile_unavailable = "profile_unavailable"
+
+  let placement_not_valid = "placement_not_valid"
+
+  let in_use_on_card = "in_use_on_card"
+
+  let partition_not_present = "partition_not_present"
+end
+
+let request_refused ~card reason message =
+  Api_errors.(
+    Server_error
+      (gpu_partition_request_refused, [Ref.string_of card; reason; message])
+  )
+
+let refuse_undivided ~card =
+  raise
+    (request_refused ~card Create_reason.wrong_partition_mode
+       "the GPU is not divided: create does not turn the partition mode on; \
+        enable it first"
+    )
+
+let refuse_not_bound_to_nvidia ~card =
+  raise
+    (request_refused ~card Create_reason.wrong_partition_mode
+       "the GPU is not bound to the nvidia driver"
+    )
+
+(* The GPU's stored intent does not make it divided: the message names the
+   call that does *)
+let assert_card_enabled ~__context ~card ~enabled =
+  if not enabled then
+    raise
+      (request_refused ~card Create_reason.card_not_enabled
+         (Printf.sprintf
+            "the GPU's partition mode intent is not enabled: run \"xe \
+             pgpu-param-set uuid=%s partition-mode-intent=enabled\""
+            (Db.PGPU.get_uuid ~__context ~self:card)
+         )
+      )
+
+let listed profile names = List.exists (String.equal profile) names
+
+(* The profile must be one the GPU offers *)
+let assert_profile_supported ~card ~profile ~supported =
+  if not (listed profile supported) then
+    raise
+      (request_refused ~card Create_reason.profile_unsupported
+         (Printf.sprintf "the GPU does not offer the profile %s" profile)
+      )
+
+(* The profile must have room left on the GPU *)
+let assert_profile_fits ~card ~profile ~remaining =
+  if not (listed profile remaining) then
+    raise
+      (request_refused ~card Create_reason.profile_unavailable
+         (Printf.sprintf "no more partitions of the profile %s fit on the GPU"
+            profile
+         )
+      )
+
+(* The profile against the sets of names that a read of the GPU gave: it must
+   be one the GPU offers, and have room left *)
+let assert_profile_offered ~card ~profile ~supported ~remaining =
+  assert_profile_supported ~card ~profile ~supported ;
+  assert_profile_fits ~card ~profile ~remaining
+
+(* A row that the read does not confirm, or that is being destroyed, is not a
+   place that this call can reason about: the message names the calls that
+   settle it *)
+let assert_rows_settled ~__context ~card =
+  let unsettled =
+    Db.PGPU.get_partitions ~__context ~self:card
+    |> List.filter (fun self ->
+        match Db.GPU_partition.get_state ~__context ~self with
+        | `pending | `destroying ->
+            true
+        | `present ->
+            false
+    )
+  in
+  match unsettled with
+  | [] ->
+      ()
+  | rows ->
+      let host = Db.PGPU.get_host ~__context ~self:card in
+      let uuids =
+        List.map (fun self -> Db.GPU_partition.get_uuid ~__context ~self) rows
+      in
+      raise
+        (request_refused ~card Create_reason.partitions_not_on_card
+           (Printf.sprintf
+              "the partitions %s are not on the GPU or are being destroyed: \
+               run \"xe pgpu-param-set uuid=%s partition-mode-intent=enabled\" \
+               to make them, \"xe pgpu-scan host-uuid=%s\" to read the GPU \
+               again, or \"xe gpu-partition-destroy uuid=<row>\" to remove one"
+              (String.concat ", " uuids)
+              (Db.PGPU.get_uuid ~__context ~self:card)
+              (Db.Host.get_uuid ~__context ~self:host)
+           )
+        )
+
+(* What a run that a new row asked for did, as its caller reads it *)
+type run_end =
+  | Made  (** the row's partition was made *)
+  | Waiting of string  (** the run is owed: the reason *)
+  | Declined of exn
+      (** the card is as it was: the run's own refusal, which [create] raises
+          after it removed the row *)
+  | Unfinished of exn
+      (** the card may have changed: the row stays, and [create] raises this *)
+
+let overlaps (start, size) (other_start, other_size) =
+  start < other_start + other_size && other_start < start + size
+
+(* The partitions that a new place must not touch: those the read shows and
+   the rows of the card, in any state *)
+let taken_places ~__context ~card (reply : Gpu_partition_probe.reply) =
+  let shown =
+    match reply.probe with
+    | Gpu_partition_probe.Partitions {gpu_instances; _} ->
+        List.map
+          (fun (gi : Geometry.gpu_instance) ->
+            (gi.placement.start, gi.placement.size)
+          )
+          gpu_instances
+    | None_carved _ | Unreadable _ | Not_applicable ->
+        []
+  in
+  let rows =
+    List.map
+      (fun self ->
+        ( Int64.to_int (Db.GPU_partition.get_placement_start ~__context ~self)
+        , Int64.to_int (Db.GPU_partition.get_placement_size ~__context ~self)
+        )
+      )
+      (Db.PGPU.get_partitions ~__context ~self:card)
+  in
+  shown @ rows
+
+(* The place of the new partition: the lowest free start of the profile when
+   none is asked for, or the asked start when it is one of the profile's *)
+let assert_placement ~card ~taken ~requested
+    (placements : Geometry.placement list) =
+  let free (p : Geometry.placement) =
+    not (List.exists (overlaps (p.start, p.size)) taken)
+  in
+  let by_start (a : Geometry.placement) (b : Geometry.placement) =
+    Int.compare a.start b.start
+  in
+  match requested with
+  | None -> (
+    match List.sort by_start (List.filter free placements) with
+    | p :: _ ->
+        p
+    | [] ->
+        raise
+          (request_refused ~card Create_reason.profile_unavailable
+             "no place of the profile is free on the GPU"
+          )
+  )
+  | Some start -> (
+    match
+      List.find_opt
+        (fun (p : Geometry.placement) -> Int.equal p.start start)
+        placements
+    with
+    | None ->
+        let starts =
+          List.sort Int.compare
+            (List.map (fun (p : Geometry.placement) -> p.start) placements)
+        in
+        raise
+          (request_refused ~card Create_reason.placement_not_valid
+             (Printf.sprintf
+                "%d is not a start of the profile; the starts are %s" start
+                (String.concat ", " (List.map string_of_int starts))
+             )
+          )
+    | Some p ->
+        if free p then
+          p
+        else
+          raise
+            (request_refused ~card Create_reason.in_use_on_card
+               (Printf.sprintf "the place at %d overlaps a partition of the GPU"
+                  start
+               )
+            )
+  )
+
+let helper_unavailable ~host reason message =
+  Api_errors.(
+    Server_error
+      (gpu_partition_helper_unavailable, [Ref.string_of host; reason; message])
+  )
+
+(* What a state of the GPU lets [create] do: only a divided GPU *)
+let assert_divided ~card state =
+  match state with
+  | Ok
+      ( Order.Vfs_disabled (Order.Divided _)
+      | Order.Vfs_enabled (Order.Divided _) ) ->
+      ()
+  | Ok
+      ( Order.Vfs_disabled (Order.Undivided _)
+      | Order.Vfs_enabled (Order.Undivided _) ) ->
+      refuse_undivided ~card
+  | Ok (Order.Holding _) ->
+      raise
+        (request_refused ~card
+           (Order.reason_of_refusal Order.Partitions_without_vfs)
+           (Order.message_of_refusal Order.Partitions_without_vfs)
+        )
+  | Error refusal ->
+      raise
+        (request_refused ~card
+           (Order.reason_of_refusal refusal)
+           (Order.message_of_refusal refusal)
+        )
+
+let profile_id_of_catalogue (p : Geometry.profile) =
+  if p.profile_id >= 0 then
+    Int64.of_int p.profile_id
+  else (
+    warn "%s: the profile %s has the negative id %d: it is stored as -1"
+      __FUNCTION__ p.name p.profile_id ;
+    -1L
+  )
+
+(* The checks and the insert of [create], inside the hold, on one read of the
+   GPU *)
+let create_under_hold ~held ~__context ~card ~host ~profile ~requested ~read
+    ~run ~resolves_enabled ~card_occupied =
+  if
+    not
+      (List.mem_assoc card
+         (Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
+      )
+  then
+    refuse_not_bound_to_nvidia ~card ;
+  assert_card_enabled ~__context ~card
+    ~enabled:(resolves_enabled ~__context ~pgpu:card) ;
+  match read ~held ~__context ~card with
+  | Error message ->
+      raise (helper_unavailable ~host Gpu_partition_helper.card_not_read message)
+  | Ok {Gpu_partition_helper.reply= {probe= Unreadable {reason; _}; _}; _} ->
+      let reason = Gpu_partition_probe.string_of_reason reason in
+      raise
+        (helper_unavailable ~host reason
+           ("the GPU could not be read: " ^ reason)
+        )
+  | Ok {Gpu_partition_helper.reply; state} -> (
+      Gpu_partition_helper.record_reply ~__context ~self:card reply ;
+      assert_divided ~card state ;
+      assert_rows_settled ~__context ~card ;
+      match
+        ( Gpu_partition_helper.profile_sets reply
+        , Gpu_partition_probe.(ask Catalogue reply)
+        )
+      with
+      | Some (supported, remaining), Some catalogue -> (
+          assert_profile_offered ~card ~profile ~supported ~remaining ;
+          match
+            List.find_opt
+              (fun (p : Geometry.profile) -> String.equal p.name profile)
+              catalogue
+          with
+          | None ->
+              raise
+                (helper_unavailable ~host Gpu_partition_helper.card_not_read
+                   "the catalogue of the GPU does not hold the profile"
+                )
+          | Some entry ->
+              let place =
+                assert_placement ~card
+                  ~taken:(taken_places ~__context ~card reply)
+                  ~requested entry.placements
+              in
+              assert_write_in_scope ~__context ~card ~card_occupied ;
+              let row = Ref.make () in
+              Db.GPU_partition.create ~__context ~ref:row
+                ~uuid:Uuidx.(to_string (make ()))
+                ~pGPU:card ~profile ~vendor_slot_id:0L
+                ~placement_start:(Int64.of_int place.start)
+                ~placement_size:(Int64.of_int place.size) ~state:`pending
+                ~managed_by:`manual
+                ~profile_id:(profile_id_of_catalogue entry) ;
+              info "%s: GPU %s: row %s inserted for the profile %s at %d"
+                __FUNCTION__ (Ref.string_of card) (Ref.string_of row) profile
+                place.start ;
+              let finished = run ~held ~__context ~host ~pgpu:card in
+              ( match finished with
+              | Made -> (
+                (* the run says it is done, but a partition that the card
+                     did not show to it, or that it made elsewhere, leaves the
+                     row pending: that is not a finished create. The error is
+                     the one that [Xapi_gpu_converge] answers for a kept row
+                     that is still not on the card, which this module cannot
+                     name. *)
+                match Db.GPU_partition.get_state ~__context ~self:row with
+                | `present ->
+                    ()
+                | `pending | `destroying ->
+                    raise
+                      Api_errors.(
+                        Server_error
+                          ( gpu_partition_operation_incomplete
+                          , [
+                              Ref.string_of card
+                            ; "partitions_not_restored"
+                            ; "the partition was not made: its row "
+                              ^ Db.GPU_partition.get_uuid ~__context ~self:row
+                              ^ " stays pending"
+                            ]
+                          )
+                      )
+              )
+              | Waiting why ->
+                  info "%s: row %s stays pending: %s" __FUNCTION__
+                    (Ref.string_of row) why
+              | Declined e ->
+                  if Db.is_valid_ref __context row then
+                    Db.GPU_partition.destroy ~__context ~self:row ;
+                  raise e
+              | Unfinished e ->
+                  raise e
+              ) ;
+              row
+        )
+      | None, _ | _, None ->
+          raise
+            (helper_unavailable ~host Gpu_partition_helper.card_not_read
+               "the GPU's profiles were not read"
+            )
+    )
+
+let create ~__context ~pGPU:card ~profile ~placement_start ~read ~hold ~run
+    ~resolves_enabled ~card_occupied =
+  let host = Db.PGPU.get_host ~__context ~self:card in
+  let requested =
+    if Int64.compare placement_start 0L < 0 then
+      None
+    else
+      Some (Int64.to_int placement_start)
+  in
+  (* the hold's callback gives no result: a hold that did not run leaves the
+     busy refusal *)
+  let outcome = ref (Error (pgpu_busy card)) in
+  ( match
+      hold (fun held ->
+          outcome :=
+            Ok
+              (create_under_hold ~held ~__context ~card ~host ~profile
+                 ~requested ~read ~run ~resolves_enabled ~card_occupied
+              )
+      )
+    with
+  | `Ran | `Busy ->
+      ()
+  ) ;
+  match !outcome with Ok row -> row | Error e -> raise e
+
 let clear_destroyed_refs ~__context =
   let clear self binding =
     let partition = get_binding ~__context ~self binding in
@@ -551,6 +940,23 @@ let bindings_set (eff : _ Lifecycle.outcome) =
   in
   set Resident eff.resident @ set Scheduled eff.scheduled
 
+(* A VGPU is booked only on a partition that the card's last read showed: the
+   row of a partition that is still to be made, or is being destroyed, names no
+   GPU instance that the start could use *)
+let assert_partition_present ~__context ~card partition =
+  match Db.GPU_partition.get_state ~__context ~self:partition with
+  | `present ->
+      ()
+  | `pending | `destroying ->
+      raise
+        (request_refused ~card Create_reason.partition_not_present
+           (Printf.sprintf
+              "the partition %s is not on the GPU yet, or is being destroyed; \
+               a VGPU is booked only on a partition that the GPU shows"
+              (Db.GPU_partition.get_uuid ~__context ~self:partition)
+           )
+        )
+
 (* A pick is admitted when the partition still exists and is on the card the
    VGPU holds at the card level for every reference the transition would set
    with it. Returns the partition's location so its generation can be
@@ -568,6 +974,7 @@ let admit ~__context ~self transition partition =
           (Ref.string_of partition) ;
         None
     | Some ({card; _} as location) -> (
+        assert_partition_present ~__context ~card partition ;
         let off_card =
           List.filter
             (fun (binding, _) ->
@@ -625,6 +1032,92 @@ let apply ~__context ~self ?choose transition =
   Helpers.with_global_lock (fun () ->
       apply_nolock ~__context ~self ?choose transition
   )
+
+(* {2 The GPU-instance id at a start} *)
+
+(* The argument that tells the vGPU daemon which GPU instance to use; the vGPU
+   daemon refuses a start whose id is not the instance's own *)
+let instance_id_key = "mig-gpu-instance-id"
+
+let is_instance_id_argument arg =
+  String.starts_with ~prefix:(instance_id_key ^ "=") arg
+  || String.equal arg instance_id_key
+
+(* The GPU instance's id as the vendor numbers it: the same for every manager
+   of the row today, but each is named so that a new manager must be decided *)
+let instance_id_of_row ~__context ~partition =
+  match Db.GPU_partition.get_managed_by ~__context ~self:partition with
+  | `manual | `xapi_managed | `delegated ->
+      Db.GPU_partition.get_vendor_slot_id ~__context ~self:partition
+
+(* The arguments that a start hands to xenopsd for a VGPU: its own [extra_args]
+   and, when it is booked on a partition, that partition's GPU-instance id.
+   The id is never stored in the VGPU: it follows the partition, which can be
+   another one at the next start. An id that an administrator put in
+   [extra_args] is refused at a start, because it would name an instance that
+   the booking did not choose. A VGPU that is running (resident, nothing
+   scheduled) is described again from its resident partition, and this never
+   raises: the VM is already running, so a refusal would only break a refresh
+   of its metadata *)
+let start_extra_args ~__context vgpu =
+  let scheduled = vgpu.Db_actions.vGPU_scheduled_to_be_resident_on_partition in
+  let resident = vgpu.Db_actions.vGPU_resident_on_partition in
+  let extra_args = vgpu.Db_actions.vGPU_extra_args in
+  let is_null r = Ref.compare r Ref.null |> Int.equal 0 in
+  if is_null scheduled && not (is_null resident) then
+    if Db.is_valid_ref __context resident then
+      let args =
+        String.split_on_char ',' extra_args
+        |> List.map String.trim
+        |> List.filter (fun arg ->
+            (not (String.equal arg "")) && not (is_instance_id_argument arg)
+        )
+      in
+      let id = instance_id_of_row ~__context ~partition:resident in
+      String.concat "," (args @ [Printf.sprintf "%s=%Ld" instance_id_key id])
+    else
+      extra_args
+  else if is_null scheduled then
+    extra_args
+  else
+    let () =
+      assert_partition_present ~__context
+        ~card:(Db.GPU_partition.get_PGPU ~__context ~self:scheduled)
+        scheduled
+    in
+    let args =
+      String.split_on_char ',' extra_args
+      |> List.map String.trim
+      |> List.filter (fun arg -> not (String.equal arg ""))
+    in
+    match List.find_opt is_instance_id_argument args with
+    | Some arg ->
+        let value =
+          match String.index_opt arg '=' with
+          | Some i ->
+              String.sub arg (i + 1) (String.length arg - i - 1)
+          | None ->
+              ""
+        in
+        warn
+          "%s: the extra_args hold %s, which only the partition's booking may \
+           set"
+          __FUNCTION__ instance_id_key ;
+        raise
+          Api_errors.(
+            Server_error
+              ( value_not_supported
+              , [
+                  instance_id_key
+                ; value
+                ; "the GPU instance is chosen by the partition that the VGPU \
+                   is booked on"
+                ]
+              )
+          )
+    | None ->
+        let id = instance_id_of_row ~__context ~partition:scheduled in
+        String.concat "," (args @ [Printf.sprintf "%s=%Ld" instance_id_key id])
 
 (* The host's GPU partitioning evaluation is in Xapi_host, which depends on the
    modules that free partitions, so it registers its wake-up here when it

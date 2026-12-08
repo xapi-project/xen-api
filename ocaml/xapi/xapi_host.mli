@@ -555,7 +555,9 @@ val emergency_disable_gpu_partitioning : __context:Context.t -> unit
 
 val emergency_reenable_gpu_partitioning : __context:Context.t -> unit
 (** Writes the host's own setting that ends the force-off, then applies it,
-    except in emergency mode or before xapi's start step has run *)
+    except in emergency mode or before xapi's start step has run. Every card is
+    owed its stored request again, as at xapi's start, so a card drained while
+    partitioning was forced off is built again *)
 
 val apply_guest_agent_config : __context:Context.t -> host:API.ref_host -> unit
 
@@ -829,6 +831,17 @@ val destroy_instance_on_gpu :
     as {!read_gpu} requires; otherwise [Refused (Lock_refused _)], and nothing
     ran. Needs [held], so it runs inside {!with_gpu_partitioning_hold}. *)
 
+val run_for_new_row :
+     held:held
+  -> __context:Context.t
+  -> host:API.ref_host
+  -> pgpu:API.ref_PGPU
+  -> Xapi_gpu_partition.run_end
+(** The run that {!Xapi_gpu_partition.create} asks for after it inserted a
+    [pending] row: counts one more request on the GPU, converges it, and settles
+    the request counts as the intent's setter does. Needs [held], so it runs
+    inside {!with_gpu_partitioning_hold}. *)
+
 val set_mig_mode_on_gpu :
      held:held
   -> __context:Context.t
@@ -865,6 +878,17 @@ val gpu_partitioning_m : Mutex.t
 val gpu_partitioning_started : bool Atomic.t
 (** Set by {!write_gpu_partitioning_at_start}; tests set it themselves *)
 
+val send_alert :
+  (msg:string * int64 -> cls:API.cls -> obj_uuid:string -> body:string -> unit)
+  ref
+(** Sends an alert; tests replace it *)
+
+val every_card_requested : bool Atomic.t
+(** Set by the pool's switch, by every xapi start and by the two emergency
+    calls, and taken by the next evaluation that wants partitioning, which
+    makes every card of the host that is bound to the nvidia driver owe its
+    stored request; tests set it themselves *)
+
 val gpu_drain_attempt_cap : int
 (** How many evaluations in a row may find a GPU not drained, or may fail a
     card's owed request in a way that asks for a retry, before the GPU or card
@@ -898,9 +922,10 @@ val converge_cards :
      __context:Context.t
   -> cards:(API.ref_PGPU * API.pCI_t) list
   -> run:(API.ref_PGPU -> unit)
-  -> (exn * Printexc.raw_backtrace) option
+  -> (API.ref_PGPU * exn * Printexc.raw_backtrace) list
 (** Runs [run] on every card, whatever one of them raises (except what cannot
-    be survived), and answers the first failure with its backtrace *)
+    be survived), and answers every failure with its card and backtrace, in the
+    order the cards ran *)
 
 val set_gpu_partitioning_forced :
      __context:Context.t

@@ -190,14 +190,183 @@ let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host
   |> List.filter (fun (_, pci) -> pci.API.pCI_driver_name = "nvidia")
 
+(* Whether a read's new partitions become rows: only on a GPU that follows
+   [enabled] or [adopted], so that a GPU divided by hand gets no row until its
+   administrator asks for one. Every write that records a card's partitions
+   asks this. A destroy that withholds a partition does not alert: the next
+   read of the card does, once *)
+let new_rows_for ~__context ~self : Xapi_gpu_partition_reconcile.new_rows =
+  let request = Db.PGPU.get_partition_mode_intent ~__context ~self in
+  let has_rows () = Xapi_pgpu.holds_rows ~__context ~pgpu:self in
+  if Xapi_pgpu.turns_on ~value:request ~has_rows then
+    `Record
+  else
+    `Withhold
+
+(* What the alert says to do, by the GPU's own request *)
+let next_step_of ~uuid : API.partition_mode_intent -> string = function
+  | `disabled ->
+      Printf.sprintf
+        "The GPU's request is disabled: its hand-made partitions are not \
+         recorded, and it is taken back to undivided when it is free. To keep \
+         them, set its request to enabled: xe pgpu-param-set uuid=%s \
+         partition-mode-intent=enabled"
+        uuid
+  | `inherited | `enabled | `adopted | `not_checked | `delegated ->
+      Printf.sprintf
+        "To record the hand-made partitions, set the GPU's request to enabled: \
+         xe pgpu-param-set uuid=%s partition-mode-intent=enabled"
+        uuid
+
+(* Sends an alert; tests replace it *)
+let send_alert = ref Xapi_alert.add
+
+(* The request and the partitions that each GPU's last alert told of. A read
+   that withholds the same partitions under the same request sends nothing; a
+   read that withholds none, or another request, forgets what was told. Taken
+   by callers that hold the host's partitioning lock, and by its own mutex *)
+let told : (API.ref_PGPU, API.partition_mode_intent * string list) Hashtbl.t =
+  Hashtbl.create 16
+
+let told_m = Mutex.create ()
+
+let same_as_told ~request ~names = function
+  | Some (told_request, told_names) ->
+      String.equal
+        (API.partition_mode_intent_to_string told_request)
+        (API.partition_mode_intent_to_string request)
+      && List.equal String.equal told_names names
+  | None ->
+      false
+
+let tell_not_recorded ~__context ~self ~request withheld =
+  let names =
+    List.sort String.compare
+      (List.map Xapi_gpu_partition_reconcile.string_of_instance withheld)
+  in
+  let to_tell =
+    Xapi_stdext_threads.Threadext.Mutex.execute told_m (fun () ->
+        match names with
+        | [] ->
+            Hashtbl.remove told self ; false
+        | _ :: _ ->
+            not (same_as_told ~request ~names (Hashtbl.find_opt told self))
+    )
+  in
+  if to_tell then (
+    let uuid = Db.PGPU.get_uuid ~__context ~self in
+    (* There is no alert class for a GPU: the alert is on its host, and the
+       body names the GPU *)
+    let host = Db.PGPU.get_host ~__context ~self in
+    !send_alert ~msg:Api_messages.gpu_partitions_not_recorded ~cls:`Host
+      ~obj_uuid:(Db.Host.get_uuid ~__context ~self:host)
+      ~body:
+        (Printf.sprintf
+           "GPU %s holds partitions that no GPU partition records: %s. %s" uuid
+           (String.concat "; " names)
+           (next_step_of ~uuid request)
+        ) ;
+    (* Remembered only once the alert is sent: a send that failed is tried
+       again at the next read *)
+    Xapi_stdext_threads.Threadext.Mutex.execute told_m (fun () ->
+        Hashtbl.replace told self (request, names)
+    )
+  )
+
 let record_probe ~__context ~self probe =
   Xapi_pgpu.update_partition_mode ~__context ~self
     (Gpu_partition_probe.axes probe) ;
-  try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self probe
+  try
+    let request = Db.PGPU.get_partition_mode_intent ~__context ~self in
+    let new_rows = new_rows_for ~__context ~self in
+    let withheld =
+      match new_rows with
+      | `Record ->
+          []
+      | `Withhold ->
+          Xapi_gpu_partition_reconcile.unrecorded ~__context ~self probe
+    in
+    Xapi_gpu_partition_reconcile.apply_manual ~new_rows ~__context ~self probe ;
+    (* A failed read shows nothing, so it must not clear what was told: the
+       next good read would tell the same partitions again *)
+    match probe with
+    | Gpu_partition_probe.Unreadable _ ->
+        ()
+    | Partitions _ | None_carved _ | Not_applicable ->
+        tell_not_recorded ~__context ~self ~request withheld
   with e ->
     D.log_backtrace e ;
     D.warn "%s: GPU %s: recording its partitions failed: %s" __FUNCTION__
       (Ref.string_of self) (Printexc.to_string e)
+
+(* The names of the profiles that the card's catalogue lists, and of those it
+   can still make now. A catalogue is read with the MIG mode on or off, but
+   only a divided card has instances to count: while the mode is off, nothing
+   can be made yet. [None] when the reply holds no catalogue, so that a read
+   that failed leaves the stored sets as they were *)
+let profile_sets (reply : Gpu_partition_probe.reply) =
+  let module Geometry = Gpumon_interface.Partition_helper.V1_0.Geometry in
+  match Gpu_partition_probe.(ask Catalogue reply) with
+  | None ->
+      None
+  | Some profiles -> (
+      let names keep =
+        List.filter keep profiles
+        |> List.map (fun (p : Geometry.profile) -> p.name)
+        |> List.sort_uniq String.compare
+      in
+      let remaining_now (p : Geometry.profile) =
+        match p.remaining with
+        | Value remaining ->
+            remaining > 0
+        | Null ->
+            false
+      in
+      match reply.probe with
+      | Partitions {mode; _} | None_carved {mode} ->
+          let divided = Gpu.Partition_mode.((axis_of_mode mode).enabled) in
+          Some
+            ( names (fun _ -> true)
+            , if divided then
+                names remaining_now
+              else
+                []
+            )
+      | Unreadable _ | Not_applicable ->
+          None
+    )
+
+(* Stores the card's two sets of profile names, writing only the one that
+   changed, to spare the events of a set that a read leaves as it was *)
+let record_profile_sets ~__context ~self reply =
+  let store ~get ~set names =
+    if
+      not
+        (List.equal String.equal
+           (List.sort_uniq String.compare (get ~__context ~self))
+           names
+        )
+    then
+      set ~__context ~self ~value:names
+  in
+  try
+    Option.iter
+      (fun (supported, remaining) ->
+        store ~get:Db.PGPU.get_supported_partition_profiles
+          ~set:Db.PGPU.set_supported_partition_profiles supported ;
+        store ~get:Db.PGPU.get_remaining_partition_profiles
+          ~set:Db.PGPU.set_remaining_partition_profiles remaining
+      )
+      (profile_sets reply)
+  with e ->
+    D.log_backtrace e ;
+    D.warn "%s: GPU %s: recording its profile sets failed: %s" __FUNCTION__
+      (Ref.string_of self) (Printexc.to_string e)
+
+(* What a good read of one GPU records: its mode, its rows and its sets *)
+let record_reply ~__context ~self (reply : Gpu_partition_probe.reply) =
+  record_probe ~__context ~self reply.probe ;
+  record_profile_sets ~__context ~self reply
 
 (* A GPU whose read waited for the GPU lock in vain was not read: nothing is
    written for it, and the other GPUs are still read. After a host-wide
@@ -206,18 +375,20 @@ let record_probe ~__context ~self probe =
 let read_cards ~__context ~read_card cards =
   let read (host_wide, unread) (self, pci) =
     let bdf = pci.API.pCI_pci_id in
-    let answer =
+    let reply, answer =
       match host_wide with
       | Some reason ->
-          Gpu_partition_probe.Unreadable {mode= None; reason}
+          (None, Gpu_partition_probe.Unreadable {mode= None; reason})
       | None -> (
         (* Any exception, even one before the helper runs, costs only this
            GPU; the warning names it *)
-        try (read_card bdf).Gpu_partition_probe.probe
+        try
+          let reply = read_card bdf in
+          (Some reply, reply.Gpu_partition_probe.probe)
         with e ->
           D.log_backtrace e ;
           D.warn "%s: GPU %s: %s" __FUNCTION__ bdf (Printexc.to_string e) ;
-          Unreadable {mode= None; reason= Xapi Helper_crashed}
+          (None, Unreadable {mode= None; reason= Xapi Helper_crashed})
       )
     in
     match (answer, host_wide) with
@@ -226,6 +397,7 @@ let read_cards ~__context ~read_card cards =
         (host_wide, self :: unread)
     | _ ->
         record_probe ~__context ~self answer ;
+        Option.iter (record_profile_sets ~__context ~self) reply ;
         D.info "%s: GPU %s: partition_mode %s%s" __FUNCTION__ bdf
           (API.partition_mode_to_string
              (Db.PGPU.get_partition_mode ~__context ~self)

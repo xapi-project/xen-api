@@ -139,10 +139,48 @@ val cards_bound_to_nvidia :
   __context:Context.t -> host:API.ref_host -> (API.ref_PGPU * API.pCI_t) list
 (** The host's NVIDIA GPUs whose PCI device is bound to the nvidia driver *)
 
+val new_rows_for :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> Xapi_gpu_partition_reconcile.new_rows
+(** Whether the partitions that a read of the GPU shows, and that no row stands
+    for, become rows now: [`Record] when its request, with {!Xapi_pgpu.resolve}
+    giving [`inherited] its meaning, turns the GPU on; [`Withhold] otherwise *)
+
 val record_probe :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
 (** Writes the GPU's partition_mode and its partition rows from what was read;
-    a failure to write the rows is logged and does not escape *)
+    a failure to write the rows is logged and does not escape. The partitions
+    of the read that no row stands for become rows only when the GPU's request,
+    once {!Xapi_pgpu.resolve} gives [`inherited] its meaning, is [`enabled] or
+    [`adopted]. Otherwise they stay on the card with no row, and a message
+    GPU_PARTITIONS_NOT_RECORDED names them and the next step, once for each GPU
+    and set of partitions and request: a repeat read of the same set sends
+    nothing, and a read that withholds none, or another request, resets it. Rows
+    that exist are updated as before, whatever the request *)
+
+val send_alert :
+  (msg:string * int64 -> cls:API.cls -> obj_uuid:string -> body:string -> unit)
+  ref
+(** How the message is sent: {!Xapi_alert.add}, which tests replace *)
+
+val profile_sets :
+  Gpu_partition_probe.reply -> (string list * string list) option
+(** The card's supported and remaining profile names, each sorted without
+    repeats, from the catalogue of a reply that read one; [None] otherwise.
+    Remaining is every profile with a count above 0 while the MIG mode is on,
+    and empty while it is off *)
+
+val record_profile_sets :
+  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.reply -> unit
+(** Stores {!profile_sets} on the GPU, writing a set only if it differs from
+    the stored one, and leaves both as they were when the reply holds no
+    catalogue. A failure to write is logged and does not escape. Callers hold
+    gpu_partitioning_m, as for {!record_probe} *)
+
+val record_reply :
+  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.reply -> unit
+(** {!record_probe} of the reply's case, then {!record_profile_sets} *)
 
 val observe_card :
      ?num_vfs:(string -> (int option, string) result)

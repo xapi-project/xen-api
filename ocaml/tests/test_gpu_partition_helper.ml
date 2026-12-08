@@ -181,7 +181,7 @@ let rec replaced path value rpc =
 let not_declared (r : Probe.reply) =
   ["command"]
   :: Option.fold ~none:[]
-       ~some:(fun _ -> [["data"; "geometry"; "profiles"]])
+       ~some:(fun _ -> [["data"; "geometry"; "type_profiles"]])
        r.data.geometry
 
 (* The members that a page after the first keeps: those of the envelope's
@@ -825,6 +825,7 @@ let the_start_up_read_records_the_partitions_it_reads () =
   let __context = Test_common.make_test_database () in
   let host = Helpers.get_localhost ~__context in
   let self = gpu ~__context ~host card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`enabled ;
   let run _ = Ok {exit= Some 0; stdout= lines [partitions]} in
   let (_ : API.ref_PGPU list) =
     Gpu_partition_helper.(
@@ -867,6 +868,214 @@ let a_read_refused_at_the_lock_wait_writes_nothing_and_is_reported () =
     , Db.PGPU.get_partition_mode ~__context ~self:middle
       |> API.partition_mode_to_string
     )
+
+(* One GPU of the host, bound to nvidia, asking [request] and holding [rows]
+   partition rows, read once with the helper answering [reply]. The alerts sent
+   are collected instead of sent *)
+let read_asking ?(rows = 0) ~request reply f =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let self = gpu ~__context ~host card in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:request ;
+  for _ = 1 to rows do
+    let (_ : API.ref_GPU_partition) =
+      Test_common.make_gpu_partition ~__context ~pGPU:self ()
+    in
+    ()
+  done ;
+  let sent = ref [] in
+  let send ~msg:(name, _) ~cls:_ ~obj_uuid:_ ~body =
+    sent := (name, body) :: !sent
+  in
+  let read ?(answer = reply) () =
+    let run _ = Ok {exit= Some 0; stdout= lines [answer]} in
+    Gpu_partition_helper.(
+      read_cards_at_start ~__context ~host
+        ~read_card:(read_card ~run ~lock_args:no_lock_args)
+    )
+  in
+  let saved = !Gpu_partition_helper.send_alert in
+  Gpu_partition_helper.send_alert := send ;
+  Fun.protect
+    ~finally:(fun () -> Gpu_partition_helper.send_alert := saved)
+    (fun () -> f ~__context ~self ~read ~sent)
+
+let profiles_of ~__context self =
+  Db.PGPU.get_partitions ~__context ~self
+  |> List.map (fun self -> Db.GPU_partition.get_profile ~__context ~self)
+
+let states_of ~__context self =
+  Db.PGPU.get_partitions ~__context ~self
+  |> List.map (fun self ->
+      API.gpu_partition_state_to_string
+        (Db.GPU_partition.get_state ~__context ~self)
+  )
+
+let read_once ~request ?rows reply f =
+  read_asking ?rows ~request reply (fun ~__context ~self ~read ~sent ->
+      let (_ : API.ref_PGPU list) = read () in
+      f ~__context ~self ~sent:!sent
+  )
+
+(* Planted fault: [new_rows_for] gives [`Record] for [`disabled] *)
+let a_read_of_a_card_whose_request_is_disabled_records_no_hand_made_partition ()
+    =
+  read_once ~request:`disabled partitions (fun ~__context ~self ~sent:_ ->
+      Alcotest.(check (list string))
+        "the GPU's rows" []
+        (profiles_of ~__context self)
+  )
+
+(* Planted fault: [new_rows_for] gives [`Record] for [`inherited] whatever the
+   card's rows, as the read did before it looked at the request *)
+let a_read_of_an_inherited_card_with_no_rows_records_no_hand_made_partition () =
+  read_once ~request:`inherited partitions (fun ~__context ~self ~sent:_ ->
+      Alcotest.(check (list string))
+        "the GPU's rows" []
+        (profiles_of ~__context self)
+  )
+
+(* Planted fault: [apply_manual] returns before its state updates when it is
+   asked to withhold, so that the existing row stays present *)
+let a_read_still_marks_the_existing_rows_of_a_card_whose_request_is_disabled ()
+    =
+  read_once ~request:`disabled ~rows:1 none_carved
+    (fun ~__context ~self ~sent:_ ->
+      Alcotest.(check (list string))
+        "the row's state" ["pending"]
+        (states_of ~__context self)
+  )
+
+(* Planted fault: [tell_not_recorded] sends at every read, without comparing
+   with what it told before *)
+let a_withheld_partition_is_told_once_in_a_message () =
+  read_asking ~request:`disabled partitions
+  @@ fun ~__context ~self ~read ~sent ->
+  let (_ : API.ref_PGPU list) = read () in
+  let (_ : API.ref_PGPU list) = read () in
+  let uuid = Db.PGPU.get_uuid ~__context ~self in
+  Alcotest.(check (list (pair string bool)))
+    "the messages sent, and whether each names the GPU's xe key"
+    [(fst Api_messages.gpu_partitions_not_recorded, true)]
+    (List.map
+       (fun (name, body) ->
+         ( name
+         , String.starts_with
+             ~prefix:
+               (Printf.sprintf
+                  "GPU %s holds partitions that no GPU partition records" uuid
+               )
+             body
+           && Astring.String.is_infix
+                ~affix:
+                  (Printf.sprintf
+                     "xe pgpu-param-set uuid=%s partition-mode-intent=enabled"
+                     uuid
+                  )
+                body
+         )
+       )
+       !sent
+    )
+
+(* Planted fault: [tell_not_recorded] forgets nothing when a read withholds
+   none, or when the request changes, so that a later withheld partition is not
+   told again *)
+let a_changed_request_tells_the_same_partition_again () =
+  read_asking ~request:`inherited partitions
+  @@ fun ~__context ~self ~read ~sent ->
+  let (_ : API.ref_PGPU list) = read () in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`disabled ;
+  let (_ : API.ref_PGPU list) = read () in
+  Alcotest.(check int) "the messages sent" 2 (List.length !sent)
+
+(* Planted fault: [tell_not_recorded] keeps what it told when a read withholds
+   nothing, so that a partition that is withheld again later is not told *)
+let a_partition_withheld_again_after_a_read_that_withheld_none_is_told_again ()
+    =
+  read_asking ~request:`disabled partitions
+  @@ fun ~__context:_ ~self:_ ~read ~sent ->
+  let (_ : API.ref_PGPU list) = read () in
+  let (_ : API.ref_PGPU list) = read ~answer:none_carved () in
+  let (_ : API.ref_PGPU list) = read () in
+  Alcotest.(check int) "the messages sent" 2 (List.length !sent)
+
+(* Planted fault: [record_probe] tells at an unreadable read too, which has no
+   partitions to show and so forgets what was told, so that the next good read
+   tells the same partition again *)
+let a_failed_read_does_not_make_the_same_partition_be_told_again () =
+  read_asking ~request:`disabled partitions
+  @@ fun ~__context:_ ~self:_ ~read ~sent ->
+  let unreadable =
+    with_probe ~reason:(Value (Known Mode_unknown)) (Known Unreadable)
+      partitions
+  in
+  let (_ : API.ref_PGPU list) = read () in
+  let (_ : API.ref_PGPU list) = read ~answer:unreadable () in
+  let (_ : API.ref_PGPU list) = read () in
+  Alcotest.(check int) "the messages sent" 1 (List.length !sent)
+
+(* Planted fault: [new_rows_for] gives [`Withhold] for [`enabled] *)
+let a_read_of_a_card_whose_request_is_enabled_records_its_hand_made_partitions
+    () =
+  read_once ~request:`enabled partitions (fun ~__context ~self ~sent ->
+      Alcotest.(check (pair (list string) int))
+        "the GPU's rows, and the messages sent" (["MIG 1g.24gb"], 0)
+        (profiles_of ~__context self, List.length sent)
+  )
+
+(* Planted fault: the read of an [`inherited] card with no rows is made again
+   after the request is set to [`enabled] with [`Withhold], so that the layout
+   is never recorded *)
+let enabled_on_a_hand_divided_card_keeps_its_partitions () =
+  read_asking ~request:`inherited partitions
+  @@ fun ~__context ~self ~read ~sent:_ ->
+  let (_ : API.ref_PGPU list) = read () in
+  let before = profiles_of ~__context self in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`enabled ;
+  let (_ : API.ref_PGPU list) = read () in
+  Alcotest.(check (pair (list string) (list string)))
+    "the rows before and after the request is set to enabled"
+    ([], ["MIG 1g.24gb"])
+    (before, profiles_of ~__context self)
+
+let recording_by_request =
+  Alcotest.
+    [
+      test_case
+        "a read of a card whose request is disabled records no hand-made \
+         partition"
+        `Quick
+        a_read_of_a_card_whose_request_is_disabled_records_no_hand_made_partition
+    ; test_case
+        "a read of an inherited card with no rows records no hand-made \
+         partition"
+        `Quick
+        a_read_of_an_inherited_card_with_no_rows_records_no_hand_made_partition
+    ; test_case
+        "a read still marks the existing rows of a card whose request is \
+         disabled"
+        `Quick
+        a_read_still_marks_the_existing_rows_of_a_card_whose_request_is_disabled
+    ; test_case "a withheld partition is told once in a message" `Quick
+        a_withheld_partition_is_told_once_in_a_message
+    ; test_case "a changed request tells the same partition again" `Quick
+        a_changed_request_tells_the_same_partition_again
+    ; test_case
+        "a partition withheld again after a read that withheld none is told \
+         again"
+        `Quick
+        a_partition_withheld_again_after_a_read_that_withheld_none_is_told_again
+    ; test_case "a failed read does not make the same partition be told again"
+        `Quick a_failed_read_does_not_make_the_same_partition_be_told_again
+    ; test_case
+        "a read of a card whose request is enabled records its hand-made \
+         partitions"
+        `Quick
+        a_read_of_a_card_whose_request_is_enabled_records_its_hand_made_partitions
+    ; test_case "enabled on a hand-divided card keeps its partitions" `Quick
+        enabled_on_a_hand_divided_card_keeps_its_partitions
+    ]
 
 let starting_up =
   Alcotest.
@@ -1005,6 +1214,31 @@ let reads_case_and_creatable name pages expected =
   |> Alcotest.(check (pair reading creatable_view))
        "case, partition mode and creatable vGPU types" expected
 
+(* Fault: the mode view reads the catalogue's member, so a catalogue that
+   cannot be decoded makes the mode unreadable. A page whose [profiles]
+   member is not a list costs only the catalogue *)
+let a_faulty_profiles_costs_only_the_catalogue_not_the_mode_read () =
+  let page =
+    edit_members
+      (fun members ->
+        match List.assoc_opt "data" members with
+        | Some data ->
+            ("data", replaced ["geometry"; "profiles"] (Rpc.Int 1L) data)
+            :: List.remove_assoc "data" members
+        | None ->
+            Alcotest.fail "a page without its data"
+      )
+      partitions
+  in
+  let reply = decoded [page] in
+  Alcotest.(check bool)
+    "the catalogue is not read" true
+    (Option.is_none (ask Catalogue reply)) ;
+  Alcotest.check reading "the mode is still read" partitioned
+    (let probe = ask Mode reply in
+     (probe, Partition_mode.(to_api (of_observations (axes probe))))
+    )
+
 let a_decoded_reply_records_its_request () =
   let {bdf; page_size; sections; _} = (decoded [written partitions]).request in
   (bdf, page_size, (sections : Wire.Section_token.t list :> string list))
@@ -1077,6 +1311,9 @@ let answering =
          (List.map (holding [not_an_entry]) (pages ~count:4 [1; 2; 3; 4]))
       )
       partitioned
+  ; Alcotest.test_case
+      "a faulty profiles costs only the catalogue, not the mode read" `Quick
+      a_faulty_profiles_costs_only_the_catalogue_not_the_mode_read
   ; Alcotest.test_case "a decoded reply records the request it was decoded with"
       `Quick a_decoded_reply_records_its_request
   ; (* A run that asked, from a helper that does not write the section *)
@@ -2087,7 +2324,14 @@ let running =
   ]
 
 let test =
-  starting_up @ decoding @ asking @ answering @ observing @ writing @ running
+  starting_up
+  @ recording_by_request
+  @ decoding
+  @ asking
+  @ answering
+  @ observing
+  @ writing
+  @ running
 
 (* [scope] is the write scope for [f] only *)
 let with_write_scope scope f =
