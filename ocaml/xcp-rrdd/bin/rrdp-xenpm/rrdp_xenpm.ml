@@ -112,11 +112,19 @@ let list_package (l : 'a list) (n : int) : 'a list list =
 
 let nr_cpu = ref 0
 
+(* Number of states last found for each kind of state, to log it only when it
+   changes *)
+let last_states_count : (cpu_state, int) Hashtbl.t = Hashtbl.create 2
+
 let generate_state_dss state_kind =
   let states = get_states state_kind in
-  let states_by_cpu = List.length states / !nr_cpu in
-  D.debug "Found %d states; with %d CPUs this means %d states per CPU"
-    (List.length states) !nr_cpu states_by_cpu ;
+  let states_count = List.length states in
+  let states_by_cpu = states_count / !nr_cpu in
+  if Hashtbl.find_opt last_states_count state_kind <> Some states_count then (
+    Hashtbl.replace last_states_count state_kind states_count ;
+    D.debug "Found %d states; with %d CPUs this means %d states per CPU"
+      states_count !nr_cpu states_by_cpu
+  ) ;
   try
     list_package states states_by_cpu
     |> List.mapi (fun cpu_id times ->
