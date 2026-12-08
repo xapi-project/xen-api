@@ -1191,11 +1191,23 @@ functor
           (s_of_vdi vdi) url (s_of_sr dest) ;
         Impl.DATA.copy2 context ~dbg ~sr ~vdi ~vm ~url ~dest
 
-      let mirror _context ~dbg:_ ~sr:_ ~vdi:_ ~image_format:_ ~vm:_ ~dest:_ =
-        Storage_interface.unimplemented __FUNCTION__
+      let mirror context ~dbg ~sr ~vdi ~image_format ~vm ~dest =
+        info "DATA.mirror dbg:%s sr:%s vdi:%s vm:%s dest:%s" dbg (s_of_sr sr)
+          (s_of_vdi vdi) (s_of_vm vm) dest ;
+        Impl.DATA.mirror context ~dbg ~sr ~vdi ~image_format ~vm ~dest
 
-      let stat _context ~dbg:_ ~sr:_ ~vdi:_ ~vm:_ ~key:_ =
-        Storage_interface.unimplemented __FUNCTION__
+      let stat context ~dbg ~sr ~vdi ~vm ~key =
+        Impl.DATA.stat context ~dbg ~sr ~vdi ~vm ~key
+
+      let mirror_supported context ~dbg ~sr ~vdi =
+        debug "DATA.mirror_supported dbg:%s sr:%s vdi:%s" dbg (s_of_sr sr)
+          (s_of_vdi vdi) ;
+        Impl.DATA.mirror_supported context ~dbg ~sr ~vdi
+
+      let cancel context ~dbg ~sr ~vdi ~vm ~key =
+        info "DATA.cancel dbg:%s sr:%s vdi:%s vm:%s" dbg (s_of_sr sr)
+          (s_of_vdi vdi) (s_of_vm vm) ;
+        Impl.DATA.cancel context ~dbg ~sr ~vdi ~vm ~key
 
       (* tapdisk supports three kind of nbd servers, the old style nbdserver,
          the new style nbd server and a real nbd server. The old and new style nbd servers

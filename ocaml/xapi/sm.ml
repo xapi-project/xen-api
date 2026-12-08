@@ -402,6 +402,82 @@ let vdi_list_changed_blocks ~dbg dconf driver sr ~vdi_from ~vdi_to =
   in
   Sm_exec.parse_string (Sm_exec.exec_xmlrpc ~dbg (driver_filename driver) call)
 
+(* The vdi_mirror* and vdi_import_activate calls exist only on SRs that
+   declare VDI_MIRROR_NBD, and callers must check the capability first. Such
+   an SM mirrors the VDIs it serves itself, over NBD:
+   - vdi_mirror_supported -> bool: whether the SM mirrors the VDI itself. The
+     answer is the same for every VDI in a snapshot tree, and does not change
+     while the same backend serves the VDI.
+   - vdi_mirror remote_nbd_uri -> string: starts mirroring the VDI to the NBD
+     export and returns an operation id.
+   - vdi_mirror_stat operation -> {failed: bool; complete: bool;
+     progress: double}: a negative or missing progress is unknown. It still
+     answers, with the final result, after the VDI is deactivated.
+   - vdi_mirror_cancel operation -> nil: returns once the job no longer writes
+     to the destination. An unknown or finished operation is not an error.
+   - vdi_import_activate -> string: the path of a socket that accepts the fd
+     of an incoming mirror connection, for an activated VDI that no tapdisk
+     serves.
+   They act on the local host: none of them is redirected to the SR master. *)
+let vdi_mirror_supported ~dbg dconf driver sr vdi =
+  with_dbg ~dbg ~name:"vdi_mirror_supported" @@ fun di ->
+  let dbg = Debug_info.to_string di in
+  debug "vdi_mirror_supported" driver
+    (sprintf "sr=%s vdi=%s" (Ref.string_of sr) (Ref.string_of vdi)) ;
+  let call =
+    Sm_exec.make_call ~sr_ref:sr ~vdi_ref:vdi dconf "vdi_mirror_supported" []
+  in
+  Sm_exec.parse_bool (Sm_exec.exec_xmlrpc ~dbg (driver_filename driver) call)
+
+let vdi_mirror ~dbg dconf driver sr vdi ~remote =
+  with_dbg ~dbg ~name:"vdi_mirror" @@ fun di ->
+  let dbg = Debug_info.to_string di in
+  debug "vdi_mirror" driver
+    (sprintf "sr=%s vdi=%s remote=%s" (Ref.string_of sr) (Ref.string_of vdi)
+       remote
+    ) ;
+  let call =
+    Sm_exec.make_call ~sr_ref:sr ~vdi_ref:vdi dconf "vdi_mirror" [remote]
+  in
+  Sm_exec.parse_string (Sm_exec.exec_xmlrpc ~dbg (driver_filename driver) call)
+
+let vdi_mirror_stat ~dbg dconf driver sr vdi ~operation =
+  with_dbg ~dbg ~name:"vdi_mirror_stat" @@ fun di ->
+  let dbg = Debug_info.to_string di in
+  debug "vdi_mirror_stat" driver
+    (sprintf "sr=%s vdi=%s operation=%s" (Ref.string_of sr) (Ref.string_of vdi)
+       operation
+    ) ;
+  let call =
+    Sm_exec.make_call ~sr_ref:sr ~vdi_ref:vdi dconf "vdi_mirror_stat"
+      [operation]
+  in
+  Sm_exec.parse_mirror_status
+    (Sm_exec.exec_xmlrpc ~dbg (driver_filename driver) call)
+
+let vdi_mirror_cancel ~dbg dconf driver sr vdi ~operation =
+  with_dbg ~dbg ~name:"vdi_mirror_cancel" @@ fun di ->
+  let dbg = Debug_info.to_string di in
+  debug "vdi_mirror_cancel" driver
+    (sprintf "sr=%s vdi=%s operation=%s" (Ref.string_of sr) (Ref.string_of vdi)
+       operation
+    ) ;
+  let call =
+    Sm_exec.make_call ~sr_ref:sr ~vdi_ref:vdi dconf "vdi_mirror_cancel"
+      [operation]
+  in
+  Sm_exec.parse_unit (Sm_exec.exec_xmlrpc ~dbg (driver_filename driver) call)
+
+let vdi_import_activate ~dbg dconf driver sr vdi =
+  with_dbg ~dbg ~name:"vdi_import_activate" @@ fun di ->
+  let dbg = Debug_info.to_string di in
+  debug "vdi_import_activate" driver
+    (sprintf "sr=%s vdi=%s" (Ref.string_of sr) (Ref.string_of vdi)) ;
+  let call =
+    Sm_exec.make_call ~sr_ref:sr ~vdi_ref:vdi dconf "vdi_import_activate" []
+  in
+  Sm_exec.parse_string (Sm_exec.exec_xmlrpc ~dbg (driver_filename driver) call)
+
 let session_has_internal_sr_access ~__context ~sr =
   let session_id = Context.get_session_id __context in
   (* XXX: need to move this somewhere else eventually *)

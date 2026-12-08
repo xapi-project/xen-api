@@ -43,6 +43,7 @@ let () =
      ; ("Test_network_event_loop", Test_network_event_loop.test)
      ; ("Test_vgpu_type", Test_vgpu_type.test)
      ; ("Test_storage_migrate_state", Test_storage_migrate_state.test)
+     ; ("Test_storage_smapiv1", Test_storage_smapiv1.test)
      ; ("Test_bios_strings", Test_bios_strings.test)
      ; ("Test_certificates", Test_certificates.test)
      ; ("Test_caller_limit", Test_caller_limit.test)

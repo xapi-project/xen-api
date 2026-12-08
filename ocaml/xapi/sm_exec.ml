@@ -493,6 +493,38 @@ let parse_string (xml : Xml.xml) = XMLRPC.From.string xml
 
 let parse_unit (xml : Xml.xml) = XMLRPC.From.nil xml
 
+let parse_bool (xml : Xml.xml) =
+  rethrow_parse_failures (Xml.to_string_fmt xml) (fun () ->
+      XMLRPC.From.boolean xml
+  )
+
+(* A negative, nil or missing progress means unknown. Accepts a double or an
+   int. *)
+let parse_mirror_status (xml : Xml.xml) =
+  rethrow_parse_failures (Xml.to_string_fmt xml) (fun () ->
+      let info = XMLRPC.From.structure xml in
+      let failed = XMLRPC.From.boolean (safe_assoc "failed" info) in
+      let complete = XMLRPC.From.boolean (safe_assoc "complete" info) in
+      let progress =
+        Option.bind (List.assoc_opt "progress" info) (fun p ->
+            match XMLRPC.From.nil p with
+            | () ->
+                None
+            | exception XMLRPC.RunTimeTypeError _ ->
+                let p =
+                  try XMLRPC.From.double p
+                  with XMLRPC.RunTimeTypeError _ ->
+                    Int32.to_float (XMLRPC.From.int p)
+                in
+                if p >= 0. then
+                  Some p
+                else
+                  None
+        )
+      in
+      Storage_interface.Mirror.{failed; complete; progress}
+  )
+
 let parse_attach_result (xml : Xml.xml) =
   rethrow_parse_failures (Xml.to_string_fmt xml) (fun () ->
       let info = XMLRPC.From.structure xml in
