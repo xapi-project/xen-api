@@ -39,15 +39,23 @@ type side = {
   ; partition: API.ref_GPU_partition
 }
 
+(* The GPU-instance profile of every partition below and of the type that
+   takes a share of one: a partition is booked only for a type it serves *)
+let side_profile_id = 47L
+
 let make_side ~__context () =
   let host = Test_common.make_host ~__context () in
   let pgpu = Test_common.make_pgpu ~__context ~host () in
-  let partition = Test_common.make_gpu_partition ~__context ~pGPU:pgpu () in
+  let partition =
+    Test_common.make_gpu_partition ~__context ~pGPU:pgpu
+      ~profile_id:side_profile_id ()
+  in
   {host; pgpu; partition}
 
 (* A type that takes a share of a partition, and one that takes none. *)
 let partition_type ~__context =
-  Test_common.make_vgpu_type ~__context ~partition_slices:1L ()
+  Test_common.make_vgpu_type ~__context ~partition_slices:1L
+    ~partition_profile_id:side_profile_id ()
 
 let time_sliced_type ~__context = Test_common.make_vgpu_type ~__context ()
 
@@ -172,6 +180,74 @@ let test_unbindable_pick_refuses () =
     P.No_free_partition r ;
   check_holds ~__context "the source is still held" a self ;
   check_free ~__context "the stray pick is not held" elsewhere
+
+(* A pick that is not a present row serving the VGPU's type is no placement:
+   it is refused as No_free_partition, never raised, and nothing is written.
+   Fault: the check is left out (the partition is booked), or the pending
+   row's refusal from the presence check escapes as an exception *)
+let test_a_pick_that_cannot_be_booked_refuses () =
+  let refuses msg spoil =
+    let __context = Test_common.make_test_database () in
+    let a, b, self = make_pool ~__context in
+    spoil ~__context b.partition ;
+    let r =
+      try reserve ~__context ~self ~dest:b (picks b.partition)
+      with e -> Alcotest.failf "%s: raised %s" msg (Printexc.to_string e)
+    in
+    Alcotest.check reservation_t msg P.No_free_partition r ;
+    Alcotest.(check (ref_t ()))
+      (msg ^ ": nothing is scheduled")
+      Ref.null
+      (snd (refs_of ~__context ~self)) ;
+    check_holds ~__context (msg ^ ": the source is still held") a self
+  in
+  refuses "a pending partition" (fun ~__context self ->
+      Db.GPU_partition.set_state ~__context ~self ~value:`pending
+  ) ;
+  refuses "a partition being destroyed" (fun ~__context self ->
+      Db.GPU_partition.set_state ~__context ~self ~value:`destroying
+  ) ;
+  refuses "a partition of another profile" (fun ~__context self ->
+      Db.GPU_partition.set_profile_id ~__context ~self ~value:35L
+  ) ;
+  refuses "a partition whose profile is not known" (fun ~__context self ->
+      Db.GPU_partition.set_profile_id ~__context ~self ~value:(-1L)
+  ) ;
+  refuses "a partition that is gone" (fun ~__context self ->
+      Db.GPU_partition.destroy ~__context ~self
+  ) ;
+  (* and a type whose profile is not known is served by no partition *)
+  let __context = Test_common.make_test_database () in
+  let _, b, self = make_pool ~__context in
+  Db.VGPU_type.set_partition_profile_id ~__context
+    ~self:(Db.VGPU.get_type ~__context ~self)
+    ~value:(-1L) ;
+  Alcotest.check reservation_t "a type whose profile is not known"
+    P.No_free_partition
+    (reserve ~__context ~self ~dest:b (picks b.partition))
+
+(* Confirm records where the VM already runs. A read may have marked the
+   reserved partition pending since it was booked; Confirm must still promote
+   it, not raise after the card-level references are written. Fault: the
+   presence check applies to Confirm, which then raises with resident_on on
+   the destination card and the partition references unchanged *)
+let test_confirm_promotes_a_partition_marked_pending () =
+  let __context = Test_common.make_test_database () in
+  let a, b, self = make_pool ~__context in
+  Alcotest.check reservation_t "the destination is reserved"
+    (P.Reserved b.partition)
+    (reserve ~__context ~self ~dest:b (picks b.partition)) ;
+  Db.GPU_partition.set_state ~__context ~self:b.partition ~value:`pending ;
+  ( try P.confirm_nolock ~__context ~self ~pgpu:b.pgpu
+    with e -> Alcotest.failf "Confirm raised %s" (Printexc.to_string e)
+  ) ;
+  Alcotest.(check (pair (ref_t ()) (ref_t ())))
+    "resident on the destination partition, nothing scheduled"
+    (b.partition, Ref.null) (refs_of ~__context ~self) ;
+  Alcotest.(check (ref_t ()))
+    "and on the destination card" b.pgpu
+    (Db.VGPU.get_resident_on ~__context ~self) ;
+  check_free ~__context "the source is released" a
 
 (* -- no placement policy: today's behaviour ------------------------------- *)
 
@@ -307,8 +383,12 @@ let test_dropped_pick_is_not_reserved_by_coincidence () =
 module Through_vgpuops = struct
   module T = Test_common
 
-  (* A destination card with one free SR-IOV function. mxgpu reserves a
-     function without an RPC. *)
+  (* The profile id of the destination's partition and of the type *)
+  let profile_id = 47L
+
+  (* A divided destination card with one free partition and one free SR-IOV
+     function, so that admission gives it room. mxgpu reserves a function
+     without an RPC. *)
   let make_dest ~__context ~vgpu_type ~group =
     let host = T.make_host ~__context ~name_label:"dest" () in
     let pf = T.make_pci ~__context ~host ~pci_id:"0000:0b:00.0" () in
@@ -320,9 +400,9 @@ module Through_vgpuops = struct
       T.make_pgpu ~__context ~host ~pCI:pf ~gPU_group:group ~size:8L
         ~supported_VGPU_types:[vgpu_type] ~enabled_VGPU_types:[vgpu_type]
         ~supported_VGPU_max_capacities:[(vgpu_type, 8L)]
-        ()
+        ~partition_mode:`enabled ()
     in
-    let partition = T.make_gpu_partition ~__context ~pGPU:pgpu () in
+    let partition = T.make_gpu_partition ~__context ~pGPU:pgpu ~profile_id () in
     (host, partition)
 
   let setup ~partition_slices =
@@ -330,7 +410,8 @@ module Through_vgpuops = struct
     let group = T.make_gpu_group ~__context () in
     let vgpu_type =
       T.make_vgpu_type ~__context ~implementation:`mxgpu ~size:1L
-        ~partition_slices ()
+        ~partition_slices ~partition_max_vgpus:1L
+        ~partition_profile_id:profile_id ()
     in
     let host, partition = make_dest ~__context ~vgpu_type ~group in
     let source_partition = T.make_gpu_partition ~__context () in
@@ -539,9 +620,13 @@ module After_the_move = struct
       "the migration's error, not the settle's" true
       (raised = Some Migration_failed)
 
-  (* With no placement policy no partition is reserved, so nothing is
-     settled, whatever fails. *)
-  let test_unplaced_is_not_settled () =
+  (* A vGPU reserved on the card with no partition (a whole-GPU vGPU, or one
+     placed with no policy) is settled on the card too. Fault: only a
+     partition reservation is settled, so the destination's Confirm, dropped
+     when the master's cleanup clears the reservation first, is the only one,
+     and the vGPU stays recorded on the source card while it runs on the
+     destination *)
+  let test_unplaced_is_settled_on_its_card () =
     let __context = Test_common.make_test_database () in
     let _, b, _ = make_pool ~__context in
     let vm = Test_common.make_vm ~__context () in
@@ -553,7 +638,13 @@ module After_the_move = struct
         (fun ~mark_moved -> mark_moved () ; raise Migration_failed
       )
     in
-    Alcotest.(check int) "no reservation, no settle" 0 !calls
+    Alcotest.(check int) "settled once" 1 !calls ;
+    clear ~__context ~self ;
+    Alcotest.(check (pair (ref_t ()) (ref_t ())))
+      "resident on the destination card, on no partition" (b.pgpu, Ref.null)
+      ( Db.VGPU.get_resident_on ~__context ~self
+      , Db.VGPU.get_resident_on_partition ~__context ~self
+      )
 end
 
 let test =
@@ -582,9 +673,9 @@ let test =
     , `Quick
     , After_the_move.test_settle_failure_keeps_the_original_error
     )
-  ; ( "after the move: with no policy nothing is settled"
+  ; ( "after the move: a vGPU with no partition is settled on its card"
     , `Quick
-    , After_the_move.test_unplaced_is_not_settled
+    , After_the_move.test_unplaced_is_settled_on_its_card
     )
   ; ( "a VGPU whose type needs no partition is neither refused nor asked about"
     , `Quick
@@ -609,6 +700,14 @@ let test =
   ; ( "CONTROL: the bare reservation takes no lock"
     , `Quick
     , Through_vgpuops.test_bare_reservation_takes_no_lock
+    )
+  ; ( "a pick that cannot be booked refuses, never raises"
+    , `Quick
+    , test_a_pick_that_cannot_be_booked_refuses
+    )
+  ; ( "Confirm promotes a reserved partition a read marked pending"
+    , `Quick
+    , test_confirm_promotes_a_partition_marked_pending
     )
   ; ( "a successful move: destination first, source released after"
     , `Quick

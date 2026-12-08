@@ -57,6 +57,10 @@ let set_binding ~__context ~self binding ~value =
   | Scheduled ->
       Db.VGPU.set_scheduled_to_be_resident_on_partition ~__context ~self ~value
 
+let holds_partition ~__context ~self =
+  get_binding ~__context ~self Scheduled <> Ref.null
+  || get_binding ~__context ~self Resident <> Ref.null
+
 (* The card-level reference a partition reference has to agree with. *)
 let card_of_binding ~__context ~self = function
   | Resident ->
@@ -963,7 +967,12 @@ let admit ~__context ~self transition partition =
           (Ref.string_of partition) ;
         None
     | Some ({card; _} as location) -> (
-        assert_partition_present ~__context ~card partition ;
+        (* A new booking needs a partition the GPU shows. A confirmation
+           records where the VM already runs: its partition was checked when
+           it was booked, and refusing to record it would leave the card-level
+           reference written and the partition one not *)
+        if List.mem_assoc Scheduled (bindings_set eff) then
+          assert_partition_present ~__context ~card partition ;
         let off_card =
           List.filter
             (fun (binding, _) ->
@@ -1047,54 +1056,99 @@ let instance_id_of_row ~__context ~partition =
   | `manual | `xapi_managed | `delegated ->
       Db.GPU_partition.get_vendor_slot_id ~__context ~self:partition
 
-(* The arguments that a start hands to xenopsd for a VGPU: its own [extra_args]
-   and, when it is booked on a partition, that partition's GPU-instance id.
-   The id is never stored in the VGPU: it follows the partition, which can be
-   another one at the next start. An id that an administrator put in
-   [extra_args] is refused, because it would name an instance that the
-   booking did not choose *)
-let start_extra_args ~__context ~scheduled ~extra_args =
-  if Ref.compare scheduled Ref.null |> Int.equal 0 then
-    extra_args
+let split_args extra_args =
+  String.split_on_char ',' extra_args
+  |> List.map String.trim
+  |> List.filter (fun arg -> not (String.equal arg ""))
+
+let with_instance_id instance_id extra_args =
+  let args =
+    split_args extra_args
+    |> List.filter (fun arg -> not (is_instance_id_argument arg))
+  in
+  match instance_id with
+  | None ->
+      String.concat "," args
+  | Some id ->
+      String.concat "," (args @ [Printf.sprintf "%s=%Ld" instance_id_key id])
+
+let without_instance_id extra_args = with_instance_id None extra_args
+
+(* The partition whose GPU-instance id is pinned, and whether it is booked:
+   the one the VGPU is booked on for a start or a move, else the one it runs
+   on. Only a booking is checked: the start must not pin an instance the GPU
+   does not show, while a running VM's config is refreshed after every event
+   on the VM and must not fail *)
+let pinned_partition ~__context ~scheduled ~resident =
+  let is_null r = Ref.compare r Ref.null |> Int.equal 0 in
+  if not (is_null scheduled) then (
+    assert_partition_present ~__context
+      ~card:(Db.GPU_partition.get_PGPU ~__context ~self:scheduled)
+      scheduled ;
+    Some (`Booked scheduled)
+  ) else if (not (is_null resident)) && Db.is_valid_ref __context resident then
+    Some (`Running resident)
   else
-    let () =
-      assert_partition_present ~__context
-        ~card:(Db.GPU_partition.get_PGPU ~__context ~self:scheduled)
-        scheduled
-    in
-    let args =
-      String.split_on_char ',' extra_args
-      |> List.map String.trim
-      |> List.filter (fun arg -> not (String.equal arg ""))
-    in
-    match List.find_opt is_instance_id_argument args with
-    | Some arg ->
-        let value =
-          match String.index_opt arg '=' with
-          | Some i ->
-              String.sub arg (i + 1) (String.length arg - i - 1)
-          | None ->
-              ""
-        in
-        warn
-          "%s: the extra_args hold %s, which only the partition's booking may \
-           set"
-          __FUNCTION__ instance_id_key ;
-        raise
-          Api_errors.(
-            Server_error
-              ( value_not_supported
-              , [
-                  instance_id_key
-                ; value
-                ; "the GPU instance is chosen by the partition that the VGPU \
-                   is booked on"
-                ]
-              )
-          )
-    | None ->
-        let id = instance_id_of_row ~__context ~partition:scheduled in
+    None
+
+let value_of_argument arg =
+  match String.index_opt arg '=' with
+  | Some i ->
+      String.sub arg (i + 1) (String.length arg - i - 1)
+  | None ->
+      ""
+
+(* The arguments that xenopsd is given for a VGPU: its own [extra_args] and,
+   when it is booked on or runs on a partition, that partition's GPU-instance
+   id. The id is never stored in the VGPU: it follows the partition, which can
+   be another one at the next start. An id that an administrator put in
+   [extra_args] would name an instance that the booking did not choose: a
+   booking refuses it, and a running VM's refresh, which must not fail,
+   replaces it with the instance the VGPU runs on *)
+let start_extra_args ~__context ~scheduled ~resident ~extra_args =
+  match pinned_partition ~__context ~scheduled ~resident with
+  | None ->
+      extra_args
+  | Some pinned -> (
+      let args = split_args extra_args in
+      let pin partition args =
+        let id = instance_id_of_row ~__context ~partition in
         String.concat "," (args @ [Printf.sprintf "%s=%Ld" instance_id_key id])
+      in
+      match (List.find_opt is_instance_id_argument args, pinned) with
+      | None, (`Booked partition | `Running partition) ->
+          pin partition args
+      | Some arg, `Running partition ->
+          warn
+            "%s: the extra_args hold %s=%s, which only the partition's booking \
+             may set; the instance the VGPU runs on is kept"
+            __FUNCTION__ instance_id_key (value_of_argument arg) ;
+          pin partition
+            (List.filter (fun arg -> not (is_instance_id_argument arg)) args)
+      | Some arg, `Booked _ ->
+          warn
+            "%s: the extra_args hold %s, which only the partition's booking \
+             may set"
+            __FUNCTION__ instance_id_key ;
+          raise
+            Api_errors.(
+              Server_error
+                ( value_not_supported
+                , [
+                    instance_id_key
+                  ; value_of_argument arg
+                  ; "the GPU instance is chosen by the partition that the VGPU \
+                     is booked on"
+                  ]
+                )
+            )
+    )
+
+let start_extra_args_of_record ~__context (vgpu : Db_actions.vGPU_t) =
+  start_extra_args ~__context
+    ~scheduled:vgpu.Db_actions.vGPU_scheduled_to_be_resident_on_partition
+    ~resident:vgpu.Db_actions.vGPU_resident_on_partition
+    ~extra_args:vgpu.Db_actions.vGPU_extra_args
 
 (* The host's GPU partitioning evaluation is in Xapi_host, which depends on the
    modules that free partitions, so it registers its wake-up here when it
@@ -1185,6 +1239,33 @@ let needs_partition ~__context ~self =
     Db.VGPU_type.get_partition_slices ~__context ~self:vgpu_type > 0L
   with Db_exn.DBCache_NotFound _ -> false
 
+(* A pick is booked only on a partition that is still a present row serving
+   the VGPU's type: both name the same known GPU-instance profile, so the
+   GPU-instance id a start pins never names an instance of another profile.
+   Anything else is logged and is no placement, never an exception *)
+let bookable ~__context ~self partition =
+  let refuse why =
+    warn "%s: VGPU %s: partition %s is not booked: %s" __FUNCTION__
+      (Ref.string_of self) (Ref.string_of partition) why ;
+    false
+  in
+  match Db.GPU_partition.get_record_internal ~__context ~self:partition with
+  | exception Db_exn.DBCache_NotFound _ ->
+      refuse "it no longer exists"
+  | {gPU_partition_state= `pending | `destroying; _} ->
+      refuse "the GPU does not show it, or it is being destroyed"
+  | {gPU_partition_state= `present; _} as row ->
+      let type_profile_id =
+        Db.VGPU_type.get_partition_profile_id ~__context
+          ~self:(Db.VGPU.get_type ~__context ~self)
+      in
+      Xapi_gpu_partition_occupancy.serves ~type_profile_id row
+      || refuse
+           (Printf.sprintf
+              "its profile id %Ld does not serve the type's profile id %Ld"
+              row.gPU_partition_profile_id type_profile_id
+           )
+
 let reserve_nolock ~__context ~self placement =
   match placement with
   | Unplaced ->
@@ -1197,6 +1278,8 @@ let reserve_nolock ~__context ~self placement =
     match choose ~__context ~self with
     | None ->
         No_free_partition
+    | Some partition when not (bookable ~__context ~self partition) ->
+        No_free_partition
     | Some partition ->
         let choose ~__context:_ ~self:_ = Some partition in
         (* The pick is dropped when it is not on the card reserved at the card
@@ -1207,10 +1290,22 @@ let reserve_nolock ~__context ~self placement =
           No_free_partition
   )
 
+(* The caller read [pgpu] as the VGPU's scheduled PGPU before it called. A
+   start that failed meanwhile has cleared that reservation, and a confirm
+   arriving after the clearing must not record a halted VM as running on the
+   card, nor on a partition *)
 let confirm_nolock ~__context ~self ~pgpu =
-  Db.VGPU.set_resident_on ~__context ~self ~value:pgpu ;
-  Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self ~value:Ref.null ;
-  apply_nolock ~__context ~self ~choose:choose_reserved Lifecycle.Confirm
+  let scheduled = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
+  if pgpu <> Ref.null && scheduled = pgpu then (
+    Db.VGPU.set_resident_on ~__context ~self ~value:pgpu ;
+    Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self ~value:Ref.null ;
+    apply_nolock ~__context ~self ~choose:choose_reserved Lifecycle.Confirm
+  ) else
+    info
+      "%s: VGPU %s is scheduled to PGPU %s, not %s: its reservation was \
+       cleared or moved, so nothing is confirmed"
+      __FUNCTION__ (Ref.string_of self) (Ref.string_of scheduled)
+      (Ref.string_of pgpu)
 
 (* -- a move that fails after the domain has moved --------------------------
 
@@ -1221,7 +1316,13 @@ let confirm_nolock ~__context ~self ~pgpu =
    domain moved, so before it reports the failure it confirms the reservation
    through the master. That call completes before the master's cleanup can
    start, and Confirm run twice is harmless: the second finds nothing
-   scheduled. *)
+   scheduled.
+
+   A vGPU reserved on a card with no partition is settled the same way.
+   Confirm writes only while the vGPU is still scheduled to the card, so the
+   destination's own Confirm, if it read the reservation before the master's
+   cleanup cleared it, writes nothing, and the vGPU would stay recorded on
+   the source card while it runs on the destination. *)
 
 type settle =
   __context:Context.t -> self:API.ref_VGPU -> pgpu:API.ref_PGPU -> unit
@@ -1238,12 +1339,17 @@ let settle_moved_bookings ~settle ~__context ~vm =
   |> List.iter (fun self ->
       let partition = get_binding ~__context ~self Scheduled in
       let pgpu = Db.VGPU.get_scheduled_to_be_resident_on ~__context ~self in
-      if partition <> Ref.null && pgpu <> Ref.null then (
+      if pgpu <> Ref.null then (
         info
           "%s: VM %s moved before its migration failed: confirming VGPU %s on \
-           PGPU %s, partition %s"
+           PGPU %s%s"
           __FUNCTION__ (Ref.string_of vm) (Ref.string_of self)
-          (Ref.string_of pgpu) (Ref.string_of partition) ;
+          (Ref.string_of pgpu)
+          ( if partition = Ref.null then
+              ", with no partition"
+            else
+              ", partition " ^ Ref.string_of partition
+          ) ;
         try settle ~__context ~self ~pgpu
         with e ->
           warn "%s: VGPU %s of VM %s not confirmed on PGPU %s: %s" __FUNCTION__

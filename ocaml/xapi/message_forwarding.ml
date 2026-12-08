@@ -1534,18 +1534,38 @@ functor
                 ~value:Ref.null
         )
 
-      let clear_reservations ~__context ~vm =
+      (* [failed]: the start, resume or migration that reserved has failed.
+         A VM such a call leaves halted holds no vGPU at all: a start that
+         failed after a vGPU's function was plugged has had the vGPU
+         confirmed on its PGPU and partition, and a VM whose power state never
+         changed is not reset, so that is released here too. Only on failure:
+         after a successful start the power state may not read running yet.
+         The VM's own reservation is cleared last, so that the refresh of its
+         metadata that the change sets off reads the vGPUs' partitions
+         cleared. *)
+      let clear_reservations ~failed ~__context ~vm =
         debug "%s VM=%s" __FUNCTION__ (Ref.string_of vm) ;
-        (* host *)
-        Db.VM.set_scheduled_to_be_resident_on ~__context ~self:vm
-          ~value:Ref.null ;
         (* vgpu *)
+        let release =
+          failed
+          &&
+          match Db.VM.get_power_state ~__context ~self:vm with
+          | `Halted ->
+              true
+          | `Paused | `Running | `Suspended ->
+              false
+        in
         Db.VM.get_VGPUs ~__context ~self:vm
         |> List.iter (fun vgpu ->
             Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self:vgpu
               ~value:Ref.null ;
             Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu
-              Gpu.Gpu_partition_lifecycle.Abort
+              Gpu.Gpu_partition_lifecycle.Abort ;
+            if release then (
+              Db.VGPU.set_resident_on ~__context ~self:vgpu ~value:Ref.null ;
+              Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu
+                Gpu.Gpu_partition_lifecycle.Release_halted
+            )
         ) ;
         (* pcis *)
         Db.PCI.get_refs_where ~__context
@@ -1560,7 +1580,10 @@ functor
                 ~value:Ref.null
           | _ ->
               ()
-          )
+          ) ;
+        (* host *)
+        Db.VM.set_scheduled_to_be_resident_on ~__context ~self:vm
+          ~value:Ref.null
 
       (* Notes on memory checking/reservation logic:
          When computing the hosts free memory we consider all VMs resident_on (ie running
@@ -1572,12 +1595,17 @@ functor
          set 'scheduled_to_be_resident_on' which prevents concurrent competing attempts to
          use the same resources from succeeding. *)
 
-      (* Where a migrating VM's destination partitions come from. There is no
-         placement policy yet, so a move binds none and goes ahead exactly as
-         it does without partitions. The policy plugs in here, as
-         [Placed_by chooser]; only then can a move be refused for want of a
-         free partition. *)
-      let migration_placement = Xapi_gpu_partition.Unplaced
+      (* Where the partitions of a VM's vGPUs come from when the VM starts,
+         resumes or arrives from another pool: the placement policy books
+         one on the PGPU each vGPU is reserved on, and a vGPU that needs one
+         and gets none is refused with VM_REQUIRES_VGPU before the VM runs *)
+      let start_placement = Xapi_gpu_partition_placement.placement
+
+      (* Where a migrating VM's destination partitions come from: the same
+         policy. The source partition stays held until the VM runs on the
+         destination, so a move within one PGPU needs a second partition.
+         Not for VDI.pool_migrate, which moves no VM. *)
+      let migration_placement = Xapi_gpu_partition_placement.placement
 
       (* Reserves the resources for a VM by setting it as 'scheduled_to_be_resident_on' a host *)
       let allocate_vm_to_host ?placement ~__context ~vm ~host ~snapshot ?host_op
@@ -1609,7 +1637,8 @@ functor
              are cleared. *)
           Vgpuops.restore_saved_pcis ~__context ~vm saved_pcis ;
           clear_vif_reservations ~__context ~vm ;
-          clear_reservations ~__context ~vm ;
+          (* Nothing has run: this is the reservation's own failure *)
+          clear_reservations ~failed:false ~__context ~vm ;
           raise e
 
       (* For start/start_on/resume/resume_on/migrate *)
@@ -1648,8 +1677,8 @@ functor
 
       (* Used by VM.start and VM.resume to choose a host with enough resource and to
          'allocate_vm_to_host' (ie set the 'scheduled_to_be_resident_on' field) *)
-      let forward_to_suitable_host ~local_fn ~__context ~vm ~snapshot ~remote_fn
-          ?host_op () =
+      let forward_to_suitable_host ?(placement = start_placement) ~local_fn
+          ~__context ~vm ~snapshot ~remote_fn ?host_op () =
         let suitable_host =
           Helpers.with_global_lock (fun () ->
               let host =
@@ -1664,15 +1693,22 @@ functor
                 (* HA overcommit protection: we can either perform 'n' HA plans by including this in
                    the 'choose_host_for_vm' function or we can be cheapskates by doing it here: *)
                 check_vm_preserves_ha_plan ~__context ~vm ~snapshot ~host ;
-                allocate_vm_to_host ~__context ~vm ~host ~snapshot ?host_op () ;
+                allocate_vm_to_host ~placement ~__context ~vm ~host ~snapshot
+                  ?host_op () ;
                 host
           )
         in
+        let failed = ref false in
         finally
           (fun () ->
-            ( do_op_on ~local_fn ~__context ~host:suitable_host ~remote_fn
-            , suitable_host
-            )
+            try
+              ( do_op_on ~local_fn ~__context ~host:suitable_host ~remote_fn
+              , suitable_host
+              )
+            with e ->
+              Backtrace.is_important e ;
+              failed := true ;
+              raise e
           )
           (fun () ->
             Helpers.with_global_lock (fun () ->
@@ -1680,8 +1716,10 @@ functor
                   ?host_op () ;
                 (* In certain cases, VM might have been destroyed as a consequence of operation *)
                 if Db.is_valid_ref __context vm then
-                  clear_reservations ~__context ~vm
-            )
+                  clear_reservations ~failed:!failed ~__context ~vm
+            ) ;
+            if !failed then
+              Xapi_gpu_partition.wake_evaluation_if_waiting ~__context
           )
 
       (* As the reservation in reserve_memory_for_vm, without its
@@ -1711,12 +1749,23 @@ functor
             allocate_vm_to_host ?placement ~__context ~vm ~host ~snapshot
               ?host_op ()
         ) ;
-        finally f (fun () ->
+        let failed = ref false in
+        finally
+          (fun () ->
+            try f ()
+            with e ->
+              Backtrace.is_important e ;
+              failed := true ;
+              raise e
+          )
+          (fun () ->
             Helpers.with_global_lock (fun () ->
                 finally_clear_host_operation ~__context ~host ?host_op () ;
-                clear_reservations ~__context ~vm
-            )
-        )
+                clear_reservations ~failed:!failed ~__context ~vm
+            ) ;
+            if !failed then
+              Xapi_gpu_partition.wake_evaluation_if_waiting ~__context
+          )
 
       (**
       Used by VM.set_memory_dynamic_range to reserve enough memory for
@@ -2128,8 +2177,8 @@ functor
                     Xapi_vm_helpers.update_memory_overhead ~__context ~vm ;
                     Xapi_vm_helpers.consider_generic_bios_strings ~__context ~vm ;
                     let snapshot = Db.VM.get_record ~__context ~self:vm in
-                    reserve_memory_for_vm ~__context ~vm ~host ~snapshot
-                      ~host_op:`vm_start (fun () ->
+                    reserve_memory_for_vm ~placement:start_placement ~__context
+                      ~vm ~host ~snapshot ~host_op:`vm_start (fun () ->
                         do_op_on ~local_fn ~__context ~host ~remote_fn
                     ) ;
                     Xapi_vm_helpers.start_delay ~__context ~vm
@@ -2611,8 +2660,8 @@ functor
                 Xapi_vm_helpers.ensure_domain_type_is_specified ~__context
                   ~self:vm ;
                 let snapshot = Db.VM.get_record ~__context ~self:vm in
-                reserve_memory_for_vm ~__context ~vm ~host ~snapshot
-                  ~host_op:`vm_resume (fun () ->
+                reserve_memory_for_vm ~placement:start_placement ~__context ~vm
+                  ~host ~snapshot ~host_op:`vm_resume (fun () ->
                     do_op_on ~local_fn ~__context ~host ~remote_fn
                 )
             )
@@ -2768,9 +2817,12 @@ functor
           | `Non_live -> (
               let snapshot = Db.VM.get_record ~__context ~self:vm in
               try
+                (* The VM is not running and is not started, so no partition
+                   is booked for it *)
                 fst
-                  (forward_to_suitable_host ~local_fn ~__context ~vm ~snapshot
-                     ~host_op:`vm_migrate ~remote_fn ()
+                  (forward_to_suitable_host
+                     ~placement:Xapi_gpu_partition.Unplaced ~local_fn ~__context
+                     ~vm ~snapshot ~host_op:`vm_migrate ~remote_fn ()
                   )
               with
               | Api_errors.Server_error (code, _)
@@ -2788,7 +2840,7 @@ functor
                 Helpers.with_global_lock (fun () ->
                     finally_clear_host_operation ~__context ~host
                       ~host_op:`vm_migrate () ;
-                    clear_reservations ~__context ~vm
+                    clear_reservations ~failed:false ~__context ~vm
                 )
               in
               finally
@@ -4230,15 +4282,29 @@ functor
         let remote_fn = Client.Host.nvidia_vf_setup ~host ~pf ~enable in
         do_op_on ~local_fn ~__context ~host ~remote_fn
 
-      let allocate_resources_for_vm ~__context ~self ~vm ~live:_ =
+      let allocate_resources_for_vm ~__context ~self ~vm ~live =
         info "Host.host_allocate_resources_for_vm: host = %s; VM = %s"
           (host_uuid ~__context self)
           (vm_uuid ~__context vm) ;
         let snapshot = Db.VM.get_record ~__context ~self:vm in
-        (* Not migration_placement: the VM arriving from another pool holds no
-           partition in this one, so this is placed as a start. Locked for the
+        (* A VM arriving live from another pool holds no partition in this
+           one, so it is placed as a start: a vGPU that needs a partition and
+           gets none is refused with VM_REQUIRES_VGPU, before the VM moves.
+           The sender reads each booked partition's GPU-instance id from here
+           and sends the vGPU pinned to it; the arrival confirms the booking,
+           and a failed move destroys the VM's record here, and with it the
+           booking. A halted or suspended VM does not run here yet: it is
+           booked nothing, and books when it starts or resumes. A sender
+           older than this one passes [live] true for both. Locked for the
            same reason as intra-pool VM.migrate_send. *)
-        VM.allocate_vm_to_host_locked ~__context ~vm ~host:self ~snapshot ()
+        let placement =
+          if live then
+            VM.start_placement
+          else
+            Xapi_gpu_partition.Unplaced
+        in
+        VM.allocate_vm_to_host_locked ~placement ~__context ~vm ~host:self
+          ~snapshot ()
 
       let set_iscsi_iqn ~__context ~host ~value =
         info "Host.set_iscsi_iqn: host='%s' iqn='%s'"
@@ -5819,6 +5885,9 @@ functor
               Helpers.try_internal_async ~__context API.ref_VDI_of_rpc async_op
                 sync_op
             in
+            (* No partition is booked: a running VM stays where it runs, so
+               a booking would take a second partition for nothing, and a
+               halted one is not started *)
             VM.reserve_memory_for_vm ~__context ~vm ~host ~snapshot
               ~host_op:`vm_migrate (fun () ->
                 with_sr_andor_vdi ~__context ~vdi:(vdi, `mirror)
