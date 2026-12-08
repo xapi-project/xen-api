@@ -971,6 +971,195 @@ let records =
       )
   ]
 
+(* Two verdicts, and the requires_reset field that admission reads *)
+
+let wedged_on gis =
+  {
+    health= Wedged
+  ; card_cause= Per_instance
+  ; per_gpu_instance= List.map (fun gi -> (gi, (Wedged, Nothing_creatable))) gis
+  }
+
+let healthy_on_3 =
+  {
+    health= Healthy
+  ; card_cause= Per_instance
+  ; per_gpu_instance= [(3, (Healthy, Listed))]
+  }
+
+let unknown_card =
+  {health= Unknown; card_cause= Not_divided; per_gpu_instance= []}
+
+let seconds n = Mtime.Span.(n * s)
+
+let milliseconds n = Mtime.Span.(n * ms)
+
+(* Faults, each turning a case red: one Wedged verdict is enough (the first
+   is not read); the gap is not checked; the two need not agree on a GPU
+   instance *)
+let confirmations =
+  let case name expected ~apart first second =
+    Alcotest.test_case name `Quick @@ fun () ->
+    Alcotest.(check bool) "confirms" expected (confirms ~apart first second)
+  in
+  [
+    case "two verdicts 2 s apart on one dead GPU instance confirm" true
+      ~apart:(seconds 2) (wedged_on [3]) (wedged_on [3])
+  ; case "two such verdicts a minute apart confirm" true ~apart:(seconds 60)
+      (wedged_on [3]) (wedged_on [3])
+  ; case "two such verdicts 1999 ms apart do not" false
+      ~apart:(milliseconds 1999) (wedged_on [3]) (wedged_on [3])
+  ; case "two verdicts on different GPU instances do not" false
+      ~apart:(seconds 2) (wedged_on [3]) (wedged_on [4])
+  ; case "two verdicts sharing one dead GPU instance confirm" true
+      ~apart:(seconds 2)
+      (wedged_on [3; 4])
+      (wedged_on [4; 5])
+  ; case "wedged, then healthy, does not" false ~apart:(seconds 2)
+      (wedged_on [3]) healthy_on_3
+  ; case "wedged, then unknown, does not" false ~apart:(seconds 2)
+      (wedged_on [3]) unknown_card
+  ; case "healthy, then wedged, does not" false ~apart:(seconds 2) healthy_on_3
+      (wedged_on [3])
+  ; case "unknown, then wedged, does not" false ~apart:(seconds 2) unknown_card
+      (wedged_on [3])
+  ]
+
+(* A type the card supports and has room for, so that admission's answer
+   turns on the card's health alone *)
+let with_card_and_type f () =
+  let __context = Test_common.make_test_database () in
+  let host = Test_common.make_host ~__context () in
+  let vgpu_type =
+    Test_common.make_vgpu_type ~__context ~implementation:`nvidia
+      ~size:(Int64.div Constants.pgpu_default_size 4L)
+      ()
+  in
+  Db.VGPU_type.set_compatible_types_on_pgpu ~__context ~self:vgpu_type
+    ~value:[vgpu_type] ;
+  let card =
+    Test_common.make_pgpu ~__context ~host ~supported_VGPU_types:[vgpu_type]
+      ~enabled_VGPU_types:[vgpu_type] ()
+  in
+  f ~__context ~card ~vgpu_type
+
+let requires_reset ~__context ~card expected =
+  Alcotest.(check bool)
+    "requires_reset" expected
+    (Db.PGPU.get_requires_reset ~__context ~self:card)
+
+let admission ~__context ~card ~vgpu_type =
+  match
+    Xapi_pgpu_helpers.get_remaining_capacity_internal ~__context ~self:card
+      ~vgpu_type ~pre_allocate_list:[]
+  with
+  | Ok n ->
+      Printf.sprintf "Ok %Ld" n
+  | Error (Vgpu_refusal.Requires_reset _) ->
+      "Requires_reset"
+  | Error r ->
+      Vgpu_refusal.to_string r
+
+let listing_on_3 =
+  written
+    (divided
+       ~creatable:(creatable_section [listing ~gi_id:3 one_slice_types])
+       [gpu_instance 3]
+    )
+
+(* Each verdict from a reply joined to the records, as the card's host would
+   take it *)
+let verdict_of ~__context ~card reply =
+  let holdings = Xapi_gpu_health.holdings ~__context ~card in
+  classified ~holdings reply
+
+let writer =
+  [
+    (* Faults: record writes nothing; admission does not read the field;
+       a verdict that is not Wedged keeps the field set *)
+    Alcotest.test_case
+      "two verdicts on a dead GPU instance stop admission, a healthy pair lets \
+       it in again"
+      `Quick
+      ( with_card_and_type @@ fun ~__context ~card ~vgpu_type ->
+        ignore (row ~__context ~card 3) ;
+        Alcotest.(check string)
+          "admission before" "Ok 4"
+          (admission ~__context ~card ~vgpu_type) ;
+        let first = verdict_of ~__context ~card (dead ()) in
+        let second = verdict_of ~__context ~card (dead ()) in
+        Xapi_gpu_health.record ~__context ~card ~apart:(seconds 2) first second ;
+        requires_reset ~__context ~card true ;
+        Alcotest.(check string)
+          "admission while stuck" "Requires_reset"
+          (admission ~__context ~card ~vgpu_type) ;
+        let first = verdict_of ~__context ~card listing_on_3 in
+        let second = verdict_of ~__context ~card listing_on_3 in
+        Xapi_gpu_health.record ~__context ~card ~apart:(seconds 2) first second ;
+        requires_reset ~__context ~card false ;
+        Alcotest.(check string)
+          "admission after" "Ok 4"
+          (admission ~__context ~card ~vgpu_type)
+      )
+  ; (* Fault: a single Wedged verdict sets the field *)
+    Alcotest.test_case "verdicts too close together set nothing" `Quick
+      ( with_card_and_type @@ fun ~__context ~card ~vgpu_type:_ ->
+        ignore (row ~__context ~card 3) ;
+        let first = verdict_of ~__context ~card (dead ()) in
+        let second = verdict_of ~__context ~card (dead ()) in
+        Xapi_gpu_health.record ~__context ~card ~apart:(milliseconds 500) first
+          second ;
+        requires_reset ~__context ~card false
+      )
+  ; (* Fault: a pair that does not confirm leaves an earlier verdict set,
+       so a card that came back stays refused *)
+    Alcotest.test_case "a pair that does not confirm clears the field" `Quick
+      ( with_card_and_type @@ fun ~__context ~card ~vgpu_type:_ ->
+        Db.PGPU.set_requires_reset ~__context ~self:card ~value:true ;
+        Xapi_gpu_health.record ~__context ~card ~apart:(seconds 2)
+          (Some (wedged_on [3]))
+          (Some unknown_card) ;
+        requires_reset ~__context ~card false
+      )
+  ; (* Fault: a run that did not ask the creatable section, and so gave no
+       verdict, keeps the field set: "no verdict" read as "stuck" *)
+    Alcotest.test_case "runs with no verdict clear the field" `Quick
+      ( with_card_and_type @@ fun ~__context ~card ~vgpu_type:_ ->
+        Db.PGPU.set_requires_reset ~__context ~self:card ~value:true ;
+        let first =
+          verdict_of ~__context ~card
+            (written
+               (divided
+                  ~creatable:(creatable_section [listing ~gi_id:3 []])
+                  [gpu_instance 3]
+               )
+            )
+        in
+        Xapi_gpu_health.record ~__context ~card ~apart:(seconds 2) first None ;
+        requires_reset ~__context ~card false
+      )
+  ; (* An unreadable card is Unknown, never stuck. Fault: the writer reads a
+       failed read as a fault of the card *)
+    Alcotest.test_case "two unreadable replies clear the field" `Quick
+      ( with_card_and_type @@ fun ~__context ~card ~vgpu_type ->
+        Db.PGPU.set_requires_reset ~__context ~self:card ~value:true ;
+        let reply = written (failed Wire.Kind.Reset_required) in
+        let first = verdict_of ~__context ~card reply in
+        let second = verdict_of ~__context ~card reply in
+        Xapi_gpu_health.record ~__context ~card ~apart:(seconds 2) first second ;
+        requires_reset ~__context ~card false ;
+        Alcotest.(check string)
+          "admission" "Ok 4"
+          (admission ~__context ~card ~vgpu_type)
+      )
+  ; Alcotest.test_case "forget clears the field" `Quick
+      ( with_card_and_type @@ fun ~__context ~card ~vgpu_type:_ ->
+        Db.PGPU.set_requires_reset ~__context ~self:card ~value:true ;
+        Xapi_gpu_health.forget ~__context ~card ~why:"a test" ;
+        requires_reset ~__context ~card false
+      )
+  ]
+
 let test =
   full_and_busy
   @ stuck
@@ -983,3 +1172,5 @@ let test =
       Alcotest.test_case "health is the card's verdict alone" `Quick health_alone
     ]
   @ records
+  @ confirmations
+  @ writer
