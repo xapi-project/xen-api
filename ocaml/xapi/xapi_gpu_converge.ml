@@ -99,6 +99,8 @@ type decision =
 and skip =
   | Mode_waiting  (** the mode is already set to turn on at the next reset *)
   | Refused_by_order of Order.refusal
+  | Unfit of Reconcile.unsatisfiable
+      (** a kept row cannot be made again, so none is: no step runs *)
 
 (* A card that a VM uses is not divided or restored now *)
 let unless_occupied ~occupied make ~restore plan =
@@ -129,11 +131,9 @@ let enable_vfs_then_restore ~occupied ~restore plan =
       else
         Enable_vfs (Order.steps (Order.restore restore (Order.vf_enable plan)))
 
-(* [mode] is the observed mode: only it tells which way a pending mode goes.
-   [restore] is what the read shows as missing, so a divided card needs a
-   step only when it is not empty *)
-let decide ~occupied ~restore ~mode = function
-  | Error Order.Mode_pending -> (
+(* A card with no start: a pending mode is waited for when it turns on *)
+let refused ~mode = function
+  | Order.Mode_pending -> (
     match mode with
     | Some Gpu.Partition_mode.Enable_on_reboot ->
         Skip Mode_waiting
@@ -145,17 +145,41 @@ let decide ~occupied ~restore ~mode = function
     | None ->
         Skip (Refused_by_order Order.Mode_pending)
   )
-  | Error refusal ->
+  | ( Order.No_sriov
+    | Order.Mode_unreadable
+    | Order.Not_divisible
+    | Order.Partitions_without_vfs
+    | Order.Partitions_unreadable
+    | Order.Contradiction ) as refusal ->
       Skip (Refused_by_order refusal)
-  | Ok (Order.Holding _) ->
+
+(* [mode] is the observed mode: only it tells which way a pending mode goes.
+   [restore] is what the read shows as missing, so a divided card needs a
+   step only when it is not empty; when a missing row cannot be made again,
+   no step runs on a card that has a start, not even the VF step, since a card
+   rebuilt in part is worse than one left as it is *)
+let decide ~occupied ~restore ~mode observed =
+  match (observed, restore) with
+  | Error refusal, _ ->
+      refused ~mode refusal
+  | Ok (Order.Holding _), _ ->
       Skip (Refused_by_order Order.Partitions_without_vfs)
-  | Ok (Order.Vfs_disabled (Order.Divided plan)) ->
+  | ( Ok
+        ( Order.Vfs_disabled (Order.Divided _ | Order.Undivided _)
+        | Order.Vfs_enabled (Order.Divided _ | Order.Undivided _) )
+    , Error unsatisfiable ) ->
+      (* a card that a VM uses is owed before its rows are judged *)
+      if occupied () then
+        Defer
+      else
+        Skip (Unfit unsatisfiable)
+  | Ok (Order.Vfs_disabled (Order.Divided plan)), Ok restore ->
       enable_vfs_then_restore ~occupied ~restore plan
-  | Ok (Order.Vfs_enabled (Order.Divided plan)) ->
+  | Ok (Order.Vfs_enabled (Order.Divided plan)), Ok restore ->
       restore_missing ~occupied ~restore plan
-  | Ok (Order.Vfs_disabled (Order.Undivided plan)) ->
+  | Ok (Order.Vfs_disabled (Order.Undivided plan)), Ok _ ->
       Enable_vfs (Order.steps (Order.vf_enable plan))
-  | Ok (Order.Vfs_enabled (Order.Undivided plan)) ->
+  | Ok (Order.Vfs_enabled (Order.Undivided plan)), Ok restore ->
       unless_occupied ~occupied Order.divide ~restore plan
 
 (* Why the VFs were not enabled *)
@@ -307,6 +331,11 @@ type failure =
   | Rows_not_restored of string
       (** the mode is on and kept rows are still not on the card; the string
           names them by uuid *)
+  | Unsatisfiable of Reconcile.unsatisfiable
+      (** kept rows cannot be made again on the card as it is, so no step
+          that divides the card or makes a partition ran; the VFs may have
+          been enabled first. A person must free their places or destroy
+          them *)
   | Vfs_not_enabled of vf_failure
 
 type answer = Done | Owed of owed | Failed of failure
@@ -332,7 +361,7 @@ let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
             record reply ;
             ( observation.Gpu_partition_helper.state
             , Gpu.Partition_mode.of_observations (Probe.axes reply.Probe.probe)
-            , restore reply.Probe.probe
+            , restore reply
             )
           )
           (observe ())
@@ -356,8 +385,20 @@ let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
               Done
           | Skip Mode_waiting ->
               Owed (Reset_needed already_waiting)
-          | Defer | Skip (Refused_by_order _) | Enable_vfs _ | Turn_on _ -> (
+          | Defer
+          | Skip (Refused_by_order _ | Unfit _)
+          | Enable_vfs _
+          | Turn_on _ -> (
+              (* the step has changed the card, so rows that no longer fit
+                 are rows still missing, not a refusal that ran nothing *)
               let incomplete = Failed (Incomplete {message; read= true}) in
+              let still_missing =
+                match still_missing with
+                | Ok kept ->
+                    kept
+                | Error unsatisfiable ->
+                    List.map fst unsatisfiable
+              in
               match still_missing with
               | [] ->
                   incomplete
@@ -454,6 +495,8 @@ let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
             Owed (Reset_needed already_waiting)
         | Skip (Refused_by_order refusal) ->
             Failed (Refused refusal)
+        | Skip (Unfit unsatisfiable) ->
+            Failed (Unsatisfiable unsatisfiable)
         | Enable_vfs ordered -> (
             if vfs_tried then
               Failed
@@ -600,6 +643,14 @@ let failure_error ~card:pgpu ~host failure =
         ; "partitions_not_restored"
         ; "the kept partitions are still not on the card: " ^ message
         ]
+  | Unsatisfiable unsatisfiable ->
+      error Api_errors.gpu_partition_request_refused
+        [
+          card
+        ; "partitions_unsatisfiable"
+        ; "no kept partition is made again, as these cannot be: "
+          ^ Reconcile.string_of_unsatisfiable unsatisfiable
+        ]
   | Vfs_not_enabled Vf_busy ->
       Xapi_gpu_partition.pgpu_busy pgpu
   | Vfs_not_enabled (Vf_misconfigured message) ->
@@ -625,6 +676,9 @@ let describe_failure = function
       message
   | Rows_not_restored message ->
       "the kept partitions are still not on the card: " ^ message
+  | Unsatisfiable unsatisfiable ->
+      "no kept partition is made again, as these cannot be: "
+      ^ Reconcile.string_of_unsatisfiable unsatisfiable
   | Vfs_not_enabled Vf_busy ->
       "the GPU's VFs are not enabled: the card is busy"
   | Vfs_not_enabled (Vf_misconfigured message | Vf_failed message) ->
@@ -643,6 +697,7 @@ let asks_retry = function
       true
   | Failed
       ( Refused _
+      | Unsatisfiable _
       | Step_declined _
       | Drain_stuck _
       | Drain_partly _
