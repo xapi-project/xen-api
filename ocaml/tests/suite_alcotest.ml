@@ -64,6 +64,7 @@ let () =
     @ Test_storage_migrate_state.tests
     @ Test_vm.tests
     @ Test_dbsync_master.tests
+    @ Test_import.tests
     @ Test_pvs_cache_storage.tests
     @ Test_helpers.tests
     @ Test_datamodel_lifecycle.tests

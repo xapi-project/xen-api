@@ -127,6 +127,14 @@ let find_in_export x export =
   with Not_found as e ->
     Backtrace.reraise e (IFailure (Failed_to_find_object x))
 
+(** Whether [vdi] of [export] comes from an ISO SR. Such a VDI is not imported
+    but looked up in the ISO SRs of the pool. *)
+let is_from_iso_sr export (vdi : API.vDI_t) =
+  let sr =
+    API.sR_t_of_rpc (find_in_export (Ref.string_of vdi.API.vDI_SR) export)
+  in
+  sr.API.sR_content_type = "iso"
+
 let choose_one = function [x] -> Some x | x :: _ -> Some x | [] -> None
 
 (* Return the list of non-CDROM VDIs ie those which will be streamed-in *)
@@ -144,11 +152,7 @@ let non_cdrom_vdis (x : header) =
     List.filter
       (fun vdi ->
         let vdir = API.vDI_t_of_rpc (find_in_export vdi x.objects) in
-        let sr =
-          API.sR_t_of_rpc
-            (find_in_export (Ref.string_of vdir.API.vDI_SR) x.objects)
-        in
-        sr.API.sR_content_type <> "iso"
+        not (is_from_iso_sr x.objects vdir)
       )
       all_disk_vdis
   in
@@ -961,11 +965,7 @@ module VDI : HandlerTools = struct
 
   let precheck __context config rpc session_id state x =
     let vdi_record = API.vDI_t_of_rpc x.snapshot in
-    let original_sr =
-      API.sR_t_of_rpc
-        (find_in_export (Ref.string_of vdi_record.API.vDI_SR) state.export)
-    in
-    if original_sr.API.sR_content_type = "iso" then (
+    if is_from_iso_sr state.export vdi_record then (
       (* Best effort: locate a VDI in any shared ISO SR with a matching VDI.location *)
       let iso_srs =
         List.filter
@@ -2174,8 +2174,64 @@ let check_references ~__context (table : table) =
   in
   List.iter go table
 
+(** A full import creates every VDI of the export, except those from an ISO SR,
+    in [sr]. Refuse an export holding a VDI larger than
+    [Constants.max_vhd_size] before anything is created, unless the SM of [sr]
+    supports large VDIs. Otherwise the import fails part-way through with an
+    error from SM which names neither the VDI nor the SR. The limit comes from
+    the VHD format, so a VDI requested as raw is not checked. *)
+let assert_vdis_fit_in_sr ~__context ~sr (xs : obj list) =
+  let sr_type = Db.SR.get_type ~__context ~self:sr in
+  let features =
+    Xapi_sr_operations.features_of_sr_internal ~__context ~_type:sr_type
+  in
+  let large_vdi = Smint.Feature.(has_capability Large_vdi features) in
+  (* The same sm_config entry as [Xha_statefile.statefile_sm_config], which
+     asks SM for a raw VDI *)
+  let is_raw vdi = List.mem ("type", "raw") vdi.API.vDI_sm_config in
+  let too_large vdi =
+    (not large_vdi)
+    && vdi.API.vDI_virtual_size > Constants.max_vhd_size
+    && (not (is_raw vdi))
+    && not (is_from_iso_sr xs vdi)
+  in
+  let vdis =
+    List.filter_map
+      (fun x ->
+        if x.cls = Datamodel_common._vdi then
+          Some (API.vDI_t_of_rpc x.snapshot)
+        else
+          None
+      )
+      xs
+  in
+  match List.find_opt too_large vdis with
+  | None ->
+      ()
+  | Some vdi ->
+      error
+        "%s: VDI %s has virtual_size %Ld, above the maximum %Ld, but SR %s of \
+         type %s does not support large VDIs"
+        __FUNCTION__ vdi.API.vDI_uuid vdi.API.vDI_virtual_size
+        Constants.max_vhd_size
+        (Db.SR.get_uuid ~__context ~self:sr)
+        sr_type ;
+      raise
+        Api_errors.(
+          Server_error
+            ( vdi_too_large
+            , [vdi.API.vDI_uuid; Int64.to_string Constants.max_vhd_size]
+            )
+        )
+
 (** Take a list of objects, lookup the handlers by class name and 'handle' them *)
 let handle_all __context config rpc session_id (xs : obj list) =
+  ( match config.import_type with
+  | Full_import sr ->
+      assert_vdis_fit_in_sr ~__context ~sr xs
+  | Metadata_import _ ->
+      ()
+  ) ;
   let state = initial_state xs in
   try
     let one_type (cls, handler) =
