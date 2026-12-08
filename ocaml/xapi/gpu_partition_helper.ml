@@ -190,21 +190,32 @@ let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host
   |> List.filter (fun (_, pci) -> pci.API.pCI_driver_name = "nvidia")
 
+(* The request that the GPU follows now, with [inherited] given its meaning *)
+let resolved_request ~__context ~self =
+  Xapi_partition_mode_intent.resolve
+    ~has_rows:(fun () ->
+      Xapi_partition_mode_intent.holds_rows ~__context ~pgpu:self
+    )
+    ~group:(fun () -> Xapi_partition_mode_intent.group_request ~__context ~self)
+    (Db.PGPU.get_partition_mode_intent ~__context ~self)
+
 (* Whether a read's new partitions become rows: only on a GPU that follows
-   [enabled] or [adopted], so that a GPU divided by hand gets no row until its
-   administrator asks for one. Every write that records a card's partitions
-   asks this. A destroy that withholds a partition does not alert: the next
-   read of the card does, once *)
-let new_rows_for ~__context ~self : Xapi_gpu_partition_reconcile.new_rows =
-  let request = Db.PGPU.get_partition_mode_intent ~__context ~self in
-  let has_rows () =
-    Xapi_partition_mode_intent.holds_rows ~__context ~pgpu:self
-  in
-  let group () = Xapi_partition_mode_intent.group_request ~__context ~self in
-  if Xapi_partition_mode_intent.turns_on ~value:request ~has_rows ~group then
-    `Record
-  else
-    `Withhold
+   [enabled], so that a GPU divided by hand gets no row until its
+   administrator asks for one. A GPU that follows [adopted] gets its rows from
+   its adoption step only, which sets its own request to [enabled] first: a
+   read that recorded them would adopt a layout in part, or take a GPU that
+   follows an adopted group out of adoption, as its first row resolves it to
+   [enabled]. Every write that records a card's partitions asks this. A destroy
+   that withholds a partition does not alert: the next read of the card does,
+   once *)
+let new_rows_of : _ -> Xapi_gpu_partition_reconcile.new_rows = function
+  | `enabled ->
+      `Record
+  | `adopted | `disabled | `not_checked | `delegated ->
+      `Withhold
+
+let new_rows_for ~__context ~self =
+  new_rows_of (resolved_request ~__context ~self)
 
 (* The xe command that sets a GPU's request *)
 let set_request_command ~uuid request =
@@ -301,17 +312,53 @@ let tell_not_recorded ~__context ~self ~request withheld =
     )
   )
 
+(* Why each GPU's last adoption was refused, as its message told. A GPU whose
+   read refuses adoption for the same reason sends nothing. A read that adopts,
+   or has nothing to adopt, forgets it, and so does a read or a converge of the
+   GPU under another request, so that asking for adoption again tells again.
+   Taken by callers that hold the host's partitioning lock, and by [told_m] *)
+let told_not_adopted : (API.ref_PGPU, string) Hashtbl.t = Hashtbl.create 16
+
+let forget_not_adopted ~self =
+  Xapi_stdext_threads.Threadext.Mutex.execute told_m (fun () ->
+      Hashtbl.remove told_not_adopted self
+  )
+
+(* Makes the GPU owe a run of its request, unless it owes one already: the
+   evaluation that read the GPU converges the GPUs that owe one after its
+   reads *)
+let ask_for_a_run ~__context ~self =
+  let requested = Db.PGPU.get_partition_requested ~__context ~self in
+  if
+    Int64.compare requested (Db.PGPU.get_partition_applied ~__context ~self)
+    <= 0
+  then
+    Db.PGPU.set_partition_requested ~__context ~self
+      ~value:(Int64.succ requested)
+
 let record_probe ~__context ~self probe =
   Xapi_pgpu.update_partition_mode ~__context ~self
     (Gpu_partition_probe.axes probe) ;
   try
     let request = Db.PGPU.get_partition_mode_intent ~__context ~self in
-    let new_rows = new_rows_for ~__context ~self in
+    let resolved = resolved_request ~__context ~self in
+    let new_rows = new_rows_of resolved in
+    (* A GPU that follows [adopted] and shows partitions to take over is left
+       to its adoption step, which tells what it does: the GPU is made to owe
+       a run, so that the evaluation that read it adopts it after its reads.
+       An alert here would ask for the [enabled] that adoption sets *)
     let withheld =
-      match new_rows with
-      | `Record ->
+      match resolved with
+      | `enabled ->
+          forget_not_adopted ~self ; []
+      | `adopted ->
+          if
+            Xapi_gpu_partition_reconcile.unrecorded ~__context ~self probe <> []
+          then
+            ask_for_a_run ~__context ~self ;
           []
-      | `Withhold ->
+      | `disabled | `not_checked | `delegated ->
+          forget_not_adopted ~self ;
           Xapi_gpu_partition_reconcile.unrecorded ~__context ~self probe
     in
     Xapi_gpu_partition_reconcile.apply_manual ~new_rows ~__context ~self probe ;
@@ -488,15 +535,63 @@ let partitions_of_probe :
   | Unreadable _ ->
       Unreadable
 
-type adoption = Adopt | Nothing_to_adopt
+type adoption = Adopt | Nothing_to_adopt | Unrepresentable of string
 
 (* What an administrator's hand-made partitions ask of an [adopted] GPU: a read
    that shows partitions is adopted, one that shows none has nothing to adopt,
-   and one that could not be read is neither *)
-let adoption_of_probe : Gpu_partition_probe.t -> (adoption, string) result =
-  function
-  | Partitions _ ->
-      Ok Adopt
+   and one that could not be read is neither. A read whose partitions would not
+   all become rows next to the GPU's [rows], or would not be made again as
+   they are, cannot be expressed: adopting it would leave a layout that xapi
+   then makes again otherwise, as its rows say *)
+let adoption_of_probe ~rows : Gpu_partition_probe.t -> (adoption, string) result
+    = function
+  | Partitions {gpu_instances; _} as probe -> (
+      let module Geometry = Gpumon_interface.Partition_helper.V1_0.Geometry in
+      (* sorted, so that the same partitions give the same reason in whatever
+         order a read lists them *)
+      let names partitions =
+        String.concat "; "
+          (List.sort String.compare
+             (List.map Xapi_gpu_partition_reconcile.string_of_instance
+                partitions
+             )
+          )
+      in
+      let those keep = List.filter keep gpu_instances in
+      (* xapi makes a partition again from its profile id, as a GPU instance
+         with one compute instance over all of it: a partition whose id the
+         read does not give, or that holds no compute instance or several,
+         would not be made again as it is *)
+      let refusals =
+        [
+          ( "partitions whose profile id the read does not give, which xapi \
+             needs to make them again"
+          , those (fun (gi : Geometry.gpu_instance) -> gi.profile_id < 0)
+          )
+        ; ( "partitions do not hold exactly one compute instance each, as xapi \
+             makes them"
+          , those (fun (gi : Geometry.gpu_instance) ->
+                match gi.compute_instances with
+                | [_] ->
+                    false
+                | [] | _ :: _ ->
+                    true
+            )
+          )
+        ; ( "partitions overlap a partition that is recorded or shown before \
+             them"
+          , (Xapi_gpu_partition_reconcile.plan_manual ~rows probe).withheld
+          )
+        ]
+      in
+      match
+        List.find_opt (fun (_, partitions) -> partitions <> []) refusals
+      with
+      | Some (why, partitions) ->
+          Ok (Unrepresentable (Printf.sprintf "%s: %s" why (names partitions)))
+      | None ->
+          Ok Adopt
+    )
   | None_carved _ | Not_applicable ->
       Ok Nothing_to_adopt
   | Unreadable {reason; _} ->
@@ -551,23 +646,98 @@ let run_steps (type c d e)
   in
   run (ordered :> (c, d) Gpu.Gpu_partition_order.step list)
 
+let tell_not_adopted ~__context ~self why =
+  let to_tell =
+    Xapi_stdext_threads.Threadext.Mutex.execute told_m (fun () ->
+        not
+          (Option.equal String.equal (Some why)
+             (Hashtbl.find_opt told_not_adopted self)
+          )
+    )
+  in
+  if to_tell then (
+    let uuid = Db.PGPU.get_uuid ~__context ~self in
+    (* There is no alert class for a GPU: the message is on its host, and the
+       body names the GPU *)
+    let host = Db.PGPU.get_host ~__context ~self in
+    !send_alert ~msg:Api_messages.gpu_partitions_not_adopted ~cls:`Host
+      ~obj_uuid:(Db.Host.get_uuid ~__context ~self:host)
+      ~body:
+        (Printf.sprintf
+           "GPU %s was not adopted: its %s. Nothing was recorded and its \
+            partitions are left as they are; the GPU stays adopted, and a \
+            later read that shows partitions that can all be recorded adopts \
+            them. To stop adopting it, set its request to disabled: %s"
+           uuid why
+           (set_request_command ~uuid `disabled)
+        ) ;
+    (* Remembered only once the message is sent: a send that failed is tried
+       again at the next read *)
+    Xapi_stdext_threads.Threadext.Mutex.execute told_m (fun () ->
+        Hashtbl.replace told_not_adopted self why
+    )
+  )
+
+(* Tells, on the GPU's host, that the GPU was adopted and which partitions it
+   holds now. Sent by the adoption that sets the GPU's own request to
+   [enabled], which no later read undoes, so once for each adopted GPU. A
+   failure to send is logged: the adoption stands *)
+let tell_adopted ~__context ~self (reply : Gpu_partition_probe.reply) =
+  try
+    let uuid = Db.PGPU.get_uuid ~__context ~self in
+    let partitions =
+      match reply.probe with
+      | Partitions {gpu_instances; _} ->
+          List.sort String.compare
+            (List.map Xapi_gpu_partition_reconcile.string_of_instance
+               gpu_instances
+            )
+      | None_carved _ | Not_applicable | Unreadable _ ->
+          []
+    in
+    let host = Db.PGPU.get_host ~__context ~self in
+    !send_alert ~msg:Api_messages.gpu_partitions_adopted ~cls:`Host
+      ~obj_uuid:(Db.Host.get_uuid ~__context ~self:host)
+      ~body:
+        (Printf.sprintf
+           "GPU %s was adopted: XenServer now records and keeps the partitions \
+            it was divided into by hand: %s. Its request is now enabled. \
+            Remove any start-up script of your own that divides it, as \
+            XenServer makes these partitions again itself"
+           uuid
+           (String.concat "; " partitions)
+        )
+  with e ->
+    D.log_backtrace e ;
+    D.warn "%s: GPU %s: the message for its adoption was not sent: %s"
+      __FUNCTION__ (Ref.string_of self) (Printexc.to_string e)
+
 (* Takes over what a good read of an [adopted] GPU shows. A GPU that shows
    partitions has its own request set to [enabled] first, and its partitions
    recorded after, because they are recorded as rows only under a request that
-   divides. No run is owed afterwards: the GPU is divided and recorded in the
-   same hold. A GPU that shows none, or that could not be read, stays
-   [adopted], and a later converge reads it again. Callers hold
-   gpu_partitioning_m *)
+   divides, and GPU_PARTITIONS_ADOPTED tells it once they are. No run is owed
+   afterwards: the GPU is divided and recorded in the same hold. A GPU that shows none, or that could not be read, stays
+   [adopted], and a later converge reads it again. A GPU whose partitions
+   cannot all be recorded stays [adopted] with none recorded, and a message
+   says why, once. Callers hold gpu_partitioning_m *)
 let adopt_reply ~__context ~self (reply : Gpu_partition_probe.reply) =
   let uuid = Db.PGPU.get_uuid ~__context ~self in
-  match adoption_of_probe reply.probe with
+  let rows = Xapi_gpu_partition_reconcile.rows_of ~__context ~self in
+  match adoption_of_probe ~rows reply.probe with
   | Ok Adopt ->
       D.info "%s: GPU %s: adopting the partitions it shows" __FUNCTION__ uuid ;
+      forget_not_adopted ~self ;
       Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`enabled ;
-      record_reply ~__context ~self reply
+      record_reply ~__context ~self reply ;
+      tell_adopted ~__context ~self reply
   | Ok Nothing_to_adopt ->
       D.debug "%s: GPU %s: shows no partitions: nothing to adopt" __FUNCTION__
-        uuid
+        uuid ;
+      forget_not_adopted ~self
+  | Ok (Unrepresentable why) ->
+      D.warn "%s: GPU %s: not adopted, its layout cannot be recorded: %s"
+        __FUNCTION__ uuid why ;
+      tell_not_adopted ~__context ~self why
   | Error why ->
       D.warn "%s: GPU %s: not adopted, it could not be read: %s" __FUNCTION__
         uuid why

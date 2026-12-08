@@ -146,8 +146,10 @@ val new_rows_for :
   -> Xapi_gpu_partition_reconcile.new_rows
 (** Whether the partitions that a read of the GPU shows, and that no row stands
     for, become rows now: [`Record] when its request, with
-    {!Xapi_partition_mode_intent.resolve} giving [`inherited] its meaning,
-    turns the GPU on; [`Withhold] otherwise *)
+    {!Xapi_partition_mode_intent.resolve} giving [`inherited] its meaning, is
+    [`enabled]; [`Withhold] otherwise. A GPU that follows [`adopted] gets its
+    rows from {!adopt_reply} only, which sets its own request to [`enabled]
+    first *)
 
 val record_probe :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
@@ -155,11 +157,14 @@ val record_probe :
     a failure to write the rows is logged and does not escape. The partitions
     of the read that no row stands for become rows only when the GPU's request,
     once {!Xapi_partition_mode_intent.resolve} gives [`inherited] its meaning,
-    is [`enabled] or [`adopted]. Otherwise they stay on the card with no row, and a message
+    is [`enabled]. Otherwise they stay on the card with no row, and a message
     GPU_PARTITIONS_NOT_RECORDED names them and the next step, once for each GPU
     and set of partitions and request: a repeat read of the same set sends
-    nothing, and a read that withholds none, or another request, resets it. Rows
-    that exist are updated as before, whatever the request *)
+    nothing, and a read that withholds none, or another request, resets it. A
+    GPU that follows [`adopted] gets no message here: when the read shows
+    partitions that no row stands for, the GPU is made to owe a run of its
+    request, so that the evaluation that read it runs its adoption step, which
+    tells. Rows that exist are updated as before, whatever the request *)
 
 val send_alert :
   (msg:string * int64 -> cls:API.cls -> obj_uuid:string -> body:string -> unit)
@@ -188,18 +193,41 @@ val record_reply :
 type adoption =
   | Adopt  (** the read shows partitions: take them over *)
   | Nothing_to_adopt  (** the read shows none, or the GPU cannot be divided *)
+  | Unrepresentable of string
+      (** the read shows partitions that cannot all be recorded as rows: none
+          is taken over. The string says why *)
 
-val adoption_of_probe : Gpu_partition_probe.t -> (adoption, string) result
-(** [Partitions] is adopted; [None_carved] and [Not_applicable] have nothing to
-    adopt; [Unreadable] is [Error] with the reason's name *)
+val adoption_of_probe :
+     rows:Xapi_gpu_partition_reconcile.row list
+  -> Gpu_partition_probe.t
+  -> (adoption, string) result
+(** [Partitions] is adopted when every partition it shows has a profile id
+    and holds exactly one compute instance, as xapi makes a partition again,
+    and every partition that no row of [rows] stands for would become a row; it
+    is [Unrepresentable] otherwise, with the first of those reasons that
+    applies and the partitions it names, sorted;
+    [None_carved] and [Not_applicable] have nothing to adopt; [Unreadable] is
+    [Error] with the reason's name *)
 
 val adopt_reply :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.reply -> unit
 (** For a reply that {!adoption_of_probe} adopts, sets the GPU's own request to
     [enabled], then {!record_reply}: the request comes first so that the
-    partitions are recorded as rows. Otherwise it changes nothing and logs why.
-    It sets no run owed: the GPU is divided and recorded under the caller's
-    hold. Callers hold gpu_partitioning_m, as for {!record_reply} *)
+    partitions are recorded as rows. It then sends GPU_PARTITIONS_ADOPTED on
+    the GPU's host, naming the GPU and its partitions: once for each adopted
+    GPU, as its request is no longer [adopted] after; a failure to send is
+    logged. For an [Unrepresentable] one it writes
+    nothing to the GPU or its rows, and sends GPU_PARTITIONS_NOT_ADOPTED on the
+    GPU's host, naming the GPU and why, once for each GPU and reason: a repeat
+    sends nothing, and a read that adopts, or has nothing to adopt, resets it.
+    Otherwise it changes nothing and logs why. It sets no run owed: the GPU is
+    divided and recorded under the caller's hold. Callers hold
+    gpu_partitioning_m, as for {!record_reply} *)
+
+val forget_not_adopted : self:API.ref_PGPU -> unit
+(** Forgets why the GPU's last adoption was refused, so that the next refusal
+    sends GPU_PARTITIONS_NOT_ADOPTED again. Called for a GPU that is converged,
+    or read, under a request other than [`adopted] *)
 
 val adopt_read :
      __context:Context.t

@@ -63,7 +63,8 @@ let gpu_instance : Wire.Geometry.gpu_instance =
   ; profile_name= "MIG 1g.24gb"
   ; name_status= None
   ; placement= {start= 0; size= 1}
-  ; compute_instances= []
+  ; compute_instances=
+      [{ci_id= 0; profile_id= 0; placement= {start= 0; size= 1}}]
   }
 
 let error kind : Wire.Envelope.nullable_error =
@@ -1070,6 +1071,63 @@ let enabled_on_a_hand_divided_card_keeps_its_partitions () =
     ([], ["MIG 1g.24gb"])
     (before, profiles_of ~__context self)
 
+(* Planted fault: [new_rows_for] gives [`Record] for a GPU that follows
+   [adopted], as it did before *)
+let a_read_of_a_card_waiting_for_adoption_records_no_row_and_sends_nothing () =
+  read_once ~request:`adopted partitions (fun ~__context ~self ~sent ->
+      Alcotest.(check (pair (list string) int))
+        "the GPU's rows, and the messages sent" ([], 0)
+        (profiles_of ~__context self, List.length sent)
+  )
+
+(* The GPU's requested and applied run counts, after reading it once with the
+   helper answering [reply], from counts [requested] and [applied] *)
+let runs_after_a_read ?(requested = 0L) ?(applied = 0L) ~request reply =
+  read_asking ~request reply @@ fun ~__context ~self ~read ~sent:_ ->
+  Db.PGPU.set_partition_requested ~__context ~self ~value:requested ;
+  Db.PGPU.set_partition_applied ~__context ~self ~value:applied ;
+  let (_ : API.ref_PGPU list) = read () in
+  ( Db.PGPU.get_partition_requested ~__context ~self
+  , Db.PGPU.get_partition_applied ~__context ~self
+  )
+
+(* Planted fault: [record_probe] withholds the partitions of a GPU waiting for
+   adoption and asks for nothing, so that the evaluation that read it does not
+   adopt it unless it owed a run already *)
+let a_read_of_a_card_waiting_for_adoption_that_shows_partitions_asks_for_a_run
+    () =
+  Alcotest.(check (list (pair int64 int64)))
+    "the requested and applied counts after a read that shows partitions, one \
+     that shows none, and one that shows partitions of a GPU owing a run"
+    [(1L, 0L); (0L, 0L); (3L, 2L)]
+    [
+      runs_after_a_read ~request:`adopted partitions
+    ; runs_after_a_read ~request:`adopted mig_on_none_carved
+    ; runs_after_a_read ~requested:3L ~applied:2L ~request:`adopted partitions
+    ]
+
+(* Planted fault: [record_probe] asks for a run for every GPU that shows
+   partitions with no row *)
+let a_read_of_a_disabled_card_that_shows_partitions_asks_for_no_run () =
+  Alcotest.(check (pair int64 int64))
+    "the requested and applied counts" (0L, 0L)
+    (runs_after_a_read ~request:`disabled partitions)
+
+(* Planted fault: [record_probe] alerts for a GPU that follows [adopted], as for
+   one that follows [disabled] *)
+let a_read_of_a_card_that_follows_an_adopted_group_records_no_row_and_sends_nothing
+    () =
+  read_asking ~request:`inherited partitions
+  @@ fun ~__context ~self ~read ~sent ->
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`adopted ()
+  in
+  Db.PGPU.set_GPU_group ~__context ~self ~value:group ;
+  let (_ : API.ref_PGPU list) = read () in
+  Alcotest.(check (pair (list string) int))
+    "the GPU's rows, and the messages sent" ([], 0)
+    (profiles_of ~__context self, List.length !sent)
+
 let recording_by_request =
   Alcotest.
     [
@@ -1113,6 +1171,23 @@ let recording_by_request =
         a_read_of_a_card_whose_request_is_enabled_records_its_hand_made_partitions
     ; test_case "enabled on a hand-divided card keeps its partitions" `Quick
         enabled_on_a_hand_divided_card_keeps_its_partitions
+    ; test_case
+        "a read of a card waiting for adoption records no row and sends nothing"
+        `Quick
+        a_read_of_a_card_waiting_for_adoption_records_no_row_and_sends_nothing
+    ; test_case
+        "a read of a card waiting for adoption that shows partitions asks for \
+         a run"
+        `Quick
+        a_read_of_a_card_waiting_for_adoption_that_shows_partitions_asks_for_a_run
+    ; test_case
+        "a read of a disabled card that shows partitions asks for no run" `Quick
+        a_read_of_a_disabled_card_that_shows_partitions_asks_for_no_run
+    ; test_case
+        "a read of a card that follows an adopted group records no row and \
+         sends nothing"
+        `Quick
+        a_read_of_a_card_that_follows_an_adopted_group_records_no_row_and_sends_nothing
     ]
 
 let starting_up =
@@ -1600,11 +1675,13 @@ let adoption_text = function
       "adopt"
   | Ok Gpu_partition_helper.Nothing_to_adopt ->
       "nothing to adopt"
+  | Ok (Gpu_partition_helper.Unrepresentable _) ->
+      "unrepresentable"
   | Error why ->
       "error: " ^ why
 
-let adoption_of probe =
-  adoption_text (Gpu_partition_helper.adoption_of_probe probe)
+let adoption_of ?(rows = []) probe =
+  adoption_text (Gpu_partition_helper.adoption_of_probe ~rows probe)
 
 (* The probe of a read that shows partitions *)
 let probe_showing_partitions () =
@@ -1700,6 +1777,299 @@ let an_adopted_gpu_whose_read_state_is_refused_stays_adopted () =
     "the request, and the rows" ("adopted", [])
     (request_of ~__context self, profiles_of ~__context self)
 
+(* A GPU instance of profile 35, two slices wide from [start] *)
+let wide_instance ~gi_id ~start =
+  {
+    gpu_instance with
+    gi_id
+  ; profile_id= 35
+  ; profile_name= "MIG 2g.48gb"
+  ; placement= {start; size= 2}
+  }
+
+(* A reply that shows the 1g partition at 0 and a 2g partition over it, as no
+   card makes: the helper reports them, and the decoder does not refuse them *)
+let overlapping =
+  reply ~mig_mode:(mig_mode Enabled Enabled)
+    ~geometry:
+      (geometry Wire.Geometry.Profiles_status.Ok
+         (Value [gpu_instance; wide_instance ~gi_id:2 ~start:0])
+      )
+    (Known Partitions)
+
+(* A reply that shows the 1g partition at 0 and a 2g partition at 2 *)
+let side_by_side =
+  reply ~mig_mode:(mig_mode Enabled Enabled)
+    ~geometry:
+      (geometry Wire.Geometry.Profiles_status.Ok
+         (Value [gpu_instance; wide_instance ~gi_id:2 ~start:2])
+      )
+    (Known Partitions)
+
+let probe_of reply =
+  (observed ~vfs:(Some 16) [reply]).Gpu_partition_helper.reply.probe
+
+(* Planted fault: [adoption_of_probe] adopts every read that shows partitions,
+   as it did before *)
+let a_read_whose_partitions_overlap_cannot_be_adopted () =
+  Alcotest.(check (pair string string))
+    "the decisions for overlapping partitions, and for partitions side by side"
+    ("unrepresentable", "adopt")
+    (adoption_of (probe_of overlapping), adoption_of (probe_of side_by_side))
+
+(* Planted fault: [adoption_of_probe] ignores its rows *)
+let a_read_whose_partition_overlaps_a_row_cannot_be_adopted () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pGPU = gpu ~__context ~host card in
+  let (_ : API.ref_GPU_partition) =
+    Test_common.make_gpu_partition ~__context ~pGPU ~profile:"MIG 2g.48gb"
+      ~placement_start:0L ~placement_size:2L ()
+  in
+  let rows = Xapi_gpu_partition_reconcile.rows_of ~__context ~self:pGPU in
+  Alcotest.(check string)
+    "the decision" "unrepresentable"
+    (adoption_of ~rows (probe_showing_partitions ()))
+
+(* Planted fault: [adoption_of_probe] answers [Unrepresentable] whenever rows
+   are given *)
+let only_a_read_that_shows_partitions_can_be_unrepresentable () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pGPU = gpu ~__context ~host card in
+  let (_ : API.ref_GPU_partition) =
+    Test_common.make_gpu_partition ~__context ~pGPU ~profile:"MIG 2g.48gb"
+      ~placement_start:0L ~placement_size:2L ()
+  in
+  let rows = Xapi_gpu_partition_reconcile.rows_of ~__context ~self:pGPU in
+  Alcotest.(check (list string))
+    "the decisions for none carved, not applicable and unreadable"
+    ["nothing to adopt"; "nothing to adopt"; "error: helper_crashed"]
+    [
+      adoption_of ~rows (None_carved {mode= Partition_mode.Enabled})
+    ; adoption_of ~rows Not_applicable
+    ; adoption_of ~rows (Unreadable {mode= None; reason= Xapi Helper_crashed})
+    ]
+
+(* The messages that [f] sends, collected instead of sent *)
+let collecting_messages f =
+  let sent = ref [] in
+  let send ~msg:(name, _) ~cls:_ ~obj_uuid:_ ~body =
+    sent := (name, body) :: !sent
+  in
+  let saved = !Gpu_partition_helper.send_alert in
+  Gpu_partition_helper.send_alert := send ;
+  Fun.protect
+    ~finally:(fun () -> Gpu_partition_helper.send_alert := saved)
+    (fun () -> f sent)
+
+(* Planted fault: the arm for [Unrepresentable] sets the request to [enabled]
+   and records the reply, as the arm for [Adopt] does *)
+let an_adopted_gpu_whose_layout_cannot_be_recorded_stays_adopted_and_says_so ()
+    =
+  collecting_messages @@ fun sent ->
+  adopting ~request:`adopted overlapping @@ fun ~__context ~self ->
+  let uuid = Db.PGPU.get_uuid ~__context ~self in
+  Alcotest.(check (triple string (list string) (list (pair string bool))))
+    "the request, the rows, and the messages with whether each names the GPU \
+     and the partition in the way"
+    ("adopted", [], [(fst Api_messages.gpu_partitions_not_adopted, true)])
+    ( request_of ~__context self
+    , profiles_of ~__context self
+    , List.map
+        (fun (name, body) ->
+          ( name
+          , Astring.String.is_prefix
+              ~affix:("GPU " ^ uuid ^ " was not adopted")
+              body
+            && Astring.String.is_infix ~affix:"MIG 2g.48gb" body
+          )
+        )
+        !sent
+    )
+
+(* Planted fault: [tell_not_adopted] sends at every read, without comparing
+   with what it told before *)
+let the_same_unrepresentable_layout_read_twice_sends_one_message () =
+  collecting_messages @@ fun sent ->
+  adopting ~request:`adopted overlapping @@ fun ~__context ~self ->
+  Gpu_partition_helper.adopt_reply ~__context ~self
+    (observed ~vfs:(Some 16) [overlapping]).Gpu_partition_helper.reply ;
+  Alcotest.(check int) "the messages sent" 1 (List.length !sent)
+
+(* Planted fault: a read that has nothing to adopt does not forget what was
+   told, so that the same layout made again is not told again *)
+let an_unrepresentable_layout_made_again_is_told_again () =
+  collecting_messages @@ fun sent ->
+  adopting ~request:`adopted overlapping @@ fun ~__context ~self ->
+  let adopt r =
+    Gpu_partition_helper.adopt_reply ~__context ~self
+      (observed ~vfs:(Some 16) [r]).Gpu_partition_helper.reply
+  in
+  adopt mig_on_none_carved ;
+  adopt overlapping ;
+  Alcotest.(check int) "the messages sent" 2 (List.length !sent)
+
+(* A reply that shows the 1g partition with [compute_instances] *)
+let partition_with compute_instances =
+  reply ~mig_mode:(mig_mode Enabled Enabled)
+    ~geometry:
+      (geometry Wire.Geometry.Profiles_status.Ok
+         (Value [{gpu_instance with compute_instances}])
+      )
+    (Known Partitions)
+
+let compute_instance ci_id : Wire.Geometry.compute_instance =
+  {ci_id; profile_id= 0; placement= {start= ci_id; size= 1}}
+
+(* Planted fault: [adoption_of_probe] does not look at the compute
+   instances *)
+let a_partition_without_exactly_one_compute_instance_cannot_be_adopted () =
+  Alcotest.(check (list string))
+    "the decisions for none, one and two compute instances"
+    ["unrepresentable"; "adopt"; "unrepresentable"]
+    (List.map
+       (fun cis -> adoption_of (probe_of (partition_with cis)))
+       [[]; [compute_instance 0]; [compute_instance 0; compute_instance 1]]
+    )
+
+(* Planted fault: the arm for compute instances names no partition *)
+let the_message_for_a_partition_without_a_compute_instance_names_it () =
+  collecting_messages @@ fun sent ->
+  adopting ~request:`adopted (partition_with []) @@ fun ~__context ~self ->
+  Alcotest.(check (pair string (list bool)))
+    "the request, and whether each message names the partition and the compute \
+     instances"
+    ("adopted", [true])
+    ( request_of ~__context self
+    , List.map
+        (fun (_, body) ->
+          Astring.String.is_infix ~affix:{|"MIG 1g.24gb" at 0:1|} body
+          && Astring.String.is_infix ~affix:"compute instance" body
+        )
+        !sent
+    )
+
+(* Planted fault: [record_probe] forgets nothing that adoption told, so that a
+   GPU read under another request and asked for adoption again is refused in
+   silence *)
+let a_read_under_another_request_forgets_why_adoption_was_refused () =
+  read_asking ~request:`adopted overlapping
+  @@ fun ~__context ~self ~read ~sent ->
+  let adopt () =
+    Gpu_partition_helper.adopt_reply ~__context ~self
+      (observed ~vfs:(Some 16) [overlapping]).Gpu_partition_helper.reply
+  in
+  adopt () ;
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`enabled ;
+  let (_ : API.ref_PGPU list) = read ~answer:mig_on_none_carved () in
+  Db.PGPU.set_partition_mode_intent ~__context ~self ~value:`adopted ;
+  adopt () ;
+  Alcotest.(check (list string))
+    "the messages sent"
+    [
+      fst Api_messages.gpu_partitions_not_adopted
+    ; fst Api_messages.gpu_partitions_not_adopted
+    ]
+    (List.map fst !sent)
+
+(* Planted fault: [adoption_of_probe] does not look at the profile ids *)
+let a_partition_whose_profile_id_is_not_given_cannot_be_adopted () =
+  Alcotest.(check string)
+    "the decision" "unrepresentable"
+    (adoption_of
+       (probe_of
+          (reply ~mig_mode:(mig_mode Enabled Enabled)
+             ~geometry:
+               (geometry Wire.Geometry.Profiles_status.Ok
+                  (Value [{gpu_instance with profile_id= -1}])
+               )
+             (Known Partitions)
+          )
+       )
+    )
+
+(* The reason that [adoption_of_probe] gives for a read that shows
+   [gpu_instances] *)
+let reason_for gpu_instances =
+  match
+    Gpu_partition_helper.adoption_of_probe ~rows:[]
+      (probe_of
+         (reply ~mig_mode:(mig_mode Enabled Enabled)
+            ~geometry:
+              (geometry Wire.Geometry.Profiles_status.Ok (Value gpu_instances))
+            (Known Partitions)
+         )
+      )
+  with
+  | Ok (Unrepresentable why) ->
+      why
+  | Ok Adopt | Ok Nothing_to_adopt | Error _ ->
+      Alcotest.fail "the read was not unrepresentable"
+
+(* Planted fault: the reason names the partitions in the order of the read,
+   so that the same layout read in another order is told again *)
+let the_reason_names_the_partitions_in_the_same_order_whatever_the_read () =
+  let one = {gpu_instance with compute_instances= []} in
+  let other = {(wide_instance ~gi_id:2 ~start:2) with compute_instances= []} in
+  Alcotest.(check string)
+    "the reason for the read's two orders"
+    (reason_for [one; other])
+    (reason_for [other; one])
+
+(* Planted fault: [adopt_reply] sends no message when it adopts *)
+let an_adopted_gpu_is_told_once_with_its_partitions () =
+  collecting_messages @@ fun sent ->
+  adopting ~request:`adopted side_by_side @@ fun ~__context ~self ->
+  let uuid = Db.PGPU.get_uuid ~__context ~self in
+  Alcotest.(check (list (pair string bool)))
+    "the messages, and whether each names the GPU and both partitions"
+    [(fst Api_messages.gpu_partitions_adopted, true)]
+    (List.map
+       (fun (name, body) ->
+         ( name
+         , Astring.String.is_prefix ~affix:("GPU " ^ uuid ^ " was adopted") body
+           && Astring.String.is_infix ~affix:{|"MIG 1g.24gb" at 0:1|} body
+           && Astring.String.is_infix ~affix:{|"MIG 2g.48gb" at 2:2|} body
+         )
+       )
+       !sent
+    )
+
+(* Planted fault: [adopt_reply] sends the adoption's message in every arm *)
+let a_gpu_that_is_not_adopted_is_not_told_it_was () =
+  let adopted_messages reply =
+    collecting_messages @@ fun sent ->
+    adopting ~request:`adopted reply @@ fun ~__context:_ ~self:_ ->
+    List.length
+      (List.filter
+         (fun (name, _) ->
+           String.equal name (fst Api_messages.gpu_partitions_adopted)
+         )
+         !sent
+      )
+  in
+  Alcotest.(check (list int))
+    "the adoption messages for none carved, unreadable and unrepresentable \
+     reads"
+    [0; 0; 0]
+    (List.map adopted_messages
+       [mig_on_none_carved; failed (Known Lock_timeout); overlapping]
+    )
+
+(* Planted fault: a failure to send the message escapes [adopt_reply] *)
+let a_message_that_cannot_be_sent_leaves_the_adoption_done () =
+  let saved = !Gpu_partition_helper.send_alert in
+  let fail ~msg:_ ~cls:_ ~obj_uuid:_ ~body:_ = failwith "no message" in
+  Gpu_partition_helper.send_alert := fail ;
+  Fun.protect ~finally:(fun () -> Gpu_partition_helper.send_alert := saved)
+  @@ fun () ->
+  adopting ~request:`adopted partitions @@ fun ~__context ~self ->
+  Alcotest.(check (pair string (list string)))
+    "the request, and the rows"
+    ("enabled", ["MIG 1g.24gb"])
+    (request_of ~__context self, profiles_of ~__context self)
+
 let adoption =
   [
     Alcotest.test_case "a read that shows partitions is adopted" `Quick
@@ -1721,6 +2091,43 @@ let adoption =
   ; Alcotest.test_case
       "an adopted GPU whose read state is refused stays adopted" `Quick
       an_adopted_gpu_whose_read_state_is_refused_stays_adopted
+  ; Alcotest.test_case "a read whose partitions overlap cannot be adopted"
+      `Quick a_read_whose_partitions_overlap_cannot_be_adopted
+  ; Alcotest.test_case "a read whose partition overlaps a row cannot be adopted"
+      `Quick a_read_whose_partition_overlaps_a_row_cannot_be_adopted
+  ; Alcotest.test_case
+      "only a read that shows partitions can be unrepresentable" `Quick
+      only_a_read_that_shows_partitions_can_be_unrepresentable
+  ; Alcotest.test_case
+      "an adopted GPU whose layout cannot be recorded stays adopted and says so"
+      `Quick
+      an_adopted_gpu_whose_layout_cannot_be_recorded_stays_adopted_and_says_so
+  ; Alcotest.test_case
+      "the same unrepresentable layout read twice sends one message" `Quick
+      the_same_unrepresentable_layout_read_twice_sends_one_message
+  ; Alcotest.test_case "an unrepresentable layout made again is told again"
+      `Quick an_unrepresentable_layout_made_again_is_told_again
+  ; Alcotest.test_case
+      "a read under another request forgets why adoption was refused" `Quick
+      a_read_under_another_request_forgets_why_adoption_was_refused
+  ; Alcotest.test_case
+      "a partition whose profile id is not given cannot be adopted" `Quick
+      a_partition_whose_profile_id_is_not_given_cannot_be_adopted
+  ; Alcotest.test_case "an adopted GPU is told once, with its partitions" `Quick
+      an_adopted_gpu_is_told_once_with_its_partitions
+  ; Alcotest.test_case "a GPU that is not adopted is not told it was" `Quick
+      a_gpu_that_is_not_adopted_is_not_told_it_was
+  ; Alcotest.test_case "a message that cannot be sent leaves the adoption done"
+      `Quick a_message_that_cannot_be_sent_leaves_the_adoption_done
+  ; Alcotest.test_case
+      "the reason names the partitions in the same order whatever the read"
+      `Quick the_reason_names_the_partitions_in_the_same_order_whatever_the_read
+  ; Alcotest.test_case
+      "a partition without exactly one compute instance cannot be adopted"
+      `Quick a_partition_without_exactly_one_compute_instance_cannot_be_adopted
+  ; Alcotest.test_case
+      "the message for a partition without a compute instance names it" `Quick
+      the_message_for_a_partition_without_a_compute_instance_names_it
   ]
 
 (* The helper's version reply and its reply to the command that removes a

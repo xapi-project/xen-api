@@ -1609,6 +1609,211 @@ let a_gpu_that_follows_an_adopted_group_and_shows_partitions_turns_enabled () =
     , Test_gpu_partition_helper.profiles_of ~__context pgpu
     )
 
+(* Planted fault: the host's read of the GPU records its partitions, as it did
+   before: the GPU then holds a row, resolves [enabled] through its group,
+   and is converged, not adopted, so that its own request stays [inherited] *)
+let a_gpu_that_follows_an_adopted_group_is_adopted_after_the_hosts_read () =
+  let __context, host, pgpu = host_setup () in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`adopted ()
+  in
+  Db.PGPU.set_GPU_group ~__context ~self:pgpu ~value:group ;
+  let observation =
+    Test_gpu_partition_helper.(observed ~vfs:(Some 16) [partitions])
+  in
+  let reply = observation.Gpu_partition_helper.reply in
+  (* the evaluation reads every GPU of the host before it converges them *)
+  Gpu_partition_helper.record_reply ~__context ~self:pgpu reply ;
+  let adopt () = Gpu_partition_helper.adopt_reply ~__context ~self:pgpu reply in
+  let answer = by_intent ~adopt ~__context ~host ~pgpu `inherited in
+  Alcotest.(check (triple (pair string (list string)) string (list string)))
+    "the answer and steps, the GPU's own request, and its rows"
+    (("nothing", ["adopt"]), "enabled", ["MIG 1g.24gb"])
+    ( answer
+    , API.partition_mode_intent_to_string
+        (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+    , Test_gpu_partition_helper.profiles_of ~__context pgpu
+    )
+
+(* A GPU of the host that follows a group asking [group_request], with its own
+   request [own], and [adopt]: the adoption step on a read that shows one
+   partition, as the evaluation runs it *)
+let adoption_setup ~group_request ~own =
+  let __context, host, pgpu = host_setup () in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:group_request
+      ()
+  in
+  Db.PGPU.set_GPU_group ~__context ~self:pgpu ~value:group ;
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:own ;
+  let reply =
+    Test_gpu_partition_helper.(observed ~vfs:(Some 16) [partitions])
+      .Gpu_partition_helper.reply
+  in
+  let adopt () = Gpu_partition_helper.adopt_reply ~__context ~self:pgpu reply in
+  (__context, host, pgpu, adopt)
+
+(* [by_intent] with the GPU's stored request, as the callers pass it; the steps
+   that ran *)
+let discover ~__context ~host ~pgpu ~adopt =
+  snd
+    (by_intent ~adopt ~__context ~host ~pgpu
+       (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+    )
+
+let own_request ~__context pgpu =
+  API.partition_mode_intent_to_string
+    (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+
+(* Planted fault: [adopt_reply] leaves the GPU's own request as it was, so
+   that every discovery adopts again *)
+let a_second_discovery_adopts_nothing () =
+  [`adopted; `inherited]
+  |> List.iter @@ fun own ->
+     let __context, host, pgpu, adopt =
+       adoption_setup ~group_request:`adopted ~own
+     in
+     let first = discover ~__context ~host ~pgpu ~adopt in
+     let second = discover ~__context ~host ~pgpu ~adopt in
+     Alcotest.(check (triple (list string) (list string) (list string)))
+       (Printf.sprintf
+          "own request %s: the steps of each discovery, and the rows"
+          (API.partition_mode_intent_to_string own)
+       )
+       (["adopt"], ["converge"], ["MIG 1g.24gb"])
+       (first, second, Test_gpu_partition_helper.profiles_of ~__context pgpu)
+
+(* Planted fault: [resolve] gives [`adopted] for a GPU that follows an adopted
+   group whatever its rows *)
+let an_adopted_gpu_set_back_to_inherited_is_not_armed_again () =
+  let __context, host, pgpu, adopt =
+    adoption_setup ~group_request:`adopted ~own:`adopted
+  in
+  let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`inherited ;
+  Alcotest.(check (list string))
+    "the steps of the next discovery" ["converge"]
+    (discover ~__context ~host ~pgpu ~adopt)
+
+(* Planted fault: [adopt_reply] leaves the own request [adopted] and records
+   the rows, so that the GPU is armed again once its rows are gone *)
+let an_adopted_gpu_whose_partitions_are_destroyed_is_not_armed_again () =
+  let __context, host, pgpu, adopt =
+    adoption_setup ~group_request:`adopted ~own:`inherited
+  in
+  let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+  Db.PGPU.get_partitions ~__context ~self:pgpu
+  |> List.iter (fun self -> Db.GPU_partition.destroy ~__context ~self) ;
+  Alcotest.(check (pair string (list string)))
+    "the own request, and the steps of the next discovery"
+    ("enabled", ["converge"])
+    (own_request ~__context pgpu, discover ~__context ~host ~pgpu ~adopt)
+
+(* Planted fault: [converge_by_intent] runs the adoption step for an own
+   [`disabled] request *)
+let an_adopted_gpu_set_to_disabled_is_taken_back_not_adopted () =
+  let __context, host, pgpu, adopt =
+    adoption_setup ~group_request:`adopted ~own:`adopted
+  in
+  let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`disabled ;
+  Alcotest.(check (list string))
+    "the steps of the next discovery" ["turn_off"]
+    (discover ~__context ~host ~pgpu ~adopt)
+
+(* The behaviour as it stands, which the clearing of an own [adopted] that was
+   never taken up keeps: the GPU follows its group, which still asks for
+   adoption. Planted fault: [resolve] gives [`disabled] for a GPU with no rows
+   that follows an adopted group *)
+let a_gpu_never_adopted_and_set_back_to_inherited_follows_its_adopted_group () =
+  let __context, host, pgpu, _ =
+    adoption_setup ~group_request:`adopted ~own:`adopted
+  in
+  let nothing_shown () =
+    Gpu_partition_helper.adopt_reply ~__context ~self:pgpu
+      Test_gpu_partition_helper.(observed ~vfs:(Some 16) [mig_on_none_carved])
+        .Gpu_partition_helper.reply
+  in
+  let (_ : string list) =
+    discover ~__context ~host ~pgpu ~adopt:nothing_shown
+  in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`inherited ;
+  Alcotest.(check (list string))
+    "the steps of the next discovery" ["adopt"]
+    (discover ~__context ~host ~pgpu ~adopt:nothing_shown)
+
+(* Planted fault: [converge_by_intent] forgets nothing that adoption told, so
+   that adoption asked for again on the same layout is refused in silence *)
+let a_gpu_asked_for_adoption_again_is_told_again_why_it_is_refused () =
+  Test_gpu_partition_helper.collecting_messages @@ fun sent ->
+  let __context, host, pgpu, _ =
+    adoption_setup ~group_request:`inherited ~own:`adopted
+  in
+  let adopt () =
+    Gpu_partition_helper.adopt_reply ~__context ~self:pgpu
+      Test_gpu_partition_helper.(observed ~vfs:(Some 16) [overlapping])
+        .Gpu_partition_helper.reply
+  in
+  let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`disabled ;
+  let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`adopted ;
+  let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+  Alcotest.(check (pair string int))
+    "the own request, and the messages sent" ("adopted", 2)
+    (own_request ~__context pgpu, List.length !sent)
+
+(* Planted fault: the adoption's message is sent at every discovery of an
+   adopted GPU, not only at the one that adopts it *)
+let each_gpu_of_an_adopted_group_is_told_once_that_it_was_adopted () =
+  Test_gpu_partition_helper.collecting_messages @@ fun sent ->
+  let __context, host, first = host_setup () in
+  let second = Test_common.make_pgpu ~__context ~host () in
+  let group =
+    Test_common.make_gpu_group ~__context ~partition_mode_intent:`adopted ()
+  in
+  let reply =
+    Test_gpu_partition_helper.(observed ~vfs:(Some 16) [partitions])
+      .Gpu_partition_helper.reply
+  in
+  let discover_all () =
+    List.iter
+      (fun pgpu ->
+        let adopt () =
+          Gpu_partition_helper.adopt_reply ~__context ~self:pgpu reply
+        in
+        let (_ : string list) = discover ~__context ~host ~pgpu ~adopt in
+        ()
+      )
+      [first; second]
+  in
+  List.iter
+    (fun pgpu -> Db.PGPU.set_GPU_group ~__context ~self:pgpu ~value:group)
+    [first; second] ;
+  discover_all () ;
+  discover_all () ;
+  let adopted =
+    List.filter_map
+      (fun (name, body) ->
+        if String.equal name (fst Api_messages.gpu_partitions_adopted) then
+          Some body
+        else
+          None
+      )
+      !sent
+  in
+  let told pgpu =
+    let uuid = Db.PGPU.get_uuid ~__context ~self:pgpu in
+    List.length
+      (List.filter
+         (Astring.String.is_prefix ~affix:("GPU " ^ uuid ^ " was adopted"))
+         adopted
+      )
+  in
+  Alcotest.(check (triple int int int))
+    "the adoption messages in all, and for each GPU" (2, 1, 1)
+    (List.length adopted, told first, told second)
+
 let adopting =
   [
     Alcotest.test_case
@@ -1619,6 +1824,29 @@ let adopting =
       "a GPU that follows an adopted group and shows partitions turns enabled"
       `Quick
       a_gpu_that_follows_an_adopted_group_and_shows_partitions_turns_enabled
+  ; Alcotest.test_case
+      "a GPU that follows an adopted group is adopted after the host's read"
+      `Quick a_gpu_that_follows_an_adopted_group_is_adopted_after_the_hosts_read
+  ; Alcotest.test_case "a second discovery adopts nothing" `Quick
+      a_second_discovery_adopts_nothing
+  ; Alcotest.test_case "an adopted GPU set back to inherited is not armed again"
+      `Quick an_adopted_gpu_set_back_to_inherited_is_not_armed_again
+  ; Alcotest.test_case
+      "an adopted GPU whose partitions are destroyed is not armed again" `Quick
+      an_adopted_gpu_whose_partitions_are_destroyed_is_not_armed_again
+  ; Alcotest.test_case
+      "an adopted GPU set to disabled is taken back, not adopted" `Quick
+      an_adopted_gpu_set_to_disabled_is_taken_back_not_adopted
+  ; Alcotest.test_case
+      "a GPU never adopted and set back to inherited follows its adopted group"
+      `Quick
+      a_gpu_never_adopted_and_set_back_to_inherited_follows_its_adopted_group
+  ; Alcotest.test_case
+      "a GPU asked for adoption again is told again why it is refused" `Quick
+      a_gpu_asked_for_adoption_again_is_told_again_why_it_is_refused
+  ; Alcotest.test_case
+      "each GPU of an adopted group is told once that it was adopted" `Quick
+      each_gpu_of_an_adopted_group_is_told_once_that_it_was_adopted
   ]
 
 let test =
