@@ -8,4 +8,5 @@ let () =
       ("Test_valid_ref_list", Test_valid_ref_list.test)
     ; ("Test_client", Test_client.test)
     ; ("Test_vm_group", Test_vm_group.test)
+    ; ("Test_gpu_partition_cli", Test_gpu_partition_cli.test)
     ]
