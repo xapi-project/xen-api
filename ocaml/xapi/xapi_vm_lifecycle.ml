@@ -947,7 +947,7 @@ let force_state_reset_keep_current_operations ~__context ~self ~value:state =
     | [] ->
         ()
     | _ :: _ ->
-        Xapi_gpu_partition.wake_evaluation_if_leaving ~__context
+        Xapi_gpu_partition.wake_evaluation_if_waiting ~__context
     ) ;
     Db.VM.get_attached_PCIs ~__context ~self
     |> List.iter (fun pci ->

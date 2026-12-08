@@ -111,6 +111,12 @@ type _ question =
           when the helper did not read the catalogue, or when any page's
           section could not be decoded: a catalogue that is only partly known
           is not a catalogue *)
+  | Type_profiles :
+      Gpumon_interface.Partition_helper.V1_0.Geometry.type_profile list question
+      (** the GPU instance profile of each vGPU type, from every page in order;
+          empty when the case was not read or the reply gives none. A page's
+          profiles that cannot be decoded are logged and left out, and never
+          make the read unreadable *)
 
 val ask : 'a question -> reply -> 'a
 (** The answer to a question about a decoded reply *)

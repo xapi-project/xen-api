@@ -149,6 +149,8 @@ let prototyped_of_field = function
       Some "26.18.0-next"
   | "GPU_partition", "uuid" ->
       Some "26.18.0-next"
+  | "VGPU_type", "partition_profile_id" ->
+      Some "26.24.0-next"
   | "VGPU_type", "partition_max_vgpus" ->
       Some "26.24.0-next"
   | "VGPU_type", "partition_slices" ->
@@ -159,6 +161,8 @@ let prototyped_of_field = function
       Some "26.18.0-next"
   | "VGPU", "resident_on_partition" ->
       Some "26.18.0-next"
+  | "GPU_group", "is_default_for_model" ->
+      Some "26.24.0-next"
   | "PGPU", "requires_reset" ->
       Some "26.18.0-next"
   | "PGPU", "partition_layout_generation" ->
@@ -172,6 +176,8 @@ let prototyped_of_field = function
   | "PGPU", "partition_applied" ->
       Some "26.24.0-next"
   | "PGPU", "partition_requested" ->
+      Some "26.24.0-next"
+  | "GPU_group", "partition_mode_intent" ->
       Some "26.24.0-next"
   | "PGPU", "partition_mode_intent" ->
       Some "26.24.0-next"
@@ -369,6 +375,8 @@ let prototyped_of_message = function
       Some "25.7.0"
   | "Repository", "introduce_bundle" ->
       Some "24.23.0"
+  | "GPU_group", "set_partition_mode_intent" ->
+      Some "26.24.0-next"
   | "PGPU", "set_partition_mode_intent" ->
       Some "26.24.0-next"
   | "PGPU", "scan" ->

@@ -4578,6 +4578,18 @@ let pgpu_record rpc session_id pgpu =
               ~value:(Record_util.partition_mode_intent_of_string v)
           )
           ()
+      ; make_field ~name:"supported-partition-profiles"
+          ~get:(fun () ->
+            concat_with_semi (x ()).API.pGPU_supported_partition_profiles
+          )
+          ~get_set:(fun () -> (x ()).API.pGPU_supported_partition_profiles)
+          ()
+      ; make_field ~name:"remaining-partition-profiles"
+          ~get:(fun () ->
+            concat_with_semi (x ()).API.pGPU_remaining_partition_profiles
+          )
+          ~get_set:(fun () -> (x ()).API.pGPU_remaining_partition_profiles)
+          ()
       ]
   }
 
@@ -4673,6 +4685,17 @@ let gpu_group_record rpc session_id gpu_group =
               ~value:(Record_util.allocation_algorithm_of_string ty)
           )
           ()
+      ; make_field ~name:"partition-mode-intent"
+          ~get:(fun () ->
+            Record_util.partition_mode_intent_to_string
+              (x ()).API.gPU_group_partition_mode_intent
+          )
+          ~set:(fun v ->
+            Client.GPU_group.set_partition_mode_intent ~rpc ~session_id
+              ~self:gpu_group
+              ~value:(Record_util.partition_mode_intent_of_string v)
+          )
+          ()
       ]
   }
 
@@ -4751,6 +4774,20 @@ let vgpu_record rpc session_id vgpu =
             try get_uuid_from_ref (x ()).API.vGPU_resident_on with _ -> nid
           )
           ()
+      ; make_field ~name:"resident-on-partition"
+          ~get:(fun () ->
+            try get_uuid_from_ref (x ()).API.vGPU_resident_on_partition
+            with _ -> nid
+          )
+          ()
+      ; make_field ~name:"scheduled-to-be-resident-on-partition"
+          ~get:(fun () ->
+            try
+              get_uuid_from_ref
+                (x ()).API.vGPU_scheduled_to_be_resident_on_partition
+            with _ -> nid
+          )
+          ()
       ; make_field ~name:"compatibility-metadata"
           ~get:(fun () ->
             map_and_concat
@@ -4799,6 +4836,16 @@ let gpu_partition_record rpc session_id gpu_partition =
           ()
       ; make_field ~name:"profile"
           ~get:(fun () -> (x ()).API.gPU_partition_profile)
+          ()
+      ; make_field ~name:"placement-start"
+          ~get:(fun () ->
+            Int64.to_string (x ()).API.gPU_partition_placement_start
+          )
+          ()
+      ; make_field ~name:"placement-size"
+          ~get:(fun () ->
+            Int64.to_string (x ()).API.gPU_partition_placement_size
+          )
           ()
       ; make_field ~name:"vendor-slot-id"
           ~get:(fun () ->

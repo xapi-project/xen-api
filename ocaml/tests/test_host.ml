@@ -1465,7 +1465,7 @@ let a_pass_that_asks_no_retry_resets_the_count () =
    marked applied and stays owed on every evaluation *)
 let a_request_with_nothing_to_apply_is_not_owed () =
   let __context = owed_setup () in
-  let pgpu = owed_card ~__context ~intent:`adopted () in
+  let pgpu = owed_card ~__context ~intent:`not_checked () in
   let retries = ref 0 in
   let evaluate () =
     evaluate_owed ~__context ~converge:(not_called "converge")
@@ -1483,7 +1483,7 @@ let a_request_with_nothing_to_apply_is_not_owed () =
    request applied, so the request it just counted stays owed *)
 let a_reapplied_request_with_nothing_to_apply_is_not_owed () =
   let __context = owed_setup () in
-  let pgpu = owed_card ~__context ~intent:`adopted () in
+  let pgpu = owed_card ~__context ~intent:`not_checked () in
   Xapi_host.reapply_partition_mode_intent ~__context
     ~host:(Helpers.get_localhost ~__context)
     ~pgpu ;
@@ -1794,7 +1794,7 @@ let a_switch_off_requests_no_card_and_keeps_the_request_for_a_later_switch_on ()
    marked applied *)
 let a_card_with_nothing_to_apply_is_not_owed_after_a_switch_on () =
   let __context = owed_setup () in
-  let pgpu = owed_card ~__context ~intent:`adopted ~applied:2L () in
+  let pgpu = owed_card ~__context ~intent:`not_checked ~applied:2L () in
   Atomic.set Xapi_host.every_card_requested true ;
   evaluate_owed ~__context ~converge:(not_called "converge")
     ~turn_off:(not_called "turn_off") () ;
@@ -1966,11 +1966,76 @@ let a_held_card_is_told_once_per_request () =
   let sent = alerts_sent (fun () -> passes ~__context ~converge cap) in
   Alcotest.(check int) "told again for the new request" 1 (List.length sent)
 
+(* A card whose request is owed while a VM with a vGPU uses it: the evaluation
+   finds the card occupied. The VM then halts, and the wake that the halt
+   causes runs the evaluation again, which now finds the card free. Gives the
+   card's applied count after the first evaluation and after the halt *)
+let applied_before_and_after_the_vm_stops ~__context ~pgpu =
+  let vm = make_vm ~__context () in
+  let gPU_group = make_gpu_group ~__context () in
+  let _type = make_vgpu_type ~__context ~implementation:`nvidia () in
+  let (_ : API.ref_VGPU) = make_vgpu ~__context ~vM:vm ~gPU_group ~_type () in
+  let occupied = ref true in
+  let converge ~held:_ ~pgpu:_ =
+    if !occupied then
+      Xapi_gpu_converge.(Owed Occupied)
+    else
+      Xapi_gpu_converge.Done
+  in
+  let evaluate () =
+    evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") ()
+  in
+  evaluate () ;
+  let before = applied ~__context pgpu in
+  Xapi_gpu_partition.set_evaluation_waker evaluate ;
+  Fun.protect
+    ~finally:(fun () -> Xapi_gpu_partition.set_evaluation_waker ignore)
+    (fun () ->
+      occupied := false ;
+      Xapi_vm_lifecycle.force_state_reset ~__context ~self:vm ~value:`Halted
+    ) ;
+  (before, applied ~__context pgpu)
+
+(* Planted fault: the call in the release block is removed, or wakes only a
+   leaving host; the card then stays owed after the VM stops *)
+let a_card_deferred_for_a_vm_converges_at_the_wake_after_the_vm_stops () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context () in
+  Alcotest.(check (pair int64 int64))
+    "applied while the VM runs, and after it stops" (1L, 2L)
+    (applied_before_and_after_the_vm_stops ~__context ~pgpu)
+
+(* Planted fault: the same as above, and the card with partition rows is
+   read as one with nothing to make. The scope is pinned to whole-card: under
+   the targeted scope the create and the restore are made beside the VMs, so no
+   VM of the card defers them. The converge here is a stand-in that is owed
+   while [occupied] is set, so the case documents the whole-card world and does
+   not exercise the scope itself *)
+let under_the_whole_card_scope_a_kept_row_missing_from_a_gpu_a_vm_uses_is_made_after_the_vm_stops
+    () =
+  let __context = owed_setup () in
+  let pgpu = owed_card ~__context ~intent:`inherited () in
+  let (_ : API.ref_GPU_partition) =
+    make_gpu_partition ~__context ~pGPU:pgpu ()
+  in
+  Test_gpu_partition_helper.with_write_scope Xapi_globs.Whole_card (fun () ->
+      Alcotest.(check (pair int64 int64))
+        "applied while the VM runs, and after it stops" (1L, 2L)
+        (applied_before_and_after_the_vm_stops ~__context ~pgpu)
+  )
+
 let owed_request_tests =
   List.map
     (fun (name, test) -> (name, `Quick, test))
     [
-      ( "the evaluation converges a card whose request is owed"
+      ( "a card deferred for a VM converges at the wake after the VM stops"
+      , a_card_deferred_for_a_vm_converges_at_the_wake_after_the_vm_stops
+      )
+    ; ( "under the whole-card scope a kept row missing from a GPU that a VM \
+         uses is made after the VM stops"
+      , under_the_whole_card_scope_a_kept_row_missing_from_a_gpu_a_vm_uses_is_made_after_the_vm_stops
+      )
+    ; ( "the evaluation converges a card whose request is owed"
       , the_evaluation_converges_a_card_whose_request_is_owed
       )
     ; ( "the evaluation leaves a card whose request is applied alone"

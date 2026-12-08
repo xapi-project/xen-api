@@ -557,7 +557,7 @@ let pool_migrate ~__context ~vm ~host ~options =
   | [] ->
       ()
   | _ :: _ ->
-      Xapi_gpu_partition.wake_evaluation_if_leaving ~__context
+      Xapi_gpu_partition.wake_evaluation_if_waiting ~__context
 
 (* CA-328075 after a migration of an NVidia SRIOV vGPU the VM still
  * has the previous PCI attached. This code removes all PCI devices
@@ -2143,7 +2143,7 @@ let migrate_send ~__context ~vm ~dest ~live ~vdi_map ~vif_map ~options ~vgpu_map
   (* After the migration's error handling, so that a failed wake-up is never
      taken for a failed migration. A VM moved inside the pool leaves GPUs of
      this host that may now be looked at again. *)
-  if had_vgpus then Xapi_gpu_partition.wake_evaluation_if_leaving ~__context ;
+  if had_vgpus then Xapi_gpu_partition.wake_evaluation_if_waiting ~__context ;
   new_vm
 
 let vdi_pool_migrate ~__context ~vdi ~sr ~options =

@@ -467,9 +467,11 @@ let make_gpu ~__context ~host ~dom0_access =
 
 (* A scan that must not apply GPU partitioning: [apply] fails if it is called *)
 let scan ~__context ~host =
-  Xapi_pgpu.scan
-    ~apply:(fun ~__context:_ ~timeout:_ -> Alcotest.fail "apply was called")
-    ~__context ~host ~with_gpu_partitioning:`no
+  let apply ~__context:_ ~timeout:_ ~pgpu:_ =
+    Alcotest.fail "apply was called"
+  in
+  Xapi_pgpu.scan ~apply ~__context ~host ~with_gpu_partitioning:`no
+    ~pgpu:Ref.null
 
 let test_scan_behind_host_refused () =
   let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
@@ -547,21 +549,22 @@ let test_scan_refused_stores_nothing () =
   |> Alcotest.(check (option string)) "stored" None
 
 (* A scan with [with_gpu_partitioning] whose [apply] is [apply] *)
-let scan_with ~apply ~with_gpu_partitioning ~__context ~host =
-  Xapi_pgpu.scan ~apply ~__context ~host ~with_gpu_partitioning
+let scan_with ?(pgpu = Ref.null) ~apply ~with_gpu_partitioning ~__context ~host
+    () =
+  Xapi_pgpu.scan ~apply ~__context ~host ~with_gpu_partitioning ~pgpu
 
 (* The sync is done when [apply] is called *)
 let test_scan_yes_applies_after_sync () =
   let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
   let seen = ref "not called" in
-  let apply ~__context:_ ~timeout:_ =
+  let apply ~__context:_ ~timeout:_ ~pgpu:_ =
     seen :=
       Option.fold ~none:"nothing" ~some:sync_result
         (Atomic.get Xapi_pgpu.start_sync)
   in
   with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
   start_sync_after ~before:(Some `Held_back) (fun () ->
-      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master ()
   )
   |> Alcotest.(check (option string)) "stored" (Some "synced") ;
   Alcotest.(check string) "stored when applied" "synced" !seen
@@ -569,9 +572,9 @@ let test_scan_yes_applies_after_sync () =
 let test_scan_no_applies_nothing () =
   let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
   let calls = ref 0 in
-  let apply ~__context:_ ~timeout:_ = incr calls in
+  let apply ~__context:_ ~timeout:_ ~pgpu:_ = incr calls in
   with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
-  scan_with ~apply ~with_gpu_partitioning:`no ~__context ~host:master ;
+  scan_with ~apply ~with_gpu_partitioning:`no ~__context ~host:master () ;
   Alcotest.(check int) "calls" 0 !calls
 
 (* A host behind the pool's newest version stores nothing and applies nothing *)
@@ -579,11 +582,11 @@ let test_scan_held_back_yes_applies_nothing () =
   let __context, master, other = pool_of_two ~gpu_partitioning:`enabled in
   ahead ~__context other ;
   let calls = ref 0 in
-  let apply ~__context:_ ~timeout:_ = incr calls in
+  let apply ~__context:_ ~timeout:_ ~pgpu:_ = incr calls in
   Alcotest.check_raises "refused"
     Api_errors.(Server_error (not_supported_during_upgrade, []))
     (fun () ->
-      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master ()
     ) ;
   Alcotest.(check int) "calls" 0 !calls
 
@@ -593,7 +596,7 @@ let test_scan_yes_gets_the_time_left () =
   let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
   let limit = Mtime.Span.(10 * s) in
   let given = ref limit in
-  let apply ~__context:_ ~timeout = given := timeout in
+  let apply ~__context:_ ~timeout ~pgpu:_ = given := timeout in
   let during () = Thread.delay 0.05 in
   let before = !Xapi_globs.gpu_partitioning_apply_timeout in
   Xapi_globs.gpu_partitioning_apply_timeout := limit ;
@@ -604,7 +607,7 @@ let test_scan_yes_gets_the_time_left () =
       let (_ : API.ref_PGPU) =
         make_gpu ~__context ~host:master ~dom0_access:`enabled
       in
-      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+      scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master ()
     ) ;
   Alcotest.(check bool)
     "less than the limit" true
@@ -614,14 +617,91 @@ let test_scan_yes_gets_the_time_left () =
 let test_scan_apply_error_reaches_the_caller () =
   let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
   let error = Api_errors.(Server_error (operation_not_allowed, ["reason"])) in
-  let apply ~__context:_ ~timeout:_ = raise error in
+  let apply ~__context:_ ~timeout:_ ~pgpu:_ = raise error in
   with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
   start_sync_after (fun () ->
       Alcotest.check_raises "raised" error (fun () ->
           scan_with ~apply ~with_gpu_partitioning:`yes ~__context ~host:master
+            ()
       )
   )
   |> Alcotest.(check (option string)) "synced anyway" (Some "synced")
+
+(* What a scan's application is given for the GPU, and when *)
+let applied_to ~pgpu ~with_gpu_partitioning ~__context ~host =
+  let given = ref None in
+  let apply ~__context:_ ~timeout:_ ~pgpu =
+    given :=
+      Some
+        ( pgpu
+        , Option.fold ~none:"nothing" ~some:sync_result
+            (Atomic.get Xapi_pgpu.start_sync)
+        )
+  in
+  let stored =
+    start_sync_after ~before:(Some `Held_back) (fun () ->
+        scan_with ?pgpu ~apply ~with_gpu_partitioning ~__context ~host ()
+    )
+  in
+  (!given, stored)
+
+let gpu_and_sync = Alcotest.(option (pair (Alcotest_comparators.ref ()) string))
+
+(* The datamodel supplies the null default for a client that sends no GPU; this
+   covers the host-side meaning of null only: the application is given the null
+   reference, so that every GPU of the host is covered.
+   Planted fault: scan passes a non-null reference, or none, to [apply] when
+   the call names no GPU *)
+let test_an_old_clients_scan_without_the_parameter_is_unchanged () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  with_scan_rpc (Mock_rpc.rpc __context) @@ fun () ->
+  let given, _ =
+    applied_to ~pgpu:None ~with_gpu_partitioning:`yes ~__context ~host:master
+  in
+  Alcotest.check gpu_and_sync "given" (Some (Ref.null, "synced")) given
+
+(* The GPU narrows the application only: the host's sync has run when the
+   application is given the GPU. The fixture's sync leaves the GPU records as
+   they are, so this shows that the sync ran, not what it did to each record.
+   Planted fault: scan skips the sync, or applies before it, when a GPU is
+   named *)
+let test_scan_naming_a_gpu_runs_the_sync_before_the_application () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  with_scan_rpc (sync_rpc ~during:ignore __context) @@ fun () ->
+  let named = make_gpu ~__context ~host:master ~dom0_access:`enabled in
+  let given, stored =
+    applied_to ~pgpu:(Some named) ~with_gpu_partitioning:`yes ~__context
+      ~host:master
+  in
+  Alcotest.check gpu_and_sync "given" (Some (named, "synced")) given ;
+  Alcotest.(check (option string)) "stored" (Some "synced") stored
+
+(* Planted fault: scan applies when [with_gpu_partitioning] is no and a GPU is
+   named, or skips the sync *)
+let test_scan_naming_a_gpu_with_no_applies_nothing () =
+  let __context, master, _ = pool_of_two ~gpu_partitioning:`disabled in
+  with_scan_rpc (sync_rpc ~during:ignore __context) @@ fun () ->
+  let named = make_gpu ~__context ~host:master ~dom0_access:`enabled in
+  let given, stored =
+    applied_to ~pgpu:(Some named) ~with_gpu_partitioning:`no ~__context
+      ~host:master
+  in
+  Alcotest.check gpu_and_sync "given" None given ;
+  Alcotest.(check (option string)) "stored" (Some "synced") stored
+
+(* Planted fault: assert_pgpu_is_of_host accepts a GPU of another host, so that
+   the scan runs on the wrong host's record *)
+let test_scan_naming_a_gpu_of_another_host_is_refused () =
+  let __context, master, other = pool_of_two ~gpu_partitioning:`disabled in
+  let foreign = make_gpu ~__context ~host:other ~dom0_access:`enabled in
+  Alcotest.check_raises "refused"
+    Api_errors.(
+      Server_error
+        (invalid_value, ["pgpu"; Db.PGPU.get_uuid ~__context ~self:foreign])
+    )
+    (fun () ->
+      Xapi_pgpu.assert_pgpu_is_of_host ~__context ~host:master ~pgpu:foreign
+    )
 
 (* Pool operators may run it; the role below them may not *)
 let test_scan_roles () =
@@ -915,6 +995,22 @@ let test_sync_held_back =
   ; ( "scan: what the application raises reaches the caller"
     , `Quick
     , test_scan_apply_error_reaches_the_caller
+    )
+  ; ( "an old client's scan without the parameter is unchanged"
+    , `Quick
+    , test_an_old_clients_scan_without_the_parameter_is_unchanged
+    )
+  ; ( "a scan naming a GPU runs the sync before the application"
+    , `Quick
+    , test_scan_naming_a_gpu_runs_the_sync_before_the_application
+    )
+  ; ( "a scan naming a GPU with with_gpu_partitioning no only synchronises"
+    , `Quick
+    , test_scan_naming_a_gpu_with_no_applies_nothing
+    )
+  ; ( "a scan naming a GPU of another host is refused before anything runs"
+    , `Quick
+    , test_scan_naming_a_gpu_of_another_host_is_refused
     )
   ; ("scan: pool operators only", `Quick, test_scan_roles)
   ]
@@ -1246,27 +1342,18 @@ let test_intent_disabled_needs_no_licence () =
   | Error (code, _), _ ->
       Alcotest.failf "refused with %s" code
 
-(* Planted fault: the arm for [`adopted] accepts it, or keeps the old reason
-   text *)
-let test_intent_adopted_is_refused_saying_adoption_is_not_in_this_release () =
+(* Planted fault: the arm for [`adopted] refuses it again *)
+let test_intent_adopted_is_sent_to_the_host () =
   let __context, _, pgpu = intent_setup () in
-  let outcome, calls = set_intent ~__context ~pgpu `adopted in
-  check_refused "adopted" Api_errors.value_not_supported (outcome, calls) ;
-  Alcotest.(check (result unit (pair string (list string))))
-    "the value and the reason"
-    (Error
-       ( Api_errors.value_not_supported
-       , [
-           "partition_mode_intent"
-         ; "adopted"
-         ; "this release does not adopt a GPU yet"
-         ]
-       )
-    )
-    outcome ;
-  Alcotest.(check string)
-    "no fence written" ""
-    (Db.PGPU.get_partition_last_write ~__context ~self:pgpu)
+  match set_intent ~__context ~pgpu `adopted with
+  | Ok (), [(_, _, value, _)] ->
+      Alcotest.(check string)
+        "the value sent to the host" "adopted"
+        (API.partition_mode_intent_to_string value)
+  | Ok (), calls ->
+      Alcotest.failf "%d calls to the host" (List.length calls)
+  | Error (code, _), _ ->
+      Alcotest.failf "refused with %s" code
 
 (* Planted fault: the setter returns without calling the host when the value
    equals the card's stored request, so that the second call does nothing *)
@@ -1390,10 +1477,9 @@ let test_set_partition_mode_intent =
       , `Quick
       , test_intent_disabled_needs_no_licence
       )
-    ; ( "the per-card setter still refuses adopted, saying adoption is not in \
-         this release"
+    ; ( "the per-card setter sends an adopted request to the host"
       , `Quick
-      , test_intent_adopted_is_refused_saying_adoption_is_not_in_this_release
+      , test_intent_adopted_is_sent_to_the_host
       )
     ; ( "a repeated inherited requests the card's run again"
       , `Quick

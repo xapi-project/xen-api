@@ -160,6 +160,34 @@ let is_local_pgpu ~__context (_, pci_rec) =
          is_virtual (make ()) pci_rec.Db_actions.pCI_pci_id
        )
 
+(* The one place that says which values of the setting mean enabled *)
+let gpu_partitioning_on = function
+  | `enabled ->
+      true
+  | `disabled | `default_policy ->
+      false
+
+let gpu_partitioning_enabled ~__context =
+  match Db.Pool.get_all ~__context with
+  | [] ->
+      (* a first start, before the pool record exists *)
+      false
+  | pool :: _ -> (
+    match Db.Pool.get_gpu_partitioning ~__context ~self:pool with
+    | value ->
+        gpu_partitioning_on value
+    | exception Db_exn.DBCache_NotFound ("missing field", _, _) ->
+        info "%s: the pool coordinator's version has no GPU partitioning"
+          __FUNCTION__ ;
+        false
+    | exception Db_actions.String_to_DM.StringEnumTypeError _ ->
+        info
+          "%s: the pool's GPU partitioning value is one this version does not \
+           know"
+          __FUNCTION__ ;
+        false
+  )
+
 (* Makes DB match reality for pgpus on local host *)
 let update_gpus ~__context ~dom0_access_from =
   let host = Helpers.get_localhost ~__context in
@@ -251,7 +279,11 @@ let update_gpus ~__context ~dom0_access_from =
           ~supported_VGPU_types ~size:Constants.pgpu_default_size ~dom0_access
           ~is_system_display_device
       in
-      let group = Xapi_gpu_group.find_or_create ~__context self in
+      let group =
+        Xapi_gpu_group.find_or_create ~__context
+          ~partitioning_enabled:(gpu_partitioning_enabled ~__context)
+          self
+      in
       Helpers.call_api_functions ~__context (fun rpc session_id ->
           Client.Client.PGPU.set_GPU_group ~rpc ~session_id ~self ~value:group
       ) ;
@@ -294,34 +326,6 @@ let update_gpus ~__context ~dom0_access_from =
      restart that ends its upgrade records its new version, then syncs.
    While it is not enabled, every host syncs as before. *)
 
-(* The one place that says which values of the setting mean enabled *)
-let gpu_partitioning_on = function
-  | `enabled ->
-      true
-  | `disabled | `default_policy ->
-      false
-
-let gpu_partitioning_enabled ~__context =
-  match Db.Pool.get_all ~__context with
-  | [] ->
-      (* a first start, before the pool record exists *)
-      false
-  | pool :: _ -> (
-    match Db.Pool.get_gpu_partitioning ~__context ~self:pool with
-    | value ->
-        gpu_partitioning_on value
-    | exception Db_exn.DBCache_NotFound ("missing field", _, _) ->
-        info "%s: the pool coordinator's version has no GPU partitioning"
-          __FUNCTION__ ;
-        false
-    | exception Db_actions.String_to_DM.StringEnumTypeError _ ->
-        info
-          "%s: the pool's GPU partitioning value is one this version does not \
-           know"
-          __FUNCTION__ ;
-        false
-  )
-
 let sync_held_back ~__context ~host =
   gpu_partitioning_enabled ~__context
   && not
@@ -329,119 +333,8 @@ let sync_held_back ~__context ~host =
           ~host:(Helpers.LocalObject host)
        )
 
-let versions_of ~__context host =
-  Helpers.Checks.RPU.get_software_versions ~__context (Helpers.LocalObject host)
-  |> Helpers.Checks.versions_string_of
-
-(* The pool is being updated or upgraded, or its hosts' versions differ *)
-let pool_is_updating ~__context =
-  Helpers.rolling_upgrade_in_progress ~__context
-  || Helpers.Checks.RPU.pool_has_different_host_platform_versions ~__context
-
-let assert_gpu_partitioning_can_be_enabled ~__context =
-  if pool_is_updating ~__context then (
-    info "%s: refused during a pool update or upgrade; host versions: [ %s ]"
-      __FUNCTION__
-      (Db.Host.get_all ~__context
-      |> List.map (fun host ->
-          Printf.sprintf "%s: %s"
-            (Db.Host.get_uuid ~__context ~self:host)
-            (versions_of ~__context host)
-      )
-      |> String.concat "; "
-      ) ;
-    raise Api_errors.(Server_error (not_supported_during_upgrade, []))
-  )
-
-let assert_every_host_reported_gpu_partitioning ~__context =
-  let not_reported self =
-    match Db.Host.get_gpu_partitioning_status ~__context ~self with
-    | `not_reported ->
-        Some (Ref.string_of self)
-    | `inactive | `entering | `active | `leaving ->
-        None
-  in
-  match List.filter_map not_reported (Db.Host.get_all ~__context) with
-  | [] ->
-      ()
-  | hosts ->
-      raise
-        Api_errors.(Server_error (gpu_partitioning_status_not_reported, hosts))
-
-(* What every call that turns GPU partitioning on checks first *)
-let assert_gpu_partitioning_can_be_turned_on ~__context =
-  if not (Pool_features.is_enabled ~__context Features.GPU) then
-    raise Api_errors.(Server_error (feature_restricted, [])) ;
-  assert_gpu_partitioning_can_be_enabled ~__context ;
-  assert_every_host_reported_gpu_partitioning ~__context
-
-(* The request that a GPU follows: its own, or, when it has none, [enabled]
-   while it holds partition rows, else [disabled] *)
-let resolve ~has_rows = function
-  | `inherited ->
-      if has_rows () then
-        `enabled
-      else
-        `disabled
-  | (`enabled | `disabled | `adopted | `not_checked | `delegated) as own ->
-      own
-
-(* Whether the database holds a partition row of the GPU *)
-let holds_rows ~__context ~pgpu =
-  match Db.PGPU.get_partitions ~__context ~self:pgpu with
-  | [] ->
-      false
-  | _ :: _ ->
-      true
-
-(* Whether storing the request would make the GPU divided, or adopted, by its
-   effect: the pool's checks for turning partitioning on apply then, whatever
-   the value's name *)
-let turns_on ~value ~has_rows =
-  match resolve ~has_rows value with
-  | `enabled | `adopted ->
-      true
-  | `disabled | `inherited | `not_checked | `delegated ->
-      false
-
-(* A call sets one request at a time, and only the ones that the convergence
-   is built for are accepted *)
-let assert_partition_mode_intent_accepted ~value =
-  let refuse reason =
-    raise
-      Api_errors.(
-        Server_error
-          ( value_not_supported
-          , [
-              "partition_mode_intent"
-            ; API.partition_mode_intent_to_string value
-            ; reason
-            ]
-          )
-      )
-  in
-  match value with
-  | `enabled | `disabled | `inherited ->
-      ()
-  | `adopted ->
-      refuse "this release does not adopt a GPU yet"
-  | `not_checked | `delegated ->
-      refuse "no call sets it"
-
 (* Whether the GPU can be divided at all *)
-let card_can_be_divided ~__context ~self =
-  match Db.PGPU.get_partition_mode ~__context ~self with
-  | `not_supported ->
-      false
-  | `disabled
-  | `enable_on_reboot
-  | `enabled
-  | `disable_on_reboot
-  | `unknown
-  | `not_checked
-  | `not_in_use
-  | `possibly_enabled ->
-      true
+let card_can_be_divided = Xapi_partition_mode_intent.card_can_be_divided
 
 (* The request can never be reached on a GPU that cannot be divided, and the
    refusal says what the host's refusal of the same GPU says *)
@@ -458,6 +351,20 @@ let assert_card_can_be_divided ~__context ~self =
             ; Gpu.Gpu_partition_order.message_of_refusal refusal
             ]
           )
+      )
+
+(* A scan of one host that names a GPU of another host would run on the wrong
+   host's records, or on two hosts in one call. The null reference names no
+   GPU: the scan then covers every GPU of the host *)
+let assert_pgpu_is_of_host ~__context ~host ~pgpu =
+  if
+    Ref.compare pgpu Ref.null <> 0
+    && Ref.compare (Db.PGPU.get_host ~__context ~self:pgpu) host <> 0
+  then
+    raise
+      Api_errors.(
+        Server_error
+          (invalid_value, ["pgpu"; Db.PGPU.get_uuid ~__context ~self:pgpu])
       )
 
 (* The VMs that have the whole GPU: those the GPU's PCI device is attached to,
@@ -499,18 +406,22 @@ let assert_not_passed_through ~__context ~self =
    that no update is in progress. The answer is advisory: the card's host
    resolves the request again when it converges *)
 let assert_request_may_be_stored ~__context ~self ~value =
-  let has_rows () = holds_rows ~__context ~pgpu:self in
-  if turns_on ~value ~has_rows then (
-    assert_gpu_partitioning_can_be_turned_on ~__context ;
+  let has_rows () =
+    Xapi_partition_mode_intent.holds_rows ~__context ~pgpu:self
+  in
+  let group () = Xapi_partition_mode_intent.group_request ~__context ~self in
+  if Xapi_partition_mode_intent.turns_on ~value ~has_rows ~group then (
+    Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_turned_on
+      ~__context ;
     assert_card_can_be_divided ~__context ~self
   ) else
-    assert_gpu_partitioning_can_be_enabled ~__context
+    Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled ~__context
 
 (* The request is stored on the GPU's host, which is told the fence: the
    newest call that names a GPU is the one that stores. Calls that arrive
    together are ordered by their writes of the fence *)
 let set_partition_mode_intent ~__context ~self ~value =
-  assert_partition_mode_intent_accepted ~value ;
+  Xapi_partition_mode_intent.assert_partition_mode_intent_accepted ~value ;
   assert_request_may_be_stored ~__context ~self ~value ;
   let fence = Uuidx.(to_string (make ())) in
   debug "%s: GPU %s: request %s, fence %s" __FUNCTION__
@@ -571,7 +482,7 @@ let sync_gpus ~__context () : sync_result =
          (%s). Its shared GPU records are not refreshed, nor its GPUs read, \
          until a start at the newest version: finish this host's upgrade"
         fn
-        (versions_of ~__context host)
+        (Xapi_partition_mode_intent.versions_of ~__context host)
         (Helpers.Checks.RPU.max_version_in_pool ~__context
         |> Helpers.Checks.versions_string_of
         ) ;
@@ -652,7 +563,7 @@ let scan_within ~__context ~timeout =
             (other_operation_in_progress, ["host"; Ref.string_of host])
         )
 
-let scan ~apply ~__context ~host:_ ~with_gpu_partitioning =
+let scan ~apply ~__context ~host:_ ~with_gpu_partitioning ~pgpu =
   let limit =
     Clock.Timer.start ~duration:!Xapi_globs.gpu_partitioning_apply_timeout
   in
@@ -668,7 +579,7 @@ let scan ~apply ~__context ~host:_ ~with_gpu_partitioning =
   | `no ->
       ()
   | `yes ->
-      apply ~__context ~timeout:(time_left ())
+      apply ~__context ~timeout:(time_left ()) ~pgpu
 
 let update_group_enabled_VGPU_types ~__context ~self =
   let group = Db.PGPU.get_GPU_group ~__context ~self in
@@ -783,11 +694,6 @@ let log_skipped_move ~__context ~self skip =
       info "%s: GPU %s: its host is not live: its start's scan runs the request"
         __FUNCTION__ uuid
 
-let host_is_live ~__context host =
-  List.exists
-    (fun live -> Int.equal (Ref.compare live host) 0)
-    (Helpers.get_live_hosts ~__context)
-
 (* The request already stored on the GPU is run again on its host, outside
    pgpu_m. The group has been moved already, and stays if the run fails *)
 let run_after_move ~__context ~self ~old_group =
@@ -796,10 +702,12 @@ let run_after_move ~__context ~self ~old_group =
     {
       partitioning_enabled= (fun () -> gpu_partitioning_enabled ~__context)
     ; had_a_group= (fun () -> Db.is_valid_ref __context old_group)
-    ; pool_updating= (fun () -> pool_is_updating ~__context)
+    ; pool_updating=
+        (fun () -> Xapi_partition_mode_intent.pool_is_updating ~__context)
     ; gpu_feature= (fun () -> Pool_features.is_enabled ~__context Features.GPU)
     ; divisible= (fun () -> card_can_be_divided ~__context ~self)
-    ; host_live= (fun () -> host_is_live ~__context host)
+    ; host_live=
+        (fun () -> Xapi_partition_mode_intent.host_is_live ~__context host)
     }
   in
   match decide_move_run reads with

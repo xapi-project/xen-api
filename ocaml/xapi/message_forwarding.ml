@@ -6303,12 +6303,18 @@ functor
         let remote_fn = Client.PGPU.disable_dom0_access ~self in
         do_op_on ~__context ~local_fn ~host ~remote_fn
 
-      let scan ~__context ~host ~with_gpu_partitioning =
-        info "PGPU.scan: host = '%s'; with_gpu_partitioning = '%s'"
+      let scan ~__context ~host ~with_gpu_partitioning ~pgpu =
+        Xapi_pgpu.assert_pgpu_is_of_host ~__context ~host ~pgpu ;
+        info "PGPU.scan: host = '%s'; with_gpu_partitioning = '%s'; pgpu = '%s'"
           (host_uuid ~__context host)
-          (API.pgpu_scan_partitioning_to_string with_gpu_partitioning) ;
-        let local_fn = Local.PGPU.scan ~host ~with_gpu_partitioning in
-        let remote_fn = Client.PGPU.scan ~host ~with_gpu_partitioning in
+          (API.pgpu_scan_partitioning_to_string with_gpu_partitioning)
+          ( if Ref.compare pgpu Ref.null = 0 then
+              ""
+            else
+              pgpu_uuid ~__context pgpu
+          ) ;
+        let local_fn = Local.PGPU.scan ~host ~with_gpu_partitioning ~pgpu in
+        let remote_fn = Client.PGPU.scan ~host ~with_gpu_partitioning ~pgpu in
         do_op_on ~local_fn ~__context ~host ~remote_fn
     end
 
@@ -6326,6 +6332,13 @@ functor
         Helpers.with_global_lock (fun () ->
             Local.GPU_group.destroy ~__context ~self
         )
+
+      let set_partition_mode_intent ~__context ~self ~value =
+        info
+          "GPU_group.set_partition_mode_intent: gpu_group = '%s'; value = '%s'"
+          (gpu_group_uuid ~__context self)
+          (API.partition_mode_intent_to_string value) ;
+        Local.GPU_group.set_partition_mode_intent ~__context ~self ~value
 
       let update_enabled_VGPU_types ~__context ~self =
         info "GPU_group.update_enabled_VGPU_types: gpu_group = '%s'"
@@ -6459,7 +6472,8 @@ functor
       let destroy ~__context ~self =
         info "GPU_partition.destroy: gpu_partition = '%s'"
           (Db.GPU_partition.get_uuid ~__context ~self) ;
-        Xapi_pgpu.assert_gpu_partitioning_can_be_enabled ~__context ;
+        Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled
+          ~__context ;
         let local_fn = Local.GPU_partition.destroy ~self in
         match Xapi_gpu_partition.locate ~__context self with
         | None ->
@@ -6483,7 +6497,8 @@ functor
            = %Ld"
           (pgpu_uuid ~__context pGPU)
           profile placement_start ;
-        Xapi_pgpu.assert_gpu_partitioning_can_be_turned_on ~__context ;
+        Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_turned_on
+          ~__context ;
         if Int64.compare placement_start (-1L) < 0 then
           raise
             Api_errors.(

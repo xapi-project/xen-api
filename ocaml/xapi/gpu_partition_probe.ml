@@ -102,6 +102,19 @@ module Catalogue_next_view = struct
   type t = {data: data} [@@deriving rpcty]
 end
 
+(* The vGPU types' profiles that a page reports, whichever page it is. A fault
+   in them is logged and costs only them *)
+module Type_profiles_view = struct
+  type geometry = {
+      type_profiles: Wire.Geometry.nullable_type_profile_list option
+  }
+  [@@deriving rpcty]
+
+  type data = {geometry: geometry option} [@@deriving rpcty]
+
+  type t = {data: data} [@@deriving rpcty]
+end
+
 type xapi_kind =
   | Helper_absent
   | Helper_not_executable
@@ -182,6 +195,7 @@ type first_page = {
   ; mode: Mode_view.t
   ; creatable: (Wire.Creatable.t option, [`Msg of string]) result
   ; catalogue: (Wire.Geometry.profile list option, [`Msg of string]) result
+  ; type_profiles: (Wire.Geometry.type_profile list, [`Msg of string]) result
 }
 
 (* A page after the first as read, built only by [read_next_page] *)
@@ -189,6 +203,7 @@ type next_page = {
     next: Next_view.t
   ; creatable: (Wire.Creatable.Next.t option, [`Msg of string]) result
   ; catalogue: (Wire.Geometry.profile list option, [`Msg of string]) result
+  ; type_profiles: (Wire.Geometry.type_profile list, [`Msg of string]) result
 }
 
 (* The pages of one reply, page 1 first *)
@@ -390,6 +405,16 @@ let next_catalogue ~bdf rpc =
       match geometry with Some {profiles} -> profiles | None -> None
   )
 
+let read_type_profiles ~bdf rpc =
+  read_section Type_profiles_view.typ_of ~bdf rpc
+  |> Result.map (fun ({data= {geometry}} : Type_profiles_view.t) ->
+      match geometry with
+      | Some {type_profiles= Some (Value l)} ->
+          l
+      | Some {type_profiles= Some Null | None} | None ->
+          []
+  )
+
 let read_page ~bdf ~no_document (core, rpc) =
   let* mode = read_view Mode_view.typ_of ~bdf ~no_document rpc in
   Ok
@@ -398,6 +423,7 @@ let read_page ~bdf ~no_document (core, rpc) =
     ; mode
     ; creatable= first_creatable ~bdf rpc
     ; catalogue= first_catalogue ~bdf rpc
+    ; type_profiles= read_type_profiles ~bdf rpc
     }
 
 let read_next_page ~bdf ~no_document (_, rpc) =
@@ -407,6 +433,7 @@ let read_next_page ~bdf ~no_document (_, rpc) =
         next
       ; creatable= next_creatable ~bdf rpc
       ; catalogue= next_catalogue ~bdf rpc
+      ; type_profiles= read_type_profiles ~bdf rpc
       }
       : next_page
       )
@@ -585,6 +612,7 @@ type _ question =
   | Mode : t question
   | Creatable : Wire.Creatable.view option question
   | Catalogue : Wire.Geometry.profile list option question
+  | Type_profiles : Wire.Geometry.type_profile list question
 
 let ask : type a. a question -> reply -> a =
  fun question reply ->
@@ -602,6 +630,16 @@ let ask : type a. a question -> reply -> a =
       Option.bind reply.pages (fun pages ->
           Result.value (catalogue pages) ~default:None
       )
+  | Type_profiles -> (
+      (* A page whose profiles could not be read gives none *)
+      let of_page = Result.value ~default:[] in
+      match reply.pages with
+      | Some {first; next} ->
+          let on_next (p : next_page) = of_page p.type_profiles in
+          of_page first.type_profiles @ List.concat_map on_next next
+      | None ->
+          []
+    )
 
 (* The write verbs are the helper's minor version 1.1 *)
 module Write_wire = Gpumon_interface.Partition_helper.V1_1

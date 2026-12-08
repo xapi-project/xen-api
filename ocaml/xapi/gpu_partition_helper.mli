@@ -118,7 +118,8 @@ val read_cards_at_start :
     the failure is host-wide: then the GPUs not yet read get its reason without
     a read. A GPU whose read waited for the GPU lock in vain is not read:
     nothing is written for it, the other GPUs are still read, and it is
-    returned. The host's other GPUs are set to not_checked. *)
+    returned. The host's other GPUs are set to not_checked. A good read also
+    gives the vGPU types that it names their GPU instance profile id. *)
 
 (** A GPU's state before a sequence of operations on it, with the reply that
     the state was read from *)
@@ -144,20 +145,21 @@ val new_rows_for :
   -> self:API.ref_PGPU
   -> Xapi_gpu_partition_reconcile.new_rows
 (** Whether the partitions that a read of the GPU shows, and that no row stands
-    for, become rows now: [`Record] when its request, with {!Xapi_pgpu.resolve}
-    giving [`inherited] its meaning, turns the GPU on; [`Withhold] otherwise *)
+    for, become rows now: [`Record] when its request, with
+    {!Xapi_partition_mode_intent.resolve} giving [`inherited] its meaning,
+    turns the GPU on; [`Withhold] otherwise *)
 
 val record_probe :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
 (** Writes the GPU's partition_mode and its partition rows from what was read;
     a failure to write the rows is logged and does not escape. The partitions
     of the read that no row stands for become rows only when the GPU's request,
-    once {!Xapi_pgpu.resolve} gives [`inherited] its meaning, is [`enabled] or
-    [`adopted]. Otherwise they stay on the card with no row, and a message
-    GPU_PARTITIONS_NOT_RECORDED names them and the next step, once for each GPU
-    and set of partitions and request: a repeat read of the same set sends
-    nothing, and a read that withholds none, or another request, resets it. Rows
-    that exist are updated as before, whatever the request *)
+    once {!Xapi_partition_mode_intent.resolve} gives [`inherited] its meaning,
+    is [`enabled] or [`adopted]. Otherwise they stay on the card with no row,
+    and a message GPU_PARTITIONS_NOT_RECORDED names them and the next step, once
+    for each GPU and set of partitions and request: a repeat read of the same
+    set sends nothing, and a read that withholds none, or another request,
+    resets it. Rows that exist are updated as before, whatever the request *)
 
 val send_alert :
   (msg:string * int64 -> cls:API.cls -> obj_uuid:string -> body:string -> unit)
@@ -181,6 +183,38 @@ val record_profile_sets :
 val record_reply :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.reply -> unit
 (** {!record_probe} of the reply's case, then {!record_profile_sets} *)
+
+(** What the converge of an [adopted] GPU does with a read of it *)
+type adoption =
+  | Adopt  (** the read shows partitions: take them over *)
+  | Nothing_to_adopt  (** the read shows none, or the GPU cannot be divided *)
+
+val adoption_of_probe : Gpu_partition_probe.t -> (adoption, string) result
+(** [Partitions] is adopted; [None_carved] and [Not_applicable] have nothing to
+    adopt; [Unreadable] is [Error] with the reason's name *)
+
+val adopt_reply :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> Gpu_partition_probe.reply
+  -> (unit, string) result
+(** For a reply that {!adoption_of_probe} adopts, sets the GPU's own request to
+    [enabled], then {!record_reply}: the request comes first so that the
+    partitions are recorded as rows. Otherwise it changes nothing and logs why;
+    the answer is [Error] with the reason only when the reply is unreadable,
+    and [Ok] when it shows nothing to adopt. It sets no run owed: the GPU is
+    divided and recorded under the caller's hold. Callers hold
+    gpu_partitioning_m, as for {!record_reply} *)
+
+val adopt_read :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> (('c, 'd) observation, string) result
+  -> (unit, string) result
+(** {!adopt_reply} for the result of one read of the GPU, when the read gave a
+    usable state. A read that failed, or whose state is refused (the mode
+    changes at the next reset, or two reads disagree), changes nothing, warns
+    and answers [Error] with the reason. Callers hold gpu_partitioning_m *)
 
 val observe_card :
      ?num_vfs:(string -> (int option, string) result)

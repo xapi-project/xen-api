@@ -7675,10 +7675,25 @@ module PGPU = struct
           ; param_release= numbered_release "26.24.0-next"
           ; param_default= Some (VEnum "yes")
           }
+        ; {
+            param_type= Ref _pgpu
+          ; param_name= "pgpu"
+          ; param_doc=
+              "If given, apply the GPU partitioning setting to this GPU of the \
+               host only; the synchronisation stays host-wide. Defaults to \
+               every GPU of the host. The run for this GPU counts as a \
+               request, so if it fails, the evaluation retries it, as after \
+               the setter of the GPU's own request. A GPU that is busy is \
+               named in the error, not the host. Refused with INVALID_VALUE if \
+               the GPU is not a GPU of the host"
+          ; param_release= numbered_release "26.24.0-next"
+          ; param_default= Some (VRef null_ref)
+          }
         ]
       ~errs:
         [
-          Api_errors.not_supported_during_upgrade
+          Api_errors.invalid_value
+        ; Api_errors.not_supported_during_upgrade
         ; Api_errors.other_operation_in_progress
         ; Api_errors.operation_not_allowed
         ]
@@ -7705,9 +7720,11 @@ module PGPU = struct
           (Ref _pgpu, "self", "The GPU")
         ; ( partition_mode_intent
           , "value"
-          , "The request. 'enabled', 'disabled' and 'inherited' are accepted; \
-             'inherited' makes the GPU divided while it holds partitions and \
-             leaves it as it is otherwise; to take a GPU back to undivided use \
+          , "The request. 'enabled', 'disabled', 'inherited' and 'adopted' are \
+             accepted; 'inherited' makes the GPU divided while it holds \
+             partitions and leaves it as it is otherwise; 'adopted' takes over \
+             the partitions the GPU shows, and is refused for a GPU that \
+             already holds partition rows; to take a GPU back to undivided use \
              'disabled'"
           )
         ]
@@ -7926,6 +7943,42 @@ module GPU_group = struct
         )
       ~allowed_roles:_R_READ_ONLY ()
 
+  let set_partition_mode_intent =
+    call ~name:"set_partition_mode_intent" ~lifecycle:[]
+      ~doc:
+        "Store what an administrator asks of the GPUs of this group whose own \
+         request is 'inherited', and make each such GPU's host carry the \
+         request out. Refused during a pool update or upgrade, also while the \
+         hosts' versions differ with no rolling pool upgrade marked. A request \
+         that makes those GPUs divided ('enabled') is also refused while a \
+         host has not reported its GPU partitioning status, and needs a pool \
+         license that includes GPU features. The request is stored first: if a \
+         GPU is used by a VM, it is changed later; a GPU that its host cannot \
+         change raises that GPU's error. The request stays stored, and the \
+         call can be made again"
+      ~params:
+        [
+          (Ref _gpu_group, "self", "The GPU group")
+        ; ( partition_mode_intent
+          , "value"
+          , "The request. 'enabled', 'disabled', 'inherited' and 'adopted' are \
+             accepted; 'inherited' asks nothing of the GPUs that follow the \
+             group; 'adopted' takes over the partitions that those GPUs show"
+          )
+        ]
+      ~errs:
+        [
+          Api_errors.value_not_supported
+        ; Api_errors.not_supported_during_upgrade
+        ; Api_errors.feature_restricted
+        ; Api_errors.gpu_partitioning_status_not_reported
+        ; Api_errors.other_operation_in_progress
+        ; Api_errors.gpu_partition_request_refused
+        ; Api_errors.gpu_partition_operation_incomplete
+        ; Api_errors.gpu_partition_helper_unavailable
+        ]
+      ~allowed_roles:_R_POOL_OP ()
+
   let allocation_algorithm =
     Enum
       ( "allocation_algorithm"
@@ -7954,6 +8007,7 @@ module GPU_group = struct
         ; update_enabled_VGPU_types
         ; update_supported_VGPU_types
         ; get_remaining_capacity
+        ; set_partition_mode_intent
         ]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
@@ -7992,6 +8046,14 @@ module GPU_group = struct
             ~lifecycle:[(Published, rel_vgpu_productisation, "")]
             "enabled_VGPU_types"
             "vGPU types supported on at least one of the pGPUs in this group"
+        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent ~lifecycle:[]
+            ~default_value:(Some (VEnum "inherited")) "partition_mode_intent"
+            "What an administrator asks of the GPUs of this group whose own \
+             request is 'inherited', set with set_partition_mode_intent. \
+             'inherited' means no request on this group"
+        ; field ~qualifier:DynamicRO ~ty:Bool ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VBool false)) "is_default_for_model"
+            "True for the group that new GPUs of its model join"
         ]
       ()
 end
@@ -8247,6 +8309,11 @@ module VGPU_type = struct
             ~default_value:(Some (VInt 0L)) "partition_max_vgpus"
             "How many VGPUs of this type can share one partition, as given by \
              the driver's manifest. 0 means the manifest gives none"
+        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VInt (-1L))) "partition_profile_id"
+            "The vendor's id of the GPU instance profile that one partition \
+             for this type needs, as a read of a GPU reports it; -1 if not \
+             known"
         ]
       ()
 end
@@ -8395,11 +8462,11 @@ module GPU_partition = struct
             "scheduled_VGPUs"
             "List of VGPUs that have reserved this partition but are not yet \
              running on it"
-        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[] ~internal_only:true
+        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[]
             ~default_value:(Some (VInt (-1L))) "placement_start"
             "The start of this partition's placement on the pGPU, in the \
              vendor's placement units; -1 if not known"
-        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[] ~internal_only:true
+        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[]
             ~default_value:(Some (VInt (-1L))) "placement_size"
             "The length of this partition's placement on the pGPU, in the same \
              units; -1 if not known"

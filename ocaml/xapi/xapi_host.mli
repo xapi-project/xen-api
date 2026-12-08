@@ -739,16 +739,17 @@ val apply_gpu_partitioning_within :
     each caller words its own answer *)
 
 val apply_gpu_partitioning_by :
-  __context:Context.t -> timeout:Mtime.Span.t -> unit
+  __context:Context.t -> timeout:Mtime.Span.t -> pgpu:API.ref_PGPU -> unit
 (** {!apply_gpu_partitioning_within} with a limit, answering as PGPU.scan does:
     succeeds when the evaluation ended well and every card run succeeded. It
     raises, in this order: the host step's answer (OPERATION_NOT_ALLOWED with a
     fixed reason on [Held]; OTHER_OPERATION_IN_PROGRESS, as
     {!apply_gpu_partitioning} raises it, on [Retried]); then, when the
-    evaluation ended well, it runs {!scan_cards} for the time that is left of
-    [timeout], and raises OTHER_OPERATION_IN_PROGRESS for a busy lock, then the
-    first card failure. A GPU that no request was made on still runs when it
-    has partition rows and its request is left at the default, as the setter
+    evaluation ended well, it runs the cards for the time that is left of
+    [timeout], as {!apply_gpu_partitioning_to_cards} does for [pgpu], and
+    raises OTHER_OPERATION_IN_PROGRESS for a busy lock, then the first card
+    failure. A GPU that no request was made on still runs when it has
+    partition rows and its request is left at the default, as the setter
     resolves it, so the scan can fail for it; a pool that has not turned GPU
     partitioning on sees no change. *)
 
@@ -766,6 +767,29 @@ val with_gpu_partitioning_hold : (held -> unit) -> [`Ran | `Busy]
     evaluation keeps the lock for longer than 30 s (a provisional value), [f]
     does not run and the answer is [`Busy]. *)
 
+val converge_by_intent :
+     __context:Context.t
+  -> host:API.ref_host
+  -> pgpu:API.ref_PGPU
+  -> value:API.partition_mode_intent
+  -> owed:(Xapi_gpu_converge.owed -> 'a)
+  -> adopt:(unit -> (unit, string) result)
+  -> not_read:(string -> 'a)
+  -> converge:(unit -> 'a)
+  -> turn_off:(unit -> 'a)
+  -> nothing:(unit -> 'a)
+  -> 'a
+(** What a GPU's stored request [value] asks of a converge: [turn_off] runs for
+    a request that is [disabled] itself, and for an [inherited] one whose group
+    asks [disabled]; [converge] for one that resolves to enabled; for one that
+    resolves [adopted], [adopt] reads the GPU once and takes over the
+    partitions it shows, and the answer is [nothing ()], or [not_read] of the
+    reason when the read failed. Nothing runs for the others, and the answer is
+    [nothing ()]. Before any read or step, a host behind
+    the pool's newest version answers [owed Host_behind], and a request that
+    takes the GPU back to undivided answers [owed Update_running] while the
+    pool is being updated *)
+
 val reapply_partition_mode_intent :
   __context:Context.t -> host:API.ref_host -> pgpu:API.ref_PGPU -> unit
 (** Runs again the request that is stored on one of the host's GPUs, as a new
@@ -781,9 +805,12 @@ val reapply_partition_mode_intent_within :
   -> __context:Context.t
   -> host:API.ref_host
   -> pgpu:API.ref_PGPU
+  -> converge:(held:held -> pgpu:API.ref_PGPU -> unit)
+  -> turn_off:(held:held -> pgpu:API.ref_PGPU -> unit)
   -> unit
 (** {!reapply_partition_mode_intent} with the hold given: [hold] stands in for
-    {!with_gpu_partitioning_hold} *)
+    {!with_gpu_partitioning_hold}, and [converge] and [turn_off] are the runs of
+    the card, as {!scan_cards} takes them *)
 
 val scan_cards :
      __context:Context.t
@@ -804,6 +831,19 @@ val scan_cards :
     tries again. The lock is held
     for all the cards' converges, so the call can run longer than [timeout],
     which bounds only the wait for the lock. *)
+
+val apply_gpu_partitioning_to_cards :
+     __context:Context.t
+  -> host:API.ref_host
+  -> timeout:Mtime.Span.t
+  -> pgpu:API.ref_PGPU
+  -> converge:(held:held -> pgpu:API.ref_PGPU -> unit)
+  -> turn_off:(held:held -> pgpu:API.ref_PGPU -> unit)
+  -> unit
+(** The cards' step of {!apply_gpu_partitioning_by}. When [pgpu] is null it is
+    {!scan_cards}. Otherwise it is {!reapply_partition_mode_intent_within} for
+    that GPU alone, under a hold that waits as long as {!scan_cards} does for
+    [timeout]. *)
 
 val read_gpu :
      held:held

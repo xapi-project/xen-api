@@ -25,8 +25,13 @@ type restore = Reconcile.kept list
    needs a divided GPU asks before it writes anything *)
 let resolves_enabled ~__context ~pgpu =
   match
-    Xapi_pgpu.resolve
-      ~has_rows:(fun () -> Xapi_pgpu.holds_rows ~__context ~pgpu)
+    Xapi_partition_mode_intent.resolve
+      ~has_rows:(fun () ->
+        Xapi_partition_mode_intent.holds_rows ~__context ~pgpu
+      )
+      ~group:(fun () ->
+        Xapi_partition_mode_intent.group_request ~__context ~self:pgpu
+      )
       (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
   with
   | `enabled ->
