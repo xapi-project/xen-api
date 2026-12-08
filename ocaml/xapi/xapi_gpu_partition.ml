@@ -232,7 +232,7 @@ type 'c seen =
    observation contradicts itself or cannot tell whether it has partitions *)
 let seen_of row = function
   | Error message ->
-      Not_read ("card_not_read", message)
+      Not_read (Gpu_partition_helper.card_not_read, message)
   | Ok {Gpu_partition_helper.reply= {probe; _}; state} -> (
     match probe with
     | Gpu_partition_probe.Unreadable {reason; _} ->
@@ -253,7 +253,10 @@ let seen_of row = function
             | Partitions_without_vfs ) ->
             Off_card probe
         | Error (Contradiction | Partitions_unreadable) ->
-            Not_read ("card_not_read", "the GPU's reads contradict each other")
+            Not_read
+              ( Gpu_partition_helper.card_not_read
+              , "the GPU's reads contradict each other"
+              )
       )
     )
   )
@@ -351,6 +354,30 @@ let exec_step ~__context ~card ~write = function
            )
         )
 
+let vgpu_resident_reason = "vgpu_resident"
+
+let vgpu_resident_message =
+  "a VM runs on the GPU, and the host allows a write only when none does"
+
+(* The removal's steps, or the observation's own refusal. When the observation
+   allows the removal, the write scope is the whole card and a VM runs on the
+   card, this raises GPU_PARTITION_REQUEST_REFUSED: that scope refuses for the
+   VMs that use other partitions too. The check runs under the host's GPU
+   partitioning lock, which a VM start does not take: a VM that starts during
+   the write is not refused *)
+let removal_in_scope ~__context ~card ~card_occupied instance state =
+  match removal instance state with
+  | Error _ as observed ->
+      observed
+  | Ok _ as steps -> (
+    match !Xapi_globs.gpu_partitioning_write_scope with
+    | Xapi_globs.Whole_card when card_occupied ~__context ~card ->
+        refuse Api_errors.gpu_partition_request_refused
+          [Ref.string_of card; vgpu_resident_reason; vgpu_resident_message]
+    | Xapi_globs.Whole_card | Xapi_globs.Targeted ->
+        steps
+  )
+
 (* Under the hold, with the card observed: a partition that the card does not
    show goes if no VM uses it, and a partition that was withheld from being
    recorded is recorded from the same read. One that the card shows is removed
@@ -359,7 +386,8 @@ let exec_step ~__context ~card ~write = function
    refused as such, for the coordinator to give the mark back; the card changed
    in part, or may have, and the call is refused so that the row stays
    [destroying] and a call again finishes the work *)
-let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write =
+let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
+    ~card_occupied =
   let row = (self, Db.GPU_partition.get_record_internal ~__context ~self) in
   let seen () = seen_of row (read ~held ~__context ~card) in
   let unavailable reason message =
@@ -374,8 +402,8 @@ let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write =
     refuse Api_errors.gpu_partition_request_refused
       [
         Ref.string_of card
-      ; Gpu_partition_helper.order_refusal_reason refusal
-      ; Gpu_partition_helper.order_refusal_message refusal
+      ; Order.reason_of_refusal refusal
+      ; Order.message_of_refusal refusal
       ]
   in
   match seen () with
@@ -386,7 +414,7 @@ let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write =
       delete_and_record ~__context ~self ~card probe
   | On_card (instance, state) -> (
       unused () ;
-      match removal instance state with
+      match removal_in_scope ~__context ~card ~card_occupied instance state with
       | Error refusal ->
           refused_by_card refusal
       | Ok steps -> (
@@ -447,7 +475,7 @@ let assert_partitioning_active ~__context ~host =
           pool
       ]
 
-let destroy ~__context ~self ~read ~write ~hold =
+let destroy ~__context ~self ~read ~write ~hold ~card_occupied =
   Xapi_pgpu.assert_gpu_partitioning_can_be_enabled ~__context ;
   match locate ~__context self with
   | None ->
@@ -457,6 +485,7 @@ let destroy ~__context ~self ~read ~write ~hold =
       match
         hold (fun held ->
             destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
+              ~card_occupied
         )
       with
       | `Ran ->
@@ -581,3 +610,22 @@ let apply ~__context ~self ?choose transition =
   Helpers.with_global_lock (fun () ->
       apply_nolock ~__context ~self ?choose transition
   )
+
+(* The host's GPU partitioning evaluation is in Xapi_host, which depends on the
+   modules that free partitions, so it registers its wake-up here when it
+   loads. Until then, and in tests that do not set one, nothing is woken. *)
+let evaluation_waker : (unit -> unit) Atomic.t = Atomic.make ignore
+
+let set_evaluation_waker waker = Atomic.set evaluation_waker waker
+
+let wake_evaluation_if_leaving ~__context =
+  try
+    let host = Helpers.get_localhost ~__context in
+    match Db.Host.get_gpu_partitioning_status ~__context ~self:host with
+    | `leaving ->
+        (Atomic.get evaluation_waker) ()
+    | `inactive | `entering | `active | `not_reported ->
+        ()
+  with e ->
+    warn "Waking the GPU partitioning evaluation failed: %s"
+      (Printexc.to_string e)

@@ -472,7 +472,9 @@ let make_pgpu ~__context ?(ref = Ref.make ()) ?(uuid = make_uuid ())
     ?(partition_layout_generation = 0L) () =
   Db.PGPU.create ~__context ~ref ~uuid ~pCI ~gPU_group ~host ~other_config ~size
     ~supported_VGPU_max_capacities ~dom0_access ~is_system_display_device
-    ~compatibility_metadata:[] ~partition_mode ~supported_partition_profiles:[]
+    ~partition_mode_intent:`inherited ~partition_requested:0L
+    ~partition_applied:0L ~partition_last_write:"" ~compatibility_metadata:[]
+    ~partition_mode ~supported_partition_profiles:[]
     ~remaining_partition_profiles:[] ~partition_layout_generation
     ~requires_reset:false ;
   Db.PGPU.set_supported_VGPU_types ~__context ~self:ref

@@ -2814,17 +2814,19 @@ type held = Lock_held
 (* Runs [f] holding gpu_partitioning_m, unless an evaluation keeps it for more
    than [gpu_partitioning_hold_bound]; then [f] does not run and the answer is
    [`Busy] *)
-let with_gpu_partitioning_hold f =
+let with_gpu_partitioning_hold_within ~bound f =
   match
-    Xapi_stdext_threads.Threadext.mutex_execute_within
-      ~timeout:gpu_partitioning_hold_bound gpu_partitioning_m (fun () ->
-        f Lock_held
+    Xapi_stdext_threads.Threadext.mutex_execute_within ~timeout:bound
+      gpu_partitioning_m (fun () -> f Lock_held
     )
   with
   | Some () ->
       `Ran
   | None ->
       `Busy
+
+let with_gpu_partitioning_hold f =
+  with_gpu_partitioning_hold_within ~bound:gpu_partitioning_hold_bound f
 
 (* A bounded read: a FIFO or a large file at the path forces it off rather
    than block or fill memory *)
@@ -2958,9 +2960,64 @@ let destroy_instance_on_gpu ~held:(_ : held) ~__context ~lock ~card ~profile_id
   | Error message ->
       Gpu_partition_probe.(Refused (Lock_refused message))
 
+(* The helper's command that sets the MIG mode of [card], behind the same gate
+   as [read_gpu]. A gate that stays shut is a refusal: nothing ran. Callers
+   hold gpu_partitioning_m *)
+let set_mig_mode_on_gpu ~held:(_ : held) ~__context ~lock ~card ~enable =
+  let bdf = card_bdf ~__context card in
+  match
+    when_start_synced (fun () ->
+        Gpu_partition_helper.(
+          set_mig_mode_locked ~lock ~run:run_helper_within bdf ~enable
+        )
+    )
+  with
+  | Ok outcome ->
+      outcome
+  | Error message ->
+      Gpu_partition_probe.(Mode_refused (Lock_refused message))
+
+(* [set_mig_mode_on_gpu] with gpumon kept off the GPU: the hold, then gpumon,
+   then the helper's GPU lock, which is the order of a VM start that does not
+   take the hold *)
+let set_mig_mode_gpumon_stopped ~held ~__context ~lock ~card ~enable =
+  Xapi_gpumon.with_gpumon_stopped ~timeout:!Xapi_globs.gpumon_stop_timeout
+    (fun () -> set_mig_mode_on_gpu ~held ~__context ~lock ~card ~enable
+  )
+
 let gpu_uuids ~__context gpus =
   String.concat ", "
     (List.map (fun self -> Db.PGPU.get_uuid ~__context ~self) gpus)
+
+(* How many evaluations in a row may find a GPU busy or not settled while it is
+   drained before it is held with an error log. An evaluation that asks for
+   another runs a minute later, so the cap is about five minutes *)
+let gpu_drain_attempt_cap = 5
+
+let gpu_drain_attempts = Xapi_gpu_drain.new_attempts ()
+
+(* The drain of one GPU that may still be divided. Callers hold
+   gpu_partitioning_m, and the mode command runs with gpumon off the GPU: the
+   hold, then gpumon, then the helper's GPU lock, which is the order of a VM
+   start that does not take the hold *)
+let drain_gpu ~held ~__context ~lock ~card =
+  Xapi_gpu_drain.drain_card
+    ~occupied:(fun () -> Xapi_gpu_drain.card_occupied ~__context ~card)
+    ~observe:(fun () -> read_gpu ~held ~__context ~lock ~card)
+    ~destroy:(fun
+        {
+          Gpumon_interface.Partition_helper.V1_0.Geometry.profile_id
+        ; placement
+        ; _
+        }
+      ->
+      destroy_instance_on_gpu ~held ~__context ~lock ~card ~profile_id
+        ~start:placement.start
+    )
+    ~mode_off:(fun () ->
+      set_mig_mode_gpumon_stopped ~held ~__context ~lock ~card ~enable:false
+    )
+    ~record:(Xapi_gpu_drain.record ~__context ~card)
 
 (* The GPUs that may still be divided, or whose state is not known *)
 let gpus_that_may_be_divided ~__context ~self =
@@ -3061,10 +3118,28 @@ let leave ~held:witness ~__context ~lock ~retry ~self ~reason ~status
             )
       | [], [] ->
           release ()
-      | [], (_ :: _ as gpus) ->
-          held
-            ("GPUs that may still be divided: " ^ gpu_uuids ~__context gpus)
-            gpus
+      | [], (_ :: _ as gpus) -> (
+          let waits =
+            List.filter_map
+              (fun card ->
+                let verdict = drain_gpu ~held:witness ~__context ~lock ~card in
+                Xapi_gpu_drain.settle ~cap:gpu_drain_attempt_cap
+                  gpu_drain_attempts ~card verdict
+                |> Xapi_gpu_drain.leave_wait verdict
+              )
+              gpus
+          in
+          let left = gpus_that_may_be_divided ~__context ~self in
+          match Xapi_gpu_drain.next ~left ~waits with
+          | Xapi_gpu_drain.Release ->
+              release ()
+          | Xapi_gpu_drain.Retry_for why ->
+              retried ("GPUs not drained yet: " ^ why)
+          | Xapi_gpu_drain.Hold_left ->
+              held
+                ("GPUs that may still be divided: " ^ gpu_uuids ~__context left)
+                left
+        )
     )
   in
   match state with
@@ -3097,6 +3172,7 @@ let evaluate_gpu_partitioning ~held ~__context ~lock ~retry =
     let self = Helpers.get_localhost ~__context in
     match gpu_partitioning_wanted ~__context ~self with
     | Ok () -> (
+        Xapi_gpu_drain.reset_attempts gpu_drain_attempts ;
         let entered =
           match read_gpu_lock_state ~lock with
           | Ok Fully_on ->
@@ -3136,8 +3212,18 @@ let evaluate_gpu_partitioning ~held ~__context ~lock ~retry =
     | Error reason ->
         (* first, before the key is read, which can wait or be refused *)
         let status = write_not_wanted ~__context ~self reason in
-        leave ~held ~__context ~lock ~retry ~self ~reason ~status
-          (read_gpu_lock_state ~lock)
+        let outcome =
+          leave ~held ~__context ~lock ~retry ~self ~reason ~status
+            (read_gpu_lock_state ~lock)
+        in
+        (* the counts are of one leave: the passes that retry it *)
+        ( match outcome with
+        | Retried _ ->
+            ()
+        | Done | Held _ ->
+            Xapi_gpu_drain.reset_attempts gpu_drain_attempts
+        ) ;
+        outcome
   with e ->
     retried ~detail:(": " ^ Printexc.to_string e) "an unexpected error"
 
@@ -3222,6 +3308,24 @@ and gpu_partitioning_evaluation =
 (* forced once, here, so that two threads never force it together *)
 let () = ignore (Lazy.force gpu_partitioning_evaluation)
 
+(* Asks for one more evaluation and gives its number. A request that cannot
+   start a thread is served with the next one, which the retry brings; the
+   failure is then raised again for the caller to see. *)
+let request_evaluation () =
+  try At_least_once_more.request (Lazy.force gpu_partitioning_evaluation)
+  with e -> Unixext.raise_with_preserved_backtrace e retry_gpu_lock_switch
+
+(* For callers that only want the evaluation to run soon: they return at once,
+   and a failure to ask is logged, since the retry is already scheduled *)
+let request_gpu_partitioning_evaluation () =
+  try ignore (request_evaluation ())
+  with e ->
+    warn "Requesting a GPU partitioning evaluation failed: %s"
+      (Printexc.to_string e)
+
+let () =
+  Xapi_gpu_partition.set_evaluation_waker request_gpu_partitioning_evaluation
+
 (* A test's own GPU lock and retry can be given; production passes the host's *)
 let sync_gpu_partitioning_on ~lock ~retry ~__context =
   with_lock gpu_partitioning_m @@ fun () ->
@@ -3247,12 +3351,7 @@ let raise_not_applied ~self cause =
 
 let apply_gpu_partitioning_within ~__context ~timeout =
   let evaluation = Lazy.force gpu_partitioning_evaluation in
-  (* a request that cannot start a thread is served with the next one, which
-     the retry brings *)
-  let n =
-    try At_least_once_more.request evaluation
-    with e -> Unixext.raise_with_preserved_backtrace e retry_gpu_lock_switch
-  in
+  let n = request_evaluation () in
   debug "%s: waits for the evaluation that covers request %d" __FUNCTION__ n ;
   match At_least_once_more.await ~timeout evaluation n with
   | At_least_once_more.Finished (Ok ()) ->
@@ -3305,10 +3404,6 @@ let scan_answer ~__context = function
   | Retried cause ->
       raise_not_applied ~self:(Helpers.get_localhost ~__context) cause
 
-let apply_gpu_partitioning_by ~__context ~timeout =
-  apply_gpu_partitioning_within ~__context ~timeout:(Some timeout)
-  |> scan_answer ~__context
-
 (* The pool's setting is stored before the coordinator calls each host, so
    the call carries no value: the host re-evaluates from the stored state *)
 let apply_gpu_partitioning ~__context ~host =
@@ -3320,6 +3415,227 @@ let apply_gpu_partitioning ~__context ~host =
       ()
   | Retried cause ->
       raise_not_applied ~self:host cause
+
+(* The stored requests and what they are applied: the pair says a change is
+   owed while its two numbers differ *)
+let store_partition_mode_intent ~__context ~pgpu value =
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value ;
+  Db.PGPU.set_partition_requested ~__context ~self:pgpu
+    ~value:(Int64.succ (Db.PGPU.get_partition_requested ~__context ~self:pgpu))
+
+(* The call that sent the request is not the newest to name the GPU *)
+let refuse_superseded ~pgpu =
+  raise
+    Api_errors.(
+      Server_error
+        ( gpu_partition_request_refused
+        , [
+            Ref.string_of pgpu
+          ; "superseded"
+          ; "a newer request names this GPU, which that request carries out"
+          ]
+        )
+    )
+
+(* Whether a converge may run on the GPU now *)
+let converge_gate ~__context ~host ~pgpu () =
+  Xapi_gpu_converge.Gate.make
+    ~wanted:
+      (Result.map_error Gpu.Host_partitioning.token
+         (gpu_partitioning_wanted ~__context ~self:host)
+      )
+    ~status:(Db.Host.get_gpu_partitioning_status ~__context ~self:host)
+    ~bound_to_nvidia:
+      (List.mem_assoc pgpu
+         (Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
+      )
+
+(* What a converge did, as the setter's call and the log say it *)
+let finish_converge ~__context ~host ~pgpu ~retry answer =
+  let module C = Xapi_gpu_converge in
+  C.record_answer ~__context ~pgpu ~retry answer ;
+  Xapi_gpu_partition.wake_evaluation_if_leaving ~__context ;
+  match answer with
+  | C.Done ->
+      ()
+  | C.Owed owed ->
+      info "%s: GPU %s: the request is stored and its change is owed: %s"
+        __FUNCTION__ (Ref.string_of pgpu) (C.describe_owed owed)
+  | C.Failed failure ->
+      C.raise_failure ~card:pgpu ~host failure
+
+(* The converge of one GPU toward turning its MIG mode on, under the hold.
+   What it could not do is written for a later converge to finish *)
+let converge_partition_mode ~held ~__context ~host ~pgpu ~retry =
+  let module C = Xapi_gpu_converge in
+  let lock = Xapi_pgpu.gpu_lock in
+  let gate = converge_gate ~__context ~host ~pgpu in
+  let mode_on () =
+    set_mig_mode_gpumon_stopped ~held ~__context ~lock ~card:pgpu ~enable:true
+  in
+  let answer =
+    C.converge_card ~gate
+      ~occupied:(fun () -> Xapi_gpu_drain.card_occupied ~__context ~card:pgpu)
+      ~observe:(fun () -> read_gpu ~held ~__context ~lock ~card:pgpu)
+      ~mode_on
+      ~record:(Xapi_gpu_drain.record ~__context ~card:pgpu)
+  in
+  finish_converge ~__context ~host ~pgpu ~retry answer
+
+(* The converge of one GPU toward undivided, under the hold: the drain, at the
+   GPU's own event, with the partition rows kept *)
+let converge_partition_mode_off ~held ~__context ~host ~pgpu ~retry =
+  let answer =
+    Xapi_gpu_converge.turn_off_card ~gate:(converge_gate ~__context ~host ~pgpu)
+      ~drain:(fun () ->
+        drain_gpu ~held ~__context ~lock:Xapi_pgpu.gpu_lock ~card:pgpu
+    )
+  in
+  finish_converge ~__context ~host ~pgpu ~retry answer
+
+(* What a GPU's stored request asks of a converge: [turn_off] runs for a
+   request that is [disabled] itself, [converge] for one that resolves to
+   enabled, and nothing runs for the others. An [inherited] request that
+   resolves to disabled is left alone: a GPU with no request and no partition
+   rows was never divided by a request *)
+let converge_by_intent ~__context ~pgpu ~value ~converge ~turn_off =
+  let has_rows () =
+    match Db.PGPU.get_partitions ~__context ~self:pgpu with
+    | [] ->
+        false
+    | _ :: _ ->
+        true
+  in
+  let nothing () =
+    debug "%s: GPU %s: nothing to apply for request %s" __FUNCTION__
+      (Db.PGPU.get_uuid ~__context ~self:pgpu)
+      (API.partition_mode_intent_to_string value)
+  in
+  match value with
+  | `disabled ->
+      turn_off ()
+  | `inherited | `enabled | `adopted | `not_checked | `delegated -> (
+    match Xapi_gpu_converge.resolve ~has_rows value with
+    | `enabled ->
+        converge ()
+    | `inherited | `disabled | `adopted | `not_checked | `delegated ->
+        nothing ()
+  )
+
+let converge_card_run ~held ~__context ~host ~pgpu =
+  converge_partition_mode ~held ~__context ~host ~pgpu
+    ~retry:retry_gpu_lock_switch
+
+let turn_off_card_run ~held ~__context ~host ~pgpu =
+  converge_partition_mode_off ~held ~__context ~host ~pgpu
+    ~retry:retry_gpu_lock_switch
+
+(* Stores the request if [fence] still names the newest call, then carries it
+   out, all under the hold *)
+let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
+  let under_hold held =
+    if
+      not
+        (String.equal
+           (Db.PGPU.get_partition_last_write ~__context ~self:pgpu)
+           fence
+        )
+    then
+      refuse_superseded ~pgpu ;
+    store_partition_mode_intent ~__context ~pgpu value ;
+    converge_by_intent ~__context ~pgpu ~value
+      ~converge:(fun () -> converge_card_run ~held ~__context ~host ~pgpu)
+      ~turn_off:(fun () -> turn_off_card_run ~held ~__context ~host ~pgpu)
+  in
+  match with_gpu_partitioning_hold under_hold with
+  | `Ran ->
+      ()
+  | `Busy ->
+      raise
+        Api_errors.(
+          Server_error
+            ( other_operation_in_progress
+            , [
+                "PGPU"
+              ; Ref.string_of pgpu
+              ; apply_operation_type
+              ; Ref.string_of Ref.null
+              ]
+            )
+        )
+
+(* The hold is also taken by the host's own evaluation of GPU requests, which
+   the scan runs first, so a busy hold is worded as that *)
+let scan_busy_cause =
+  "the host's own evaluation of GPU requests held the GPUs; try again"
+
+(* One converge for each GPU of the host bound to the nvidia driver, toward
+   the request stored on it, under one hold taken for the whole pass. Every
+   GPU runs, and the first failure is raised after the last one ran. A GPU
+   that is not bound to the driver is skipped. The hold waits for no longer
+   than [timeout], when that is shorter than its usual bound. A converge, and
+   so [converge_card_run] and [turn_off_card_run] with their retry of the
+   host's GPU read, run only from the setter and from the scan, never from the
+   evaluation: a converge
+   started there would retry a GPU that stays unread every minute, without
+   end *)
+let scan_cards ~__context ~host ~timeout ~converge ~turn_off =
+  let first_failure = ref None in
+  let run held (pgpu, (_ : API.pCI_t)) =
+    try
+      converge_by_intent ~__context ~pgpu
+        ~value:(Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+        ~converge:(fun () -> converge ~held ~pgpu)
+        ~turn_off:(fun () -> turn_off ~held ~pgpu)
+    with
+    | (Out_of_memory | Stack_overflow | Sys.Break) as fatal ->
+        raise fatal
+    | e ->
+        (* Not narrowed: every GPU must run whatever one of them raises *)
+        let backtrace = Printexc.get_raw_backtrace () in
+        warn "%s: GPU %s: %s" __FUNCTION__
+          (Db.PGPU.get_uuid ~__context ~self:pgpu)
+          (Printexc.to_string e) ;
+        if Option.is_none !first_failure then
+          first_failure := Some (e, backtrace)
+  in
+  let bound =
+    if Mtime.Span.is_shorter timeout ~than:gpu_partitioning_hold_bound then
+      timeout
+    else
+      gpu_partitioning_hold_bound
+  in
+  match
+    with_gpu_partitioning_hold_within ~bound (fun held ->
+        List.iter (run held)
+          (Gpu_partition_helper.cards_bound_to_nvidia ~__context ~host)
+    )
+  with
+  | `Busy ->
+      raise_not_applied ~self:host scan_busy_cause
+  | `Ran -> (
+    match !first_failure with
+    | None ->
+        ()
+    | Some (e, backtrace) ->
+        Printexc.raise_with_backtrace e backtrace
+  )
+
+let apply_gpu_partitioning_by ~__context ~timeout =
+  let limit = Clock.Timer.start ~duration:timeout in
+  apply_gpu_partitioning_within ~__context ~timeout:(Some timeout)
+  |> scan_answer ~__context ;
+  let time_left =
+    match Clock.Timer.remaining limit with
+    | Remaining span ->
+        span
+    | Expired (_ : Mtime.Span.t) ->
+        Mtime.Span.zero
+  in
+  let host = Helpers.get_localhost ~__context in
+  scan_cards ~__context ~host ~timeout:time_left
+    ~converge:(converge_card_run ~__context ~host)
+    ~turn_off:(turn_off_card_run ~__context ~host)
 
 (* The file is written first, so that the setting holds even if applying it
    now fails. In emergency mode, or before xapi's start step has run, which

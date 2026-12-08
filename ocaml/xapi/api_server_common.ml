@@ -123,6 +123,7 @@ module Actions = struct
         ~read:(Xapi_host.read_gpu ~lock:Xapi_pgpu.gpu_lock)
         ~write:(Xapi_host.destroy_instance_on_gpu ~lock:Xapi_pgpu.gpu_lock)
         ~hold:Xapi_host.with_gpu_partitioning_hold
+        ~card_occupied:Xapi_gpu_drain.card_occupied
   end
 
   module PVS_site = Xapi_pvs_site

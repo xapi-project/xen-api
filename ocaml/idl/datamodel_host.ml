@@ -1939,6 +1939,20 @@ let apply_gpu_partitioning =
     ~params:[(Ref _host, "host", "The host")]
     ~hide_from_docs:true ~pool_internal:true ~allowed_roles:_R_POOL_OP ()
 
+let apply_partition_mode_intent =
+  call ~flags:[`Session] ~name:"apply_partition_mode_intent" ~lifecycle:[]
+    ~doc:
+      "Make the host store a request on one of its GPUs, if the call named by \
+       the fence is still the newest, and carry it out."
+    ~params:
+      [
+        (Ref _host, "host", "The host")
+      ; (Ref _pgpu, "pgpu", "The GPU, which is on this host")
+      ; (partition_mode_intent, "value", "The request")
+      ; (String, "fence", "The UUID that names the call that sent this request")
+      ]
+    ~hide_from_docs:true ~pool_internal:true ~allowed_roles:_R_POOL_OP ()
+
 let mxgpu_vf_setup =
   call ~name:"mxgpu_vf_setup"
     ~lifecycle:[(Published, rel_falcon, "")]
@@ -2536,6 +2550,7 @@ let t =
       ; set_ssl_legacy
       ; apply_guest_agent_config
       ; apply_gpu_partitioning
+      ; apply_partition_mode_intent
       ; mxgpu_vf_setup
       ; nvidia_vf_setup
       ; allocate_resources_for_vm

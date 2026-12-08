@@ -63,6 +63,17 @@ val apply :
     to resident is not a new binding, so the recorded generation is kept and a
     reservation made stale before it was confirmed stays stale. *)
 
+val set_evaluation_waker : (unit -> unit) -> unit
+(** Registers what {!wake_evaluation_if_leaving} runs. Xapi_host sets it to
+    request a GPU partitioning evaluation; tests set their own. *)
+
+val wake_evaluation_if_leaving : __context:Context.t -> unit
+(** Runs the registered wake-up when this host's GPU partitioning status is
+    [leaving], so that a GPU held back because a VM used it is looked at again
+    at once and not at the next retry. Does nothing in any other
+    status, and never raises. Takes no lock itself: do not call it inside
+    [Helpers.with_global_lock]. *)
+
 val apply_nolock :
      __context:Context.t
   -> self:API.ref_VGPU
@@ -227,12 +238,14 @@ val destroy :
         -> Gpu_partition_probe.destroy_outcome
        )
   -> hold:'held hold
+  -> card_occupied:(__context:Context.t -> card:API.ref_PGPU -> bool)
   -> unit
-(** [destroy ~__context ~self ~read ~write ~hold] removes the partition of the
-    row [self] from its GPU if it is there, and deletes the row. [read]
-    observes the GPU, and runs inside [hold], with the witness that [hold]
-    gives; an [Error] says why it could not. [write] removes the GPU instance
-    of a profile id that starts at a placement, and runs inside [hold] too.
+(** [destroy ~__context ~self ~read ~write ~hold ~card_occupied] removes the
+    partition of the row [self] from its GPU if it is there, and deletes the
+    row. [read] observes the GPU, and runs inside [hold], with the witness that
+    [hold] gives; an [Error] says why it could not. [write] removes the GPU
+    instance of a profile id that starts at a placement, and runs inside [hold]
+    too.
     Raises [NOT_SUPPORTED_DURING_UPGRADE]
     while the pool is being updated or upgraded. If the GPU is gone from the
     database, the row is deleted and nothing is read. Otherwise, while the
@@ -244,15 +257,24 @@ val destroy :
     - it does not show the partition: the row is deleted, and the partitions
       of the read that this row kept from being recorded are recorded now;
     - it shows the partition, and the observation allows removing it (the GPU
-      is divided, or holds its partitions without VFs): [write] runs. If it reports the partition removed or already gone, the row is
-      deleted, then the GPU is observed again and its partitions recorded,
-      unless that read fails;
+      is divided, or holds its partitions without VFs), and the write scope is
+      [Whole_card] and [card_occupied] says a VM runs on the GPU:
+      [GPU_PARTITION_REQUEST_REFUSED] with the reason [vgpu_resident]; the row
+      stays, and nothing is written. This is checked under the host's GPU
+      partitioning lock, which a VM start does not take: a VM that starts
+      during the write is not refused;
+    - it shows the partition, and the observation allows removing it, and
+      the write scope is [Targeted] or no VM runs on the GPU: [write] runs. If
+      it reports the partition removed or already gone, the row is deleted,
+      then the GPU is observed again and its partitions recorded, unless that
+      read fails;
     - it shows the partition, and the observation does not allow removing it
       (no SR-IOV, a mode that cannot be read or is pending, a GPU that cannot
       be divided, partitions that cannot be read, or readings that disagree):
       [GPU_PARTITION_REQUEST_REFUSED] with the reason [no_sriov],
       [mode_unreadable], [not_divisible], [mode_pending],
-      [partitions_unreadable] or [contradiction], and a message; the row stays;
+      [partitions_unreadable] or [contradiction], and a message; the row
+      stays, whether a VM runs on the GPU or not;
     - [write] refuses, having changed nothing: [GPU_PARTITION_REQUEST_REFUSED];
     - [write] removed part of the partition: [GPU_PARTITION_OPERATION_INCOMPLETE],
       and the row stays [destroying];

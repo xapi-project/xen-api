@@ -1,0 +1,734 @@
+(*
+ * Copyright (C) 2026 Cloud Software Group
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; version 2.1 only. with the special
+ * exception on linking described in file LICENSE.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *)
+
+module C = Xapi_gpu_converge
+module H = Test_gpu_partition_helper
+module Probe = Gpu_partition_probe
+
+let describe = function
+  | C.Done ->
+      "done"
+  | C.Owed owed ->
+      "owed: " ^ C.describe_owed owed
+  | C.Failed (C.Not_read _) ->
+      "failed: not read"
+  | C.Failed (C.Refused refusal) ->
+      "failed: refused " ^ Gpu.Gpu_partition_order.string_of_refusal refusal
+  | C.Failed (C.Step_declined _) ->
+      "failed: step declined"
+  | C.Failed (C.Incomplete {read; _}) ->
+      Printf.sprintf "failed: incomplete, read %b" read
+  | C.Failed (C.Drain_unsettled message) ->
+      "failed: drain unsettled: " ^ message
+  | C.Failed (C.Drain_stuck message) ->
+      "failed: drain stuck: " ^ message
+  | C.Failed (C.Drain_partly message) ->
+      "failed: drain partly: " ^ message
+
+let open_gate () =
+  C.Gate.make ~wanted:(Ok ()) ~status:`active ~bound_to_nvidia:true
+
+(* An observation, as a function so that its phantom types are not weak *)
+let sees ?(vfs = Some 16) replies () = Ok (H.observed ~vfs replies)
+
+let undivided = sees [H.none_carved]
+
+let divided = sees [H.partitions]
+
+let mode_on_ok () = Probe.Mode_set None
+
+(* The converge with each effect standing in: the answer and what ran, in
+   order. [observations] are what the successive observes give *)
+let converge ?(gate = open_gate) ?(occupied = false) ?(mode_on = mode_on_ok)
+    observations =
+  let calls = ref [] in
+  let note call = calls := call :: !calls in
+  let remaining = ref observations in
+  let observe () =
+    note "observe" ;
+    match !remaining with
+    | next :: rest ->
+        remaining := rest ;
+        next ()
+    | [] ->
+        Alcotest.fail "the GPU was observed more often than expected"
+  in
+  let answer =
+    C.converge_card ~gate
+      ~occupied:(fun () -> occupied)
+      ~observe
+      ~mode_on:(fun () -> note "mode on" ; mode_on ())
+      ~record:(fun _ -> note "record")
+  in
+  (answer, List.rev !calls)
+
+let case name ?gate ?occupied ?mode_on observations ~answer ~calls =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let got, ran = converge ?gate ?occupied ?mode_on observations in
+  Alcotest.(check string) "answer" answer (describe got) ;
+  Alcotest.(check (list string)) "what ran" calls ran
+
+let observe_record = ["observe"; "record"]
+
+let turned_on = observe_record @ ["mode on"] @ observe_record
+
+let converges =
+  [
+    case "a free GPU with VFs up and MIG off is turned on and read again"
+      [undivided; divided] ~answer:"done" ~calls:turned_on
+  ; case "a busy GPU that needs the step is owed, and nothing runs"
+      ~occupied:true [undivided] ~answer:"owed: a VM uses the GPU"
+      ~calls:observe_record
+  ; case "a GPU with MIG on needs nothing, busy or not" ~occupied:true [divided]
+      ~answer:"done" ~calls:observe_record
+  ; case "a GPU with VFs down is owed until the VFs are up"
+      [sees ~vfs:(Some 0) [H.none_carved]]
+      ~answer:"owed: the GPU's VFs are not enabled" ~calls:observe_record
+  ; case "a GPU that shows partitions with no VFs is refused"
+      [sees ~vfs:(Some 0) [H.partitions]]
+      ~answer:"failed: refused Partitions_without_vfs" ~calls:observe_record
+  ; case
+      "enabled again while the mode waits for a reset succeeds and stays owed"
+      [sees [H.with_mig (H.mig_mode Disabled Enabled) H.none_carved]]
+      ~answer:
+        "owed: the mode changes at the GPU's next reset: the mode is already \
+         set to turn on"
+      ~calls:observe_record
+  ; case "enabled while the mode waits to turn off is refused mode_pending"
+      [sees [H.with_mig (H.mig_mode Enabled Disabled) H.partitions]]
+      ~answer:"failed: refused Mode_pending" ~calls:observe_record
+  ; case
+      "enabled on a host with a driver below the floor stores it and succeeds"
+      ~mode_on:(fun () -> Probe.(Mode_refused (Driver_too_old "595.50")))
+      [undivided]
+      ~answer:
+        "owed: the host driver (595.50) is too old to change the GPU's mode: \
+         upgrade the host driver to 595.80 or later; a later xe pgpu-scan or \
+         the host's next start applies it"
+      ~calls:(observe_record @ ["mode on"])
+  ; case
+      "a mode step of unknown outcome whose re-read shows a pending reset \
+       leaves the change owed"
+      ~mode_on:(fun () -> Probe.Mode_unknown "t")
+      [undivided; sees [H.with_mig (H.mig_mode Disabled Enabled) H.none_carved]]
+      ~answer:
+        "owed: the mode changes at the GPU's next reset: the mode is already \
+         set to turn on"
+      ~calls:turned_on
+  ; case
+      "a mode command that raised is read again and recorded, not let through"
+      ~mode_on:(fun () -> failwith "raised")
+      [undivided; undivided] ~answer:"failed: incomplete, read true"
+      ~calls:turned_on
+  ; case "a driver below the floor with no version reported omits it"
+      ~mode_on:(fun () -> Probe.(Mode_refused (Driver_too_old "")))
+      [undivided]
+      ~answer:
+        "owed: the host driver is too old to change the GPU's mode: upgrade \
+         the host driver to 595.80 or later; a later xe pgpu-scan or the \
+         host's next start applies it"
+      ~calls:(observe_record @ ["mode on"])
+  ; case "a GPU that cannot be read is not turned on"
+      [(fun () -> Error "no lock")]
+      ~answer:"failed: not read" ~calls:["observe"]
+  ; case "a mode command the helper refuses is a refusal, with no re-read"
+      ~mode_on:(fun () -> Probe.(Mode_refused (Helper_refused "no")))
+      [undivided] ~answer:"failed: step declined"
+      ~calls:(observe_record @ ["mode on"])
+  ; case "a mode command that needs a reset leaves the change owed"
+      ~mode_on:(fun () -> Probe.Mode_pending "later")
+      [undivided]
+      ~answer:"owed: the mode changes at the GPU's next reset: later"
+      ~calls:(observe_record @ ["mode on"])
+  ; case "a mode command of unknown outcome that the re-read shows done is done"
+      ~mode_on:(fun () -> Probe.Mode_unknown "timed out")
+      [undivided; divided] ~answer:"done" ~calls:turned_on
+  ; case
+      "a mode command of unknown outcome that the re-read cannot show is not \
+       read"
+      ~mode_on:(fun () -> Probe.Mode_unknown "timed out")
+      [undivided; (fun () -> Error "no lock")]
+      ~answer:"failed: incomplete, read false"
+      ~calls:(observe_record @ ["mode on"; "observe"])
+  ; case
+      "a mode command that reports success but leaves the GPU undivided fails"
+      [undivided; undivided] ~answer:"failed: incomplete, read true"
+      ~calls:turned_on
+  ; case "a closed gate runs and reads nothing"
+      ~gate:(fun () ->
+        C.Gate.make ~wanted:(Ok ()) ~status:`inactive ~bound_to_nvidia:true
+      )
+      [] ~answer:"owed: the host's GPU partitioning is inactive" ~calls:[]
+  ]
+
+(* The turn-off with the drain standing in: the answer and whether the drain
+   ran *)
+let turn_off_case name ?(gate = open_gate) verdict ~answer ~drained =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let ran = ref false in
+  let got =
+    C.turn_off_card ~gate ~drain:(fun () ->
+        ran := true ;
+        verdict
+    )
+  in
+  Alcotest.(check string) "answer" answer (describe got) ;
+  Alcotest.(check bool) "the drain ran" drained !ran
+
+let turn_offs =
+  [
+    turn_off_case "a drained GPU is done on turn-off" Xapi_gpu_drain.Drained
+      ~answer:"done" ~drained:true
+  ; turn_off_case "an occupied GPU is owed on turn-off" Xapi_gpu_drain.Occupied
+      ~answer:"owed: a VM uses the GPU" ~drained:true
+  ; turn_off_case "a drain that a later pass may finish is unsettled"
+      (Xapi_gpu_drain.Transient "busy") ~answer:"failed: drain unsettled: busy"
+      ~drained:true
+  ; turn_off_case "a drain that needs a person is stuck"
+      (Xapi_gpu_drain.Stuck "instances")
+      ~answer:"failed: drain stuck: instances" ~drained:true
+  ; turn_off_case "a drain declined for an old driver is owed on turn-off"
+      (Xapi_gpu_drain.Declined (Probe.Driver_too_old "1"))
+      ~answer:("owed: " ^ C.describe_owed (C.Driver_too_old "1"))
+      ~drained:true
+  ; turn_off_case "a drain declined by the helper is a declined step"
+      (Xapi_gpu_drain.Declined (Probe.Helper_refused "no"))
+      ~answer:"failed: step declined" ~drained:true
+  ; turn_off_case
+      "a drain declined for a missing helper command is a declined step"
+      (Xapi_gpu_drain.Declined Probe.No_write_verb)
+      ~answer:"failed: step declined" ~drained:true
+  ; turn_off_case "a partly done drain is a partly done failure"
+      (Xapi_gpu_drain.Partly_done "its compute instance")
+      ~answer:"failed: drain partly: its compute instance" ~drained:true
+  ; turn_off_case "a drain whose mode turns off at a reset is owed"
+      (Xapi_gpu_drain.Reset_pending "later")
+      ~answer:"owed: the mode turns off at the GPU's next reset: later"
+      ~drained:true
+  ; turn_off_case "a closed gate runs no drain on turn-off"
+      ~gate:(fun () ->
+        C.Gate.make ~wanted:(Ok ()) ~status:`inactive ~bound_to_nvidia:true
+      )
+      Xapi_gpu_drain.Drained
+      ~answer:"owed: the host's GPU partitioning is inactive" ~drained:false
+  ]
+
+let gate_case name ~wanted ~status ~bound_to_nvidia expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let got =
+    match C.Gate.make ~wanted ~status ~bound_to_nvidia with
+    | Ok _ ->
+        "open"
+    | Error closed ->
+        C.Gate.describe closed
+  in
+  Alcotest.(check string) "gate" expected got
+
+let gates =
+  [
+    gate_case "the gate opens for an active host and a GPU bound to nvidia"
+      ~wanted:(Ok ()) ~status:`active ~bound_to_nvidia:true "open"
+  ; gate_case
+      "the gate is closed while the pool switch or the force-off says so"
+      ~wanted:(Error "off") ~status:`active ~bound_to_nvidia:true
+      "GPU partitioning is not wanted on this host: off"
+  ; gate_case "the gate is closed for a GPU not bound to the nvidia driver"
+      ~wanted:(Ok ()) ~status:`active ~bound_to_nvidia:false
+      "the GPU is not bound to the nvidia driver"
+  ]
+
+let resolve_case name ~has_rows value expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "resolved" expected
+    (API.partition_mode_intent_to_string
+       (C.resolve ~has_rows:(fun () -> has_rows) value)
+    )
+
+let resolves =
+  [
+    resolve_case "a GPU's own value wins" ~has_rows:false `disabled "disabled"
+  ; resolve_case
+      "an inherited value resolves to enabled while the GPU holds rows"
+      ~has_rows:true `inherited "enabled"
+  ; resolve_case "an inherited value with no rows resolves to disabled"
+      ~has_rows:false `inherited "disabled"
+  ]
+
+(* The host's call: the fence, then the store, under the hold *)
+let host_setup () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pgpu = Test_common.make_pgpu ~__context ~host () in
+  (__context, host, pgpu)
+
+let a_request_that_no_longer_names_itself_is_superseded () =
+  let __context, host, pgpu = host_setup () in
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"newer" ;
+  ( match
+      Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu
+        ~value:`enabled ~fence:"older"
+    with
+  | () ->
+      Alcotest.fail "the older request was stored"
+  | exception Api_errors.Server_error (code, [_; reason; _])
+    when String.equal code Api_errors.gpu_partition_request_refused ->
+      Alcotest.(check string) "reason" "superseded" reason
+  ) ;
+  Alcotest.(check (pair string int64))
+    "nothing stored" ("inherited", 0L)
+    ( API.partition_mode_intent_to_string
+        (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+    , Db.PGPU.get_partition_requested ~__context ~self:pgpu
+    )
+
+let a_store_forwarded_before_a_coordinator_restart_is_refused () =
+  let __context, host, pgpu = host_setup () in
+  (* the coordinator's restart empties the fence *)
+  match
+    Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu ~value:`enabled
+      ~fence:"sent before the restart"
+  with
+  | () ->
+      Alcotest.fail "the request was stored"
+  | exception Api_errors.Server_error (code, [_; reason; _])
+    when String.equal code Api_errors.gpu_partition_request_refused ->
+      Alcotest.(check string) "reason" "superseded" reason
+
+let a_request_on_a_host_that_cannot_change_the_gpu_stays_owed () =
+  let __context, host, pgpu = host_setup () in
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
+  Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu ~value:`enabled
+    ~fence:"this" ;
+  Alcotest.(check (triple string int64 int64))
+    "stored, requested one more than applied" ("enabled", 1L, 0L)
+    ( API.partition_mode_intent_to_string
+        (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+    , Db.PGPU.get_partition_requested ~__context ~self:pgpu
+    , Db.PGPU.get_partition_applied ~__context ~self:pgpu
+    )
+
+(* What the host writes of an answer: the pair says a change is owed while
+   its two numbers differ *)
+let written answer =
+  let __context, _, pgpu = host_setup () in
+  Db.PGPU.set_partition_mode ~__context ~self:pgpu ~value:`disabled ;
+  Db.PGPU.set_partition_requested ~__context ~self:pgpu ~value:3L ;
+  Db.PGPU.set_partition_applied ~__context ~self:pgpu ~value:2L ;
+  C.record_answer ~__context ~pgpu ~retry:ignore answer ;
+  ( API.partition_mode_to_string
+      (Db.PGPU.get_partition_mode ~__context ~self:pgpu)
+  , Db.PGPU.get_partition_applied ~__context ~self:pgpu
+  )
+
+let writes name answer expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check (pair string int64)) "mode, applied" expected (written answer)
+
+(* The pair stays owed: applied stays below requested *)
+let writes_nothing name answer = writes name answer ("disabled", 2L)
+
+let answers =
+  [
+    writes "done sets applied to requested" C.Done ("disabled", 3L)
+  ; writes "a failed mode step writes possibly_enabled"
+      (C.Failed (C.Incomplete {message= "m"; read= false}))
+      ("possibly_enabled", 2L)
+  ; writes "a mode that waits for a reset writes enable_on_reboot"
+      (C.Owed (C.Reset_needed "m")) ("enable_on_reboot", 2L)
+  ; writes_nothing "a busy GPU writes nothing, and the pair stays owed"
+      (C.Owed C.Occupied)
+  ; writes_nothing "a GPU with VFs down writes nothing" (C.Owed C.Vfs_not_up)
+  ; writes_nothing "a closed gate writes nothing"
+      (C.Owed (C.Gate_closed C.Gate.Not_bound_to_nvidia))
+  ; writes_nothing "a driver below the floor writes nothing"
+      (C.Owed (C.Driver_too_old "595.50"))
+  ; writes_nothing "a mode still off after the step writes nothing"
+      (C.Failed (C.Incomplete {message= "m"; read= true}))
+  ; writes_nothing "a GPU that was not read writes nothing"
+      (C.Failed (C.Not_read "m"))
+  ; writes_nothing "a refusal of the order writes nothing"
+      (C.Failed (C.Refused Gpu.Gpu_partition_order.Not_divisible))
+  ; writes_nothing "a declined step writes nothing"
+      (C.Failed (C.Step_declined (Probe.Helper_refused "no")))
+  ; writes_nothing "an unsettled drain writes nothing"
+      (C.Failed (C.Drain_unsettled "m"))
+  ; writes_nothing "a stuck drain writes nothing" (C.Failed (C.Drain_stuck "m"))
+  ; writes_nothing "a partly done drain writes nothing"
+      (C.Failed (C.Drain_partly "m"))
+  ; writes_nothing "a mode that turns off at a reset writes nothing"
+      (C.Owed (C.Reset_needed_off "m"))
+  ]
+
+(* How many times the host's GPUs were asked to be read again for an answer *)
+let retries_after answer expected name =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let __context, _, pgpu = host_setup () in
+  let asked = ref 0 in
+  C.record_answer ~__context ~pgpu ~retry:(fun () -> incr asked) answer ;
+  Alcotest.(check int) "reads asked for" expected !asked
+
+let retries =
+  [
+    retries_after
+      (C.Failed (C.Incomplete {message= "m"; read= false}))
+      1 "a run whose outcome is unknown queues the host's re-read"
+  ; retries_after
+      (C.Failed (C.Incomplete {message= "m"; read= true}))
+      1 "a run that left the mode off queues the host's re-read"
+  ; retries_after (C.Failed (C.Not_read "m")) 1
+      "a run whose GPU cannot be read queues the host's re-read"
+  ; retries_after (C.Failed (C.Refused Gpu.Gpu_partition_order.Not_divisible)) 0
+      "a refused run queues no re-read"
+  ; retries_after (C.Failed (C.Step_declined (Probe.Helper_refused "no"))) 0
+      "a declined step queues no re-read"
+  ; retries_after (C.Failed (C.Drain_unsettled "m")) 1
+      "an unsettled drain queues the host's re-read"
+  ; retries_after (C.Failed (C.Drain_stuck "m")) 0
+      "a stuck drain queues no re-read"
+  ; retries_after (C.Failed (C.Drain_partly "m")) 0
+      "a partly done drain queues no re-read"
+  ; retries_after (C.Owed (C.Reset_needed_off "m")) 0
+      "a mode that turns off at a reset queues no re-read"
+  ; retries_after (C.Owed C.Occupied) 0 "an owed run queues no re-read"
+  ; retries_after C.Done 0 "a good run queues no re-read"
+  ]
+
+(* What the setter's call answers for a failed drain *)
+let raise_case name failure ~code ~reason =
+  Alcotest.test_case name `Quick @@ fun () ->
+  let __context, host, pgpu = host_setup () in
+  match C.raise_failure ~card:pgpu ~host failure with
+  | (_ : unit) ->
+      Alcotest.fail "no error"
+  | exception Api_errors.Server_error (got_code, [card; got; _]) ->
+      Alcotest.(check (triple string string string))
+        "code, card, reason"
+        (code, Ref.string_of pgpu, reason)
+        (got_code, card, got)
+  | exception e ->
+      Alcotest.failf "another exception: %s" (Printexc.to_string e)
+
+let raises =
+  [
+    raise_case "an unsettled drain is answered as incomplete"
+      (C.Drain_unsettled "m") ~reason:"drain_unsettled"
+      ~code:Api_errors.gpu_partition_operation_incomplete
+  ; raise_case "a partly done drain is answered as incomplete"
+      (C.Drain_partly "m") ~reason:"drain_partly_done"
+      ~code:Api_errors.gpu_partition_operation_incomplete
+  ; raise_case "a stuck drain is refused" (C.Drain_stuck "m")
+      ~reason:"drain_stuck" ~code:Api_errors.gpu_partition_request_refused
+  ; raise_case "a drain declined by the helper is refused"
+      (C.Step_declined (Probe.Helper_refused "no"))
+      ~reason:(Probe.refusal_reason (Probe.Helper_refused "no"))
+      ~code:Api_errors.gpu_partition_request_refused
+  ]
+
+(* Applies a request on a host whose status is [status], counting the wake-ups
+   of the evaluation that the apply caused *)
+let wakes_after_apply ~status value =
+  let __context, host, pgpu = host_setup () in
+  Db.Host.set_gpu_partitioning_status ~__context ~self:host ~value:status ;
+  Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
+  let calls = ref 0 in
+  Xapi_gpu_partition.set_evaluation_waker (fun () -> incr calls) ;
+  Xapi_stdext_pervasives.Pervasiveext.finally
+    (fun () ->
+      Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu ~value
+        ~fence:"this"
+    )
+    (fun () -> Xapi_gpu_partition.set_evaluation_waker ignore) ;
+  !calls
+
+let host_wakes =
+  [
+    Alcotest.test_case
+      "a card on a leaving host wakes the evaluation after its converge" `Quick
+      (fun () ->
+        Alcotest.(check int)
+          "woken once" 1
+          (wakes_after_apply ~status:`leaving `enabled)
+    )
+  ; Alcotest.test_case
+      "a card on a leaving host wakes the evaluation after a disabled request"
+      `Quick (fun () ->
+        Alcotest.(check int)
+          "woken once" 1
+          (wakes_after_apply ~status:`leaving `disabled)
+    )
+  ; Alcotest.test_case "a card on an inactive host does not wake the evaluation"
+      `Quick (fun () ->
+        Alcotest.(check int)
+          "not woken" 0
+          (wakes_after_apply ~status:`inactive `disabled)
+    )
+  ]
+
+let host_disabled =
+  [
+    Alcotest.test_case
+      "a disabled request on a host that cannot change the GPU is stored and \
+       stays owed"
+      `Quick (fun () ->
+        let __context, host, pgpu = host_setup () in
+        Db.PGPU.set_partition_last_write ~__context ~self:pgpu ~value:"this" ;
+        Xapi_host.apply_partition_mode_intent ~__context ~host ~pgpu
+          ~value:`disabled ~fence:"this" ;
+        Alcotest.(check (triple string int64 int64))
+          "stored, requested one more than applied" ("disabled", 1L, 0L)
+          ( API.partition_mode_intent_to_string
+              (Db.PGPU.get_partition_mode_intent ~__context ~self:pgpu)
+          , Db.PGPU.get_partition_requested ~__context ~self:pgpu
+          , Db.PGPU.get_partition_applied ~__context ~self:pgpu
+          )
+    )
+  ]
+
+let host =
+  [
+    Alcotest.test_case "a request that no longer names itself is superseded"
+      `Quick a_request_that_no_longer_names_itself_is_superseded
+  ; Alcotest.test_case
+      "a store forwarded before a coordinator restart is refused" `Quick
+      a_store_forwarded_before_a_coordinator_restart_is_refused
+  ; Alcotest.test_case
+      "a request on a host that cannot change the GPU is stored and stays owed"
+      `Quick a_request_on_a_host_that_cannot_change_the_gpu_stays_owed
+  ]
+
+(* PGPU.scan's card runs: [converge] stands in for the converge of one GPU *)
+let scan_setup () =
+  let __context = Test_common.make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  (__context, host)
+
+let card ~__context ~host ?(driver_name = "nvidia") ?(rows = false) ~pci_id () =
+  let pCI =
+    Test_common.make_pci ~__context ~host ~vendor_id:"10de" ~driver_name ~pci_id
+      ()
+  in
+  let pgpu = Test_common.make_pgpu ~__context ~pCI ~host () in
+  if rows then ignore (Test_common.make_gpu_partition ~__context ~pGPU:pgpu ()) ;
+  pgpu
+
+let scan_cards ?(timeout = Mtime.Span.(5 * s)) ?(turned_off = ref []) ~__context
+    ~host converge =
+  let converged = ref [] in
+  let converge ~held:_ ~pgpu =
+    converged := pgpu :: !converged ;
+    converge pgpu
+  in
+  let turn_off ~held:_ ~pgpu = turned_off := pgpu :: !turned_off in
+  let answer =
+    match
+      Xapi_host.scan_cards ~__context ~host ~timeout ~converge ~turn_off
+    with
+    | () ->
+        None
+    | exception e ->
+        Some e
+  in
+  (List.rev !converged, answer)
+
+let refs = Alcotest.list (Alcotest_comparators.ref ())
+
+let the_scan_converges_an_inherited_gpu_that_has_partition_rows () =
+  let __context, host = scan_setup () in
+  let pgpu = card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" () in
+  let converged, answer = scan_cards ~__context ~host ignore in
+  Alcotest.check refs "converged" [pgpu] converged ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+let the_scan_leaves_an_inherited_gpu_without_partition_rows_alone () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) = card ~__context ~host ~pci_id:"0000:01:00.0" () in
+  let converged, answer = scan_cards ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+let the_scan_takes_a_gpu_whose_own_request_is_disabled_back_to_undivided () =
+  let __context, host = scan_setup () in
+  let pgpu = card ~__context ~host ~pci_id:"0000:01:00.0" () in
+  Db.PGPU.set_partition_mode_intent ~__context ~self:pgpu ~value:`disabled ;
+  let turned_off = ref [] in
+  let converged, answer = scan_cards ~turned_off ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.check refs "turned off" [pgpu] !turned_off ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+let the_scan_leaves_an_inherited_gpu_that_resolved_to_disabled_alone () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) = card ~__context ~host ~pci_id:"0000:01:00.0" () in
+  let turned_off = ref [] in
+  let _, answer = scan_cards ~turned_off ~__context ~host ignore in
+  Alcotest.check refs "turned off" [] !turned_off ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+let the_scan_skips_a_gpu_not_bound_to_nvidia () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~driver_name:"vfio-pci" ~rows:true
+      ~pci_id:"0000:01:00.0" ()
+  in
+  let converged, answer = scan_cards ~__context ~host ignore in
+  Alcotest.check refs "converged" [] converged ;
+  Alcotest.(check bool) "no error" true (Option.is_none answer)
+
+let a_card_run_failure error = Api_errors.(Server_error (error, ["reason"]))
+
+let is_ref a b = Int.equal (Ref.compare a b) 0
+
+(* The answer must be this server error, compared by code and parameters *)
+let check_server_error msg ~code ~params answer =
+  match answer with
+  | Some (Api_errors.Server_error (got_code, got_params)) ->
+      Alcotest.(check string) (msg ^ ": code") code got_code ;
+      Alcotest.(check (list string)) (msg ^ ": parameters") params got_params
+  | Some e ->
+      Alcotest.failf "%s: another exception: %s" msg (Printexc.to_string e)
+  | None ->
+      Alcotest.failf "%s: no exception" msg
+
+let the_scan_answers_its_card_runs_error () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  let failure = a_card_run_failure Api_errors.operation_not_allowed in
+  let _, answer = scan_cards ~__context ~host (fun _ -> raise failure) in
+  check_server_error "the card run's error"
+    ~code:Api_errors.operation_not_allowed ~params:["reason"] answer
+
+let every_card_runs_before_the_scan_raises_the_first_failure () =
+  let __context, host = scan_setup () in
+  let cards =
+    List.map
+      (fun pci_id -> card ~__context ~host ~rows:true ~pci_id ())
+      ["0000:01:00.0"; "0000:02:00.0"; "0000:03:00.0"]
+  in
+  let failing = List.filteri (fun i _ -> i <> 1) cards in
+  let is_failing pgpu = List.exists (is_ref pgpu) failing in
+  let failure pgpu =
+    Api_errors.(Server_error (operation_not_allowed, [Ref.string_of pgpu]))
+  in
+  let converge pgpu = if is_failing pgpu then raise (failure pgpu) in
+  let converged, answer = scan_cards ~__context ~host converge in
+  Alcotest.check refs "every card ran"
+    (List.sort Ref.compare cards)
+    (List.sort Ref.compare converged) ;
+  let first = List.find is_failing converged in
+  check_server_error "the first failure is raised"
+    ~code:Api_errors.operation_not_allowed
+    ~params:[Ref.string_of first]
+    answer
+
+let the_scan_answers_other_operation_in_progress_naming_the_host_when_the_hold_stays_busy
+    () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  let converged, answer =
+    Xapi_stdext_threads.Threadext.Mutex.execute Xapi_host.gpu_partitioning_m
+      (fun () ->
+        scan_cards ~timeout:Mtime.Span.(20 * ms) ~__context ~host ignore
+    )
+  in
+  Alcotest.check refs "nothing ran" [] converged ;
+  check_server_error "busy, naming the host"
+    ~code:Api_errors.other_operation_in_progress
+    ~params:
+      [
+        "host"
+      ; Ref.string_of host
+      ; Xapi_gpu_partition.apply_operation_type
+        ^ ", failed: the host's own evaluation of GPU requests held the GPUs; \
+           try again"
+      ; Ref.string_of Ref.null
+      ]
+    answer
+
+let the_scan_waits_for_a_busy_hold_no_longer_than_its_time_left () =
+  let __context, host = scan_setup () in
+  let (_ : API.ref_PGPU) =
+    card ~__context ~host ~rows:true ~pci_id:"0000:01:00.0" ()
+  in
+  let limit = Clock.Timer.start ~duration:Mtime.Span.(5 * s) in
+  let converged, answer =
+    Xapi_stdext_threads.Threadext.Mutex.execute Xapi_host.gpu_partitioning_m
+      (fun () ->
+        scan_cards ~timeout:Mtime.Span.(20 * ms) ~__context ~host ignore
+    )
+  in
+  Alcotest.check refs "nothing ran" [] converged ;
+  check_server_error "busy, naming the host"
+    ~code:Api_errors.other_operation_in_progress
+    ~params:
+      [
+        "host"
+      ; Ref.string_of host
+      ; Xapi_gpu_partition.apply_operation_type
+        ^ ", failed: the host's own evaluation of GPU requests held the GPUs; \
+           try again"
+      ; Ref.string_of Ref.null
+      ]
+    answer ;
+  Alcotest.(check bool)
+    "the wait ended within 5 s" false
+    (Clock.Timer.has_expired limit)
+
+let scan =
+  [
+    Alcotest.test_case
+      "the scan converges an inherited GPU that has partition rows" `Quick
+      the_scan_converges_an_inherited_gpu_that_has_partition_rows
+  ; Alcotest.test_case
+      "the scan leaves an inherited GPU without partition rows alone" `Quick
+      the_scan_leaves_an_inherited_gpu_without_partition_rows_alone
+  ; Alcotest.test_case
+      "scan takes a GPU whose own request is disabled back to undivided" `Quick
+      the_scan_takes_a_gpu_whose_own_request_is_disabled_back_to_undivided
+  ; Alcotest.test_case
+      "scan leaves an inherited GPU that resolved to disabled alone" `Quick
+      the_scan_leaves_an_inherited_gpu_that_resolved_to_disabled_alone
+  ; Alcotest.test_case "the scan skips a GPU not bound to nvidia" `Quick
+      the_scan_skips_a_gpu_not_bound_to_nvidia
+  ; Alcotest.test_case "the scan answers its card run's error" `Quick
+      the_scan_answers_its_card_runs_error
+  ; Alcotest.test_case
+      "every card runs before the scan raises the first failure" `Quick
+      every_card_runs_before_the_scan_raises_the_first_failure
+  ; Alcotest.test_case
+      "the scan answers OTHER_OPERATION_IN_PROGRESS naming the host when the \
+       hold stays busy"
+      `Quick
+      the_scan_answers_other_operation_in_progress_naming_the_host_when_the_hold_stays_busy
+  ; Alcotest.test_case
+      "the scan waits for a busy hold no longer than its time left" `Quick
+      the_scan_waits_for_a_busy_hold_no_longer_than_its_time_left
+  ]
+
+let test =
+  converges
+  @ turn_offs
+  @ raises
+  @ gates
+  @ resolves
+  @ answers
+  @ retries
+  @ host
+  @ host_disabled
+  @ host_wakes
+  @ scan

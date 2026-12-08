@@ -25,7 +25,30 @@ let lock_timeout = Mtime.Span.(10 * s)
    answers first *)
 let timeout = Mtime.Span.(add lock_timeout (6 * s))
 
-let run_helper args =
+(* A mode change may reset the card: the helper allows it 15 s after the lock
+   is held (the lab measured 1.64 s for the library call on an Ampere card, and
+   2.86 s with the reads around it), so xapi waits the lock, that, and the same
+   second each way. Used when the helper's version reply lists no maximum
+   duration for the command *)
+let mode_timeout = Mtime.Span.(add lock_timeout (17 * s))
+
+(* A listed maximum duration longer than this is not believed *)
+let longest_listed_ms = 60_000
+
+(* xapi's wait for the mode command: the lock wait, the helper's listed
+   maximum, and 2 s, so that the helper answers first; the fixed wait when the
+   maximum is not listed or is not believable *)
+let mode_call_timeout = function
+  | Some listed when listed > 0 && listed <= longest_listed_ms ->
+      Mtime.Span.(add lock_timeout (add (listed * ms) (2 * s)))
+  | (Some _ | None) as listed ->
+      D.warn
+        "the helper lists max_duration_ms %s for the mode command; using %.0f s"
+        (Option.fold ~none:"none" ~some:string_of_int listed)
+        (Mtime.Span.to_float_ns mode_timeout /. 1e9) ;
+      mode_timeout
+
+let run_helper_within ~timeout args =
   match
     Helpers.call_script ~log_output:On_failure ~timeout
       !Xapi_globs.gpu_partition_helper
@@ -45,6 +68,8 @@ let run_helper args =
       Ok {exit= None; stdout}
   | exception Forkhelpers.Subprocess_timeout ->
       Error Caller_timeout
+
+let run_helper = run_helper_within ~timeout
 
 (* Always passed; without a lock file the helper takes no lock *)
 let no_lock_args = ["--lock-timeout=0"]
@@ -101,9 +126,44 @@ let destroy_instance_locked ~lock ~run bdf ~profile_id ~start =
           Refused (Lock_refused (Gpu_lock.describe refusal))
     )
 
+(* As [destroy_instance_locked], for the command that sets the card's MIG
+   mode. A lock that cannot be got, or is not engaged, is a refusal: nothing
+   ran *)
+let set_mig_mode_locked ~lock ~run bdf ~enable =
+  let open Gpu_partition_probe in
+  match
+    check_verb_budget ~command:mode_command
+      (run ~timeout (version_args @ no_lock_args))
+  with
+  | Error refusal ->
+      Mode_refused refusal
+  | Ok listed -> (
+      let timeout = mode_call_timeout listed in
+      let set ~lock_args =
+        decode_mode (run ~timeout (mode_args ~bdf ~enable @ lock_args))
+      in
+      let card = Gpu_lock.Set_mig_mode (Xcp_pci.address_of_string bdf) in
+      match Gpu_lock.delegate lock card ~timeout:lock_timeout set with
+      | Ok outcome ->
+          outcome
+      | Error refusal ->
+          Mode_refused (Lock_refused (Gpu_lock.describe refusal))
+    )
+
+let card_not_read = "card_not_read"
+
 let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host
   |> List.filter (fun (_, pci) -> pci.API.pCI_driver_name = "nvidia")
+
+let record_probe ~__context ~self probe =
+  Xapi_pgpu.update_partition_mode ~__context ~self
+    (Gpu_partition_probe.axes probe) ;
+  try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self probe
+  with e ->
+    D.log_backtrace e ;
+    D.warn "%s: GPU %s: recording its partitions failed: %s" __FUNCTION__
+      (Ref.string_of self) (Printexc.to_string e)
 
 (* A GPU whose read waited for the GPU lock in vain was not read: nothing is
    written for it, and the other GPUs are still read. After a host-wide
@@ -131,14 +191,7 @@ let read_cards ~__context ~read_card cards =
         D.info "%s: GPU %s: not read, the GPU lock stayed busy" __FUNCTION__ bdf ;
         (host_wide, self :: unread)
     | _ ->
-        Xapi_pgpu.update_partition_mode ~__context ~self
-          (Gpu_partition_probe.axes answer) ;
-        ( try Xapi_gpu_partition_reconcile.apply_manual ~__context ~self answer
-          with e ->
-            D.log_backtrace e ;
-            D.warn "%s: GPU %s: recording its partitions failed: %s"
-              __FUNCTION__ bdf (Printexc.to_string e)
-        ) ;
+        record_probe ~__context ~self answer ;
         D.info "%s: GPU %s: partition_mode %s%s" __FUNCTION__ bdf
           (API.partition_mode_to_string
              (Db.PGPU.get_partition_mode ~__context ~self)
@@ -243,36 +296,3 @@ let run_steps (type c d e)
     )
   in
   run (ordered :> (c, d) Gpu.Gpu_partition_order.step list)
-
-let order_refusal_reason = function
-  | Gpu.Gpu_partition_order.No_sriov ->
-      "no_sriov"
-  | Gpu.Gpu_partition_order.Mode_unreadable ->
-      "mode_unreadable"
-  | Gpu.Gpu_partition_order.Not_divisible ->
-      "not_divisible"
-  | Gpu.Gpu_partition_order.Mode_pending ->
-      "mode_pending"
-  | Gpu.Gpu_partition_order.Partitions_without_vfs ->
-      "partitions_without_vfs"
-  | Gpu.Gpu_partition_order.Partitions_unreadable ->
-      "partitions_unreadable"
-  | Gpu.Gpu_partition_order.Contradiction ->
-      "contradiction"
-
-let order_refusal_message = function
-  | Gpu.Gpu_partition_order.No_sriov ->
-      "the GPU does not support SR-IOV"
-  | Gpu.Gpu_partition_order.Mode_unreadable ->
-      "the GPU's partition mode could not be read"
-  | Gpu.Gpu_partition_order.Not_divisible ->
-      "the GPU cannot be divided"
-  | Gpu.Gpu_partition_order.Mode_pending ->
-      "the partition mode changes at the GPU's next reset; reset it first"
-  | Gpu.Gpu_partition_order.Partitions_without_vfs ->
-      "the GPU shows partitions while its VFs are disabled"
-  | Gpu.Gpu_partition_order.Partitions_unreadable ->
-      "the GPU's partitions could not be read; try again"
-  | Gpu.Gpu_partition_order.Contradiction ->
-      "two reads of the GPU disagree (for example its VF count changed between \
-       them); try again"

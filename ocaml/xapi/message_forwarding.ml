@@ -4164,6 +4164,22 @@ functor
         let remote_fn = Client.Host.apply_gpu_partitioning ~host in
         do_op_on ~local_fn ~__context ~host ~remote_fn
 
+      let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
+        info
+          "Host.apply_partition_mode_intent: host = '%s' pgpu = '%s' value = \
+           '%s' fence = '%s'"
+          (host_uuid ~__context host)
+          (pgpu_uuid ~__context pgpu)
+          (API.partition_mode_intent_to_string value)
+          fence ;
+        let local_fn =
+          Local.Host.apply_partition_mode_intent ~host ~pgpu ~value ~fence
+        in
+        let remote_fn =
+          Client.Host.apply_partition_mode_intent ~host ~pgpu ~value ~fence
+        in
+        do_op_on ~local_fn ~__context ~host ~remote_fn
+
       let mxgpu_vf_setup ~__context ~host =
         info "Host.mxgpu_vf_setup: host = '%s'" (host_uuid ~__context host) ;
         let local_fn = Local.Host.mxgpu_vf_setup ~host in
@@ -6265,6 +6281,12 @@ functor
         let local_fn = Local.PGPU.enable_dom0_access ~self in
         let remote_fn = Client.PGPU.enable_dom0_access ~self in
         do_op_on ~__context ~local_fn ~host ~remote_fn
+
+      let set_partition_mode_intent ~__context ~self ~value =
+        info "PGPU.set_partition_mode_intent: pgpu = '%s'; value = '%s'"
+          (pgpu_uuid ~__context self)
+          (API.partition_mode_intent_to_string value) ;
+        Local.PGPU.set_partition_mode_intent ~__context ~self ~value
 
       let disable_dom0_access ~__context ~self =
         info "PGPU.disable_dom0_access: pgpu = '%s'" (pgpu_uuid ~__context self) ;

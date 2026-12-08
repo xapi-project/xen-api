@@ -18,6 +18,10 @@
 val run_helper : string list -> Gpu_partition_probe.run_result
 (** Runs the helper, configured as gpu-partition-helper, with these arguments *)
 
+val run_helper_within :
+  timeout:Mtime.Span.t -> string list -> Gpu_partition_probe.run_result
+(** As {!run_helper}, waiting up to [timeout] for the helper to answer *)
+
 val no_lock_args : string list
 (** The lock arguments of a read that takes no lock *)
 
@@ -54,6 +58,23 @@ val destroy_instance_locked :
     waiting up to 10 s for it. A lock that is not got, or not engaged, is
     [Refused (Lock_refused _)]: nothing ran. *)
 
+val set_mig_mode_locked :
+     lock:Gpu_lock.t
+  -> run:(timeout:Mtime.Span.t -> string list -> Gpu_partition_probe.run_result)
+  -> string
+  -> enable:bool
+  -> Gpu_partition_probe.mode_outcome
+(** Sets the MIG mode of the GPU at a PCI address: on if [enable], else off. As
+    {!destroy_instance_locked}: [run] first lists the helper's commands, to
+    find that it has the mode command and a driver that allows it, and the
+    command then runs with [lock]'s lock arguments, the helper taking the host
+    GPU lock exclusive. A lock that is not got, or not engaged, is
+    [Mode_refused (Lock_refused _)]: nothing ran. The version run waits as long
+    as {!run_helper}. The mode command waits for the lock, the maximum duration
+    the helper lists for the command, and 2 s; for 27 s in all when the helper
+    lists none, or one that is not positive or is over 60 s. Run it with
+    {!run_helper_within}. *)
+
 val read_cards_of_host :
      __context:Context.t
   -> host:API.ref_host
@@ -85,6 +106,19 @@ type ('c, 'd) observation = {
       result
 }
 
+val card_not_read : string
+(** The reason of GPU_PARTITION_HELPER_UNAVAILABLE for a GPU that could not be
+    read *)
+
+val cards_bound_to_nvidia :
+  __context:Context.t -> host:API.ref_host -> (API.ref_PGPU * API.pCI_t) list
+(** The host's NVIDIA GPUs whose PCI device is bound to the nvidia driver *)
+
+val record_probe :
+  __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
+(** Writes the GPU's partition_mode and its partition rows from what was read;
+    a failure to write the rows is logged and does not escape *)
+
 val observe_card :
      ?num_vfs:(string -> (int option, string) result)
   -> read_card:(string -> Gpu_partition_probe.reply)
@@ -106,13 +140,3 @@ val run_steps :
 (** Runs [exec] on each step of the plan's order, and stops at the first one
     that fails: [Error] with that step and the failure. The steps after it do
     not run. *)
-
-val order_refusal_reason : Gpu.Gpu_partition_order.refusal -> string
-(** The snake-case name of a refusal of the order, as the reason of
-    [GPU_PARTITION_REQUEST_REFUSED]: [no_sriov], [mode_unreadable],
-    [not_divisible], [mode_pending], [partitions_without_vfs],
-    [partitions_unreadable] or [contradiction] *)
-
-val order_refusal_message : Gpu.Gpu_partition_order.refusal -> string
-(** A sentence that tells an administrator what the refusal of the order
-    means, and what to do when there is something to do *)

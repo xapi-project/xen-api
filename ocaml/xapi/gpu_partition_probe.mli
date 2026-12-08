@@ -135,6 +135,22 @@ type destroy_outcome =
       (** it may or may not have changed the card: no answer, or one that is
           not understood *)
 
+(** What a run of the MIG mode command did *)
+type mode_outcome =
+  | Mode_set of Gpumon_interface.Partition_helper.V1_0.Mig_mode.t option
+      (** the helper set the mode, and reports the card's mode after *)
+  | Mode_already of Gpumon_interface.Partition_helper.V1_0.Mig_mode.t option
+      (** the card was at the mode: no set call was made *)
+  | Mode_refused of refusal  (** it changed nothing *)
+  | Mode_instances_present of string
+      (** disabling was refused because GPU instances are on the card; it
+          changed nothing *)
+  | Mode_pending of string
+      (** the set call was made and the mode takes effect later *)
+  | Mode_unknown of string
+      (** it may or may not have changed the card: no answer, or one that is
+          not understood *)
+
 val version_args : string list
 (** The helper's arguments to list its commands and its library *)
 
@@ -146,6 +162,38 @@ val check_write_verb : run_result -> (unit, refusal) result
 (** From a run of [version_args]: the helper lists the remove command as
     supported, and the NVIDIA driver is 595.80 or later. A reply that does not
     say so is a refusal *)
+
+val driver_floor_text : string
+(** The lowest driver version that the commands that change the card are allowed
+    under, as dotted text *)
+
+val mode_command : string
+(** The name under which the helper lists the MIG mode command *)
+
+val check_verb : command:string -> run_result -> (unit, refusal) result
+(** As {!check_write_verb}, for the command the helper lists as [command]. The
+    same 595.80 driver floor gates the mode command *)
+
+val check_verb_budget :
+  command:string -> run_result -> (int option, refusal) result
+(** As {!check_verb}; gives the maximum duration in milliseconds that the helper
+    lists for the command, if it lists one *)
+
+val mode_args : bdf:string -> enable:bool -> string list
+(** The helper's arguments to set the MIG mode of the GPU at [bdf]; the lock
+    arguments follow *)
+
+val decode_mode :
+  run_result -> (mode_outcome, [`Lock_timeout | `Lock_unsafe]) result
+(** The outcome of a run of the mode command. The error is the host GPU lock's
+    own refusal, which the caller words. After any outcome but [Mode_set] and
+    [Mode_already] the caller reads the card before it records its mode. Exit 2
+    and 77 are refusals before the card is touched, and so are 64 and 69. Exit
+    75 is a refusal only for a card in use, and a lock the caller words; its
+    other kinds (the helper's deadline, a card not ready, a mode changed) can
+    come after the set call ran, as can exit 1 (a failed read after the set),
+    and these are [Mode_unknown]. Exit 3 is [Mode_pending] only for a pending
+    activation. *)
 
 val decode_destroy :
   run_result -> (destroy_outcome, [`Lock_timeout | `Lock_unsafe]) result

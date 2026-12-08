@@ -7665,6 +7665,41 @@ module PGPU = struct
         ]
       ~allowed_roles:_R_POOL_OP ()
 
+  let set_partition_mode_intent =
+    call ~name:"set_partition_mode_intent" ~lifecycle:[]
+      ~doc:
+        "Ask for this GPU to be divided into hardware partitions, or to be \
+         taken back to undivided, and make its host carry the request out. The \
+         request is stored; if the GPU cannot be changed now (a VM uses it, \
+         its VFs are down, or the host cannot change it), the change is made \
+         at a later call that names the GPU. Refused during a pool update or \
+         upgrade, also while the hosts' versions differ with no rolling pool \
+         upgrade marked, while a host has not reported its GPU partitioning \
+         status, and, for [enabled], for a GPU that cannot be divided. Also \
+         needs a pool license that includes GPU features. A newer call on the \
+         same GPU supersedes an older one that has not been stored yet."
+      ~params:
+        [
+          (Ref _pgpu, "self", "The GPU")
+        ; ( partition_mode_intent
+          , "value"
+          , "The request. Only 'enabled' and 'disabled' are accepted"
+          )
+        ]
+      ~errs:
+        [
+          Api_errors.value_not_supported
+        ; Api_errors.not_supported_during_upgrade
+        ; Api_errors.feature_restricted
+        ; Api_errors.gpu_partitioning_status_not_reported
+        ; Api_errors.gpu_partition_request_refused
+        ; Api_errors.gpu_partition_helper_unavailable
+        ; Api_errors.gpu_partition_operation_incomplete
+        ; Api_errors.other_operation_in_progress
+        ; Api_errors.host_offline
+        ]
+      ~allowed_roles:_R_POOL_OP ()
+
   let t =
     create_obj ~name:_pgpu ~descr:"A physical GPU (pGPU)" ~doccomments:[]
       ~gen_constructor_destructor:false ~gen_events:true ~in_db:true
@@ -7679,6 +7714,7 @@ module PGPU = struct
         ; enable_dom0_access
         ; disable_dom0_access
         ; scan
+        ; set_partition_mode_intent
         ]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
@@ -7753,6 +7789,26 @@ module PGPU = struct
             "Whether and how this GPU is divided into hardware partitions. \
              'disabled' means the GPU could be divided but is not; \
              'not_supported' means it cannot be divided at all"
+        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent ~lifecycle:[]
+            ~default_value:(Some (VEnum "inherited")) "partition_mode_intent"
+            "How an administrator asked this GPU to be divided into hardware \
+             partitions, set with set_partition_mode_intent. 'inherited' means \
+             no request on this GPU"
+        ; field ~qualifier:DynamicRO ~ty:Int ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VInt 0L)) "partition_requested"
+            "Counts the requests stored on this GPU that its division has to \
+             follow"
+        ; field ~qualifier:DynamicRO ~ty:Int ~lifecycle:[] ~internal_only:true
+            ~default_value:(Some (VInt 0L)) "partition_applied"
+            "The value of partition_requested that this GPU's division last \
+             followed. A difference between the two means a change is owed"
+        ; field ~qualifier:DynamicRO ~ty:String ~lifecycle:[] ~persist:false
+            ~internal_only:true ~default_value:(Some (VString ""))
+            "partition_last_write"
+            "Names the request that was last sent to the GPU's host to be \
+             stored. A request that no longer names itself here has been \
+             overtaken by a newer one. Empty after a restart of the pool \
+             coordinator"
         ; field ~qualifier:DynamicRO ~ty:(Set String) ~lifecycle:[]
             ~default_value:(Some (VSet [])) "supported_partition_profiles"
             "The partition profiles this GPU could be divided into when no \
