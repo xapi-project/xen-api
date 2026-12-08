@@ -3265,6 +3265,7 @@ let converge_partition_mode_answer ~held ~__context ~host ~pgpu =
     set_mig_mode_gpumon_stopped ~held ~__context ~lock ~card:pgpu ~enable:true
   in
   C.converge_card ~gate
+    ~write_scope:!Xapi_globs.gpu_partitioning_write_scope
     ~occupied:(fun () ->
       Xapi_gpu_drain.card_occupied_by_shown_rows ~__context ~card:pgpu
     )

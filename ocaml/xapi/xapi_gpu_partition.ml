@@ -374,24 +374,31 @@ let vgpu_resident_reason = "vgpu_resident"
 let vgpu_resident_message =
   "a VM runs on the GPU, and the host allows a write only when none does"
 
+(* Under the whole-card write scope, a write to the card is refused while a VM
+   runs on the card: that scope refuses for the VMs that use other partitions
+   too. Under the targeted scope the write goes ahead. Raises
+   GPU_PARTITION_REQUEST_REFUSED. Used by the removal and by the create, which
+   follow the same scope. The check runs under the host's GPU partitioning lock,
+   which a VM start does not take: a VM that starts during the write is not
+   refused *)
+let assert_write_in_scope ~__context ~card ~card_occupied =
+  match !Xapi_globs.gpu_partitioning_write_scope with
+  | Xapi_globs.Whole_card when card_occupied ~__context ~card ->
+      refuse Api_errors.gpu_partition_request_refused
+        [Ref.string_of card; vgpu_resident_reason; vgpu_resident_message]
+  | Xapi_globs.Whole_card | Xapi_globs.Targeted ->
+      ()
+
 (* The removal's steps, or the observation's own refusal. When the observation
-   allows the removal, the write scope is the whole card and a VM runs on the
-   card, this raises GPU_PARTITION_REQUEST_REFUSED: that scope refuses for the
-   VMs that use other partitions too. The check runs under the host's GPU
-   partitioning lock, which a VM start does not take: a VM that starts during
-   the write is not refused *)
+   allows the removal, [assert_write_in_scope] decides whether the write scope
+   lets it go ahead *)
 let removal_in_scope ~__context ~card ~card_occupied instance state =
   match removal instance state with
   | Error _ as observed ->
       observed
-  | Ok _ as steps -> (
-    match !Xapi_globs.gpu_partitioning_write_scope with
-    | Xapi_globs.Whole_card when card_occupied ~__context ~card ->
-        refuse Api_errors.gpu_partition_request_refused
-          [Ref.string_of card; vgpu_resident_reason; vgpu_resident_message]
-    | Xapi_globs.Whole_card | Xapi_globs.Targeted ->
-        steps
-  )
+  | Ok _ as steps ->
+      assert_write_in_scope ~__context ~card ~card_occupied ;
+      steps
 
 (* Under the hold, with the card observed: a partition that the card does not
    show goes if no VM uses it, and a partition that was withheld from being
@@ -752,7 +759,7 @@ let profile_id_of_catalogue (p : Geometry.profile) =
 (* The checks and the insert of [create], inside the hold, on one read of the
    GPU *)
 let create_under_hold ~held ~__context ~card ~host ~profile ~requested ~read
-    ~run ~resolves_enabled =
+    ~run ~resolves_enabled ~card_occupied =
   if
     not
       (List.mem_assoc card
@@ -798,6 +805,7 @@ let create_under_hold ~held ~__context ~card ~host ~profile ~requested ~read
                   ~taken:(taken_places ~__context ~card reply)
                   ~requested entry.placements
               in
+              assert_write_in_scope ~__context ~card ~card_occupied ;
               let row = Ref.make () in
               Db.GPU_partition.create ~__context ~ref:row
                 ~uuid:Uuidx.(to_string (make ()))
@@ -856,7 +864,7 @@ let create_under_hold ~held ~__context ~card ~host ~profile ~requested ~read
     )
 
 let create ~__context ~pGPU:card ~profile ~placement_start ~read ~hold ~run
-    ~resolves_enabled =
+    ~resolves_enabled ~card_occupied =
   let host = Db.PGPU.get_host ~__context ~self:card in
   let requested =
     if Int64.compare placement_start 0L < 0 then
@@ -872,7 +880,7 @@ let create ~__context ~pGPU:card ~profile ~placement_start ~read ~hold ~run
           outcome :=
             Ok
               (create_under_hold ~held ~__context ~card ~host ~profile
-                 ~requested ~read ~run ~resolves_enabled
+                 ~requested ~read ~run ~resolves_enabled ~card_occupied
               )
       )
     with

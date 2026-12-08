@@ -75,9 +75,10 @@ let kept ?(profile_id = Some 47) start : R.kept =
    order. [observations] are what the successive observes give; [restores] are
    what the successive restores give, each noted as it runs, and with none
    given nothing is missing and no restore is noted *)
-let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
-    ?(mode_on = mode_on_ok) ?restores ?(create_instances = create_ok)
-    ?(vf_enable = vf_enable_ok) observations =
+let converge ?(gate = open_gate) ?(write_scope = Xapi_globs.Targeted)
+    ?(occupied = false) ?(create_offered = offered) ?(mode_on = mode_on_ok)
+    ?restores ?(create_instances = create_ok) ?(vf_enable = vf_enable_ok)
+    observations =
   let calls = ref [] in
   let note call = calls := call :: !calls in
   let remaining = ref observations in
@@ -109,7 +110,7 @@ let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
     create_instances pairs
   in
   let answer =
-    C.converge_card ~gate
+    C.converge_card ~gate ~write_scope
       ~occupied:(fun () -> occupied)
       ~restore ~observe ~create_offered
       ~mode_on:(fun () -> note "mode on" ; mode_on ())
@@ -119,11 +120,11 @@ let converge ?(gate = open_gate) ?(occupied = false) ?(create_offered = offered)
   in
   (answer, List.rev !calls)
 
-let case name ?gate ?occupied ?create_offered ?mode_on ?restores
+let case name ?gate ?write_scope ?occupied ?create_offered ?mode_on ?restores
     ?create_instances ?vf_enable observations ~answer ~calls =
   Alcotest.test_case name `Quick @@ fun () ->
   let got, ran =
-    converge ?gate ?occupied ?create_offered ?mode_on ?restores
+    converge ?gate ?write_scope ?occupied ?create_offered ?mode_on ?restores
       ?create_instances ?vf_enable observations
   in
   Alcotest.(check string) "answer" answer (describe got) ;
@@ -297,16 +298,36 @@ let restoring =
         [[kept ~profile_id:(Some 19) 4; kept ~profile_id:(Some 14) 0]; []]
       [undivided; divided] ~answer:"done"
       ~calls:(read_restore @ ["mode on"; "create 19:4,14:0"] @ read_restore)
-  ; case "a kept row missing from a busy GPU is owed, and nothing runs"
-      ~occupied:true
+  ; case
+      "under the targeted scope a kept row missing from a busy undivided GPU \
+       is still owed, and nothing runs"
+      ~write_scope:Xapi_globs.Targeted ~occupied:true
       ~restores:[[kept 0]]
       [undivided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
-    (* Planted fault: the [Restore] arm of [exec] calls [mode_on] first: the
-       calls gain a "mode on" and the test fails *)
+    (* Planted fault: passing the scope into the divide arm of [decide] makes
+       the targeted case run the divide *)
+  ; case
+      "under the whole-card scope a kept row missing from a busy undivided GPU \
+       is owed too, and nothing runs"
+      ~write_scope:Xapi_globs.Whole_card ~occupied:true
+      ~restores:[[kept 0]]
+      [undivided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
+  ; case
+      "under the whole-card scope a free divided GPU with VFs up restores a \
+       missing kept row"
+      ~write_scope:Xapi_globs.Whole_card
+      ~restores:[[kept 2]; []]
+      [divided; divided] ~answer:"done"
+      ~calls:(read_restore @ ["create 47:2"] @ read_restore)
+    (* Planted fault: making the [Whole_card] arm of [restore_missing] always
+       defer leaves the row unmade: the calls lose the "create 47:2" and the
+       answer becomes "owed: a VM uses the GPU" *)
   ; case "a divided GPU with a missing row makes it without the mode step"
       ~restores:[[kept 2]; []]
       [divided; divided] ~answer:"done"
       ~calls:(read_restore @ ["create 47:2"] @ read_restore)
+    (* Planted fault: the [Restore] arm of [exec] calls [mode_on] first: the
+       calls gain a "mode on" and the test fails *)
   ; case "a divided GPU whose create command is not offered makes nothing"
       ~create_offered:(fun () -> Error Probe.No_write_verb)
       ~restores:[[kept 2]]
@@ -314,10 +335,37 @@ let restoring =
     (* Planted fault: the [Restore] arm of [exec] skips the check that the
        create command is offered: the create runs, the calls gain a
        "create 47:2", and the test fails *)
-  ; case "a divided busy GPU that misses a kept row is owed, and nothing runs"
-      ~occupied:true
+  ; case
+      "under the whole-card scope a divided busy GPU with VFs up defers a \
+       missing kept row, and nothing runs"
+      ~write_scope:Xapi_globs.Whole_card ~occupied:true
       ~restores:[[kept 2]]
       [divided] ~answer:"owed: a VM uses the GPU" ~calls:read_restore
+    (* Planted fault: making the [Whole_card] arm of [restore_missing] give
+       the occupied answer [false] makes the row, and the calls gain a
+       "create 47:2" *)
+  ; case
+      "under the targeted scope a divided busy GPU with VFs up restores a \
+       missing kept row beside the VMs"
+      ~write_scope:Xapi_globs.Targeted ~occupied:true
+      ~restores:[[kept 2]; []]
+      [divided; divided] ~answer:"done"
+      ~calls:(read_restore @ ["create 47:2"] @ read_restore)
+    (* Planted fault: making the [Targeted] arm of [restore_missing] ask
+       [occupied] defers the row, and the test fails with "owed: a VM uses the
+       GPU" *)
+  ; case
+      "under the targeted scope a divided busy GPU with its VFs down and a \
+       kept row is owed: the VFs are not enabled beside the VMs"
+      ~write_scope:Xapi_globs.Targeted ~occupied:true
+      ~restores:[[kept 2]]
+      [sees ~vfs:(Some 0) [H.mig_on_none_carved]]
+      ~answer:"owed: a VM uses the GPU" ~calls:read_restore
+    (* Planted fault: [enable_vfs_then_restore] ignores [occupied]: the VFs
+       are enabled and the row made beside the VMs, and the calls gain a
+       "vf enable" and a "create 47:2". Routing the [Targeted] short-cut of
+       [restore_missing] into this arm cannot be written: the types of the
+       plans differ *)
   ; case "a busy divided GPU that misses no kept row runs no step"
       ~occupied:true ~restores:[[]] [divided] ~answer:"done" ~calls:read_restore
     (* Planted fault: making the [Vfs_disabled] [Divided] arm build its plan

@@ -93,6 +93,7 @@ type answer = Done | Owed of owed | Failed of failure
 
 val converge_card :
      gate:(unit -> (Gate.t, Gate.closed) result)
+  -> write_scope:Xapi_globs.gpu_partitioning_write_scope
   -> occupied:(unit -> bool)
   -> restore:(Gpu_partition_probe.t -> Xapi_gpu_partition_reconcile.kept list)
   -> observe:
@@ -124,7 +125,10 @@ val converge_card :
     step, after the mode is on, is answered after a read that records the
     card's mode; a create that finds no VFs on the card fails as the VF step
     does. A mode that is set to turn on at the next reset is owed, as is a card
-    whose host driver is too old *)
+    whose host driver is too old. A kept row missing from a divided GPU with its
+    VFs up is made beside the VMs when [write_scope] is [Targeted], and is owed
+    while [occupied] when it is [Whole_card]; a division, or the VF step of a
+    divided GPU, is owed while [occupied] under either scope *)
 
 val turn_off_card :
      gate:(unit -> (Gate.t, Gate.closed) result)

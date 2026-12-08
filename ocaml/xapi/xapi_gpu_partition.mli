@@ -383,11 +383,12 @@ val create :
         -> run_end
        )
   -> resolves_enabled:(__context:Context.t -> pgpu:API.ref_PGPU -> bool)
+  -> card_occupied:(__context:Context.t -> card:API.ref_PGPU -> bool)
   -> API.ref_GPU_partition
 (** [create ~__context ~pGPU ~profile ~placement_start ~read ~hold ~run
-    ~resolves_enabled] inserts a [pending], [manual] row for a partition of
-    [profile] on the GPU and asks for the GPU's run, which makes the partition
-    at the row's place; the next read of the GPU turns the row [present]. It
+    ~resolves_enabled ~card_occupied] inserts a [pending], [manual] row for a
+    partition of [profile] on the GPU and asks for the GPU's run, which makes
+    the partition at the row's place; the next read of the GPU turns the row [present]. It
     writes no intent field. Everything runs under [hold], on one read of the
     GPU by [read]. [placement_start] is the start asked for, or below 0 for the
     lowest free start of the profile. Refusals, each before a row is inserted or
@@ -403,6 +404,10 @@ val create :
     - [placement_not_valid]: the start asked for is not a start of the
       profile;
     - [in_use_on_card]: the place asked for overlaps a partition or a row;
+    - [vgpu_resident]: the write scope is [Whole_card] and [card_occupied] says
+      a VM runs on the GPU, as for {!destroy}; under [Targeted] the create goes
+      ahead beside the VMs. Checked under the host's GPU partitioning lock,
+      which a VM start does not take;
 
     or GPU_PARTITION_HELPER_UNAVAILABLE when the GPU or its profiles were not
     read, or OTHER_OPERATION_IN_PROGRESS when the hold stays busy. Gives the

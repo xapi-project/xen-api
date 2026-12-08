@@ -8292,7 +8292,8 @@ module GPU_partition = struct
          large as the profile and starts at the lowest free slice, or at \
          placement_start. The pGPU must resolve to partitioned (see \
          PGPU.set_partition_mode_intent), and no row of the pGPU may be \
-         waiting to be made."
+         waiting to be made. Where the host's write scope is whole-card, as \
+         for destroy, the call is refused while a VM runs on the pGPU."
       ~versioned_params:
         [
           {
@@ -8343,7 +8344,8 @@ module GPU_partition = struct
     call ~name:"destroy" ~lifecycle:[]
       ~doc:
         "Remove the partition from its pGPU if it is there, then delete its \
-         row. Refused while a VM uses the partition."
+         row. Refused while a VM uses the partition; where the host's write \
+         scope is whole-card, refused while a VM runs on the pGPU."
       ~params:[(Ref _gpu_partition, "self", "The partition to delete")]
       ~errs:
         Api_errors.

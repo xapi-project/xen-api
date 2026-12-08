@@ -114,7 +114,8 @@ and skip =
   | Mode_waiting  (** the mode is already set to turn on at the next reset *)
   | Refused_by_order of Order.refusal
 
-(* A card that a VM uses is not divided or restored now *)
+(* A card that a VM uses is not divided now, nor are its kept rows restored
+   under the whole-card scope *)
 let unless_occupied ~occupied make ~restore plan =
   if occupied () then
     Defer
@@ -124,12 +125,20 @@ let unless_occupied ~occupied make ~restore plan =
 (* A divided card needs a step only when the read shows a kept row missing, and
    then only with its VFs up: a create needs them, and enabling them later
    would destroy what it made *)
-let restore_missing ~occupied ~restore plan =
+let restore_missing ~write_scope ~occupied ~restore plan =
   match restore with
   | [] ->
       Nothing
-  | _ :: _ ->
-      unless_occupied ~occupied Order.restore ~restore plan
+  | _ :: _ -> (
+    (* the restore makes a partition at the place of a kept row, as a create
+         does: under [Targeted] it runs beside the VMs of the GPU, under
+         [Whole_card] it waits for the last of them *)
+    match write_scope with
+    | Xapi_globs.Targeted ->
+        Turn_on (Order.steps (Order.restore restore plan))
+    | Xapi_globs.Whole_card ->
+        unless_occupied ~occupied Order.restore ~restore plan
+  )
 
 (* A divided card with its VFs down shows no partition, so enabling the VFs
    destroys nothing; the kept rows are made after them, never before *)
@@ -146,7 +155,7 @@ let enable_vfs_then_restore ~occupied ~restore plan =
 (* [mode] is the observed mode: only it tells which way a pending mode goes.
    [restore] is what the read shows as missing, so a divided card needs a
    step only when it is not empty *)
-let decide ~occupied ~restore ~mode = function
+let decide ~write_scope ~occupied ~restore ~mode = function
   | Error Order.Mode_pending -> (
     match mode with
     | Some Gpu.Partition_mode.Enable_on_reboot ->
@@ -166,7 +175,7 @@ let decide ~occupied ~restore ~mode = function
   | Ok (Order.Vfs_disabled (Order.Divided plan)) ->
       enable_vfs_then_restore ~occupied ~restore plan
   | Ok (Order.Vfs_enabled (Order.Divided plan)) ->
-      restore_missing ~occupied ~restore plan
+      restore_missing ~write_scope ~occupied ~restore plan
   | Ok (Order.Vfs_disabled (Order.Undivided plan)) ->
       Enable_vfs (Order.steps (Order.vf_enable plan))
   | Ok (Order.Vfs_enabled (Order.Undivided plan)) ->
@@ -325,8 +334,8 @@ let already_waiting = "the mode is already set to turn on"
    after [record]. A GPU that is divided and misses none needs nothing. The
    effects are arguments, so that the caller chooses the locks they run under
    and tests stand in for the helper *)
-let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
-    ~create_instances ~vf_enable ~record =
+let converge_card ~gate ~write_scope ~occupied ~restore ~observe ~create_offered
+    ~mode_on ~create_instances ~vf_enable ~record =
   let observe = Xapi_gpu_drain.caught "the observation" Result.error observe in
   let mode_on () =
     Xapi_gpu_drain.caught "the mode command"
@@ -373,7 +382,9 @@ let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
         | Error why ->
             unread message why
         | Ok (again, mode, still_missing) -> (
-          match decide ~occupied ~restore:still_missing ~mode again with
+          match
+            decide ~write_scope ~occupied ~restore:still_missing ~mode again
+          with
           | Nothing ->
               Done
           | Skip Mode_waiting ->
@@ -477,7 +488,7 @@ let converge_card ~gate ~occupied ~restore ~observe ~create_offered ~mode_on
       (* The VFs are enabled once: a card that shows them down again after the
          step is a failure, not a reason to enable them again *)
       let rec from ~vfs_tried (state, mode, missing) =
-        match decide ~occupied ~restore:missing ~mode state with
+        match decide ~write_scope ~occupied ~restore:missing ~mode state with
         | Nothing ->
             Done
         | Defer ->

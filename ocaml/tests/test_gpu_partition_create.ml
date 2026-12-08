@@ -117,7 +117,7 @@ let scene ?(intent = `enabled) ~__context () =
 let create ~__context ?(profile = "1g") ?(start = -1L)
     ?(resolves = C.resolves_enabled) ~read ~hold ~run pgpu =
   P.create ~__context ~pGPU:pgpu ~profile ~placement_start:start ~read ~hold
-    ~run ~resolves_enabled:resolves
+    ~run ~resolves_enabled:resolves ~card_occupied:Xapi_gpu_drain.card_occupied
 
 let rows ~__context pgpu = Db.PGPU.get_partitions ~__context ~self:pgpu
 
@@ -545,6 +545,50 @@ let test_refused_on_a_card_that_cannot_be_divided () =
   Db.PGPU.set_partition_mode ~__context ~self:pgpu ~value:`enabled ;
   Xapi_pgpu.assert_card_can_be_divided ~__context ~self:pgpu
 
+(* -- the write scope ------------------------------------------------------ *)
+
+(* A card that a VM runs on: the VM's vGPU is resident on it *)
+let busy_scene ~__context () =
+  let pgpu = scene ~__context () in
+  let (_ : API.ref_VGPU) =
+    Test_common.make_vgpu ~__context ~resident_on:pgpu ()
+  in
+  pgpu
+
+(* Fault: [assert_write_in_scope] is dropped from [create_under_hold], or it
+   runs after the row is inserted *)
+let test_whole_card_refuses_a_create_on_a_used_gpu () =
+  let __context = Test_common.make_test_database () in
+  let pgpu = busy_scene ~__context () in
+  let message =
+    refused_as "whole-card, a VM runs on the GPU" "vgpu_resident" (fun () ->
+        H.with_write_scope Xapi_globs.Whole_card (fun () ->
+            create ~__context
+              ~read:(reads [on_card ()])
+              ~hold:holds ~run:never_run pgpu
+        )
+    )
+  in
+  Alcotest.(check string)
+    "the message is the destroy's"
+    "a VM runs on the GPU, and the host allows a write only when none does"
+    message ;
+  no_rows ~__context "no row was stored" pgpu
+
+(* Fault: the [Targeted] arm of [assert_write_in_scope] refuses like the
+   [Whole_card] one *)
+let test_targeted_makes_a_create_on_a_used_gpu_at_once () =
+  let __context = Test_common.make_test_database () in
+  let pgpu = busy_scene ~__context () in
+  let row =
+    H.with_write_scope Xapi_globs.Targeted (fun () ->
+        create ~__context ~read:(reads [on_card ()]) ~hold:holds ~run:made pgpu
+    )
+  in
+  Alcotest.check (refs ()) "the row is the card's" [row] (rows ~__context pgpu) ;
+  Alcotest.(check string)
+    "the row is present" "present" (state_of ~__context row)
+
 (* -- what the run did ---------------------------------------------------- *)
 
 (* Fault: the row is returned before the run, or is not the one inserted *)
@@ -863,5 +907,15 @@ let test =
   ; ( "create refuses a profile with no free place"
     , `Quick
     , test_refuses_a_profile_with_no_free_place
+    )
+  ; ( "under the whole-card scope a create on a GPU where a VM runs is refused \
+       as vgpu_resident and stores no row"
+    , `Quick
+    , test_whole_card_refuses_a_create_on_a_used_gpu
+    )
+  ; ( "under the targeted scope a create on a GPU where a VM runs is made at \
+       once"
+    , `Quick
+    , test_targeted_makes_a_create_on_a_used_gpu_at_once
     )
   ]
