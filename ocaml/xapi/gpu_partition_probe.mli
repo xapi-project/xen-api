@@ -117,6 +117,25 @@ type _ question =
           empty when the case was not read or the reply gives none. A page's
           profiles that cannot be decoded are logged and left out, and never
           make the read unreadable *)
+  | Vgpus :
+      Gpumon_interface.Partition_helper.V1_0.Vgpu.entry list option question
+      (** NVIDIA's map of the card's vGPUs to its GPU instances, from every
+          page in order; [None] when the case was not read, when page 1's
+          section is not [ok] with its list, or when any page's part of it
+          cannot be decoded: a map with a part missing would show a GPU
+          instance as free that holds a vGPU. [Some []] is a map read with no
+          vGPU on the card *)
+  | Backend :
+      Gpumon_interface.Partition_helper.V1_0.Envelope.Backend.t option question
+      (** what the helper read the card with, as page 1 names it; [None] when
+          the case was not read or page 1 does not name it readably *)
+  | Type_map :
+      Gpumon_interface.Partition_helper.V1_0.Geometry.type_profile list option
+      question
+      (** [Type_profiles] read whole: [None] when the case was not read or
+          when any page's profiles cannot be decoded, as a map with a part
+          missing would show a profile as used by no vGPU type that one uses.
+          A page that gives none adds none *)
 
 val ask : 'a question -> reply -> 'a
 (** The answer to a question about a decoded reply *)

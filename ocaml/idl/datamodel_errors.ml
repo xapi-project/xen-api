@@ -2284,6 +2284,11 @@ let _ =
        it in words. Making the request again, or a later scan of the GPUs, \
        tries to finish it."
     () ;
+  error Api_errors.pgpu_requires_reset ["pgpu"]
+    ~doc:
+      "The PGPU has stopped serving work and needs to be reset before it can \
+       be used again, so no VGPU is placed on it."
+    () ;
 
   error Api_errors.gpu_partitioning_status_not_reported ["hosts"]
     ~doc:

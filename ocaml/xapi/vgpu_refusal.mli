@@ -33,6 +33,9 @@ type t =
           them. *)
   | Insufficient_capacity of {pgpu: string; vgpu_type: string}
       (** the type's size does not fit in what is left of the PGPU *)
+  | Requires_reset of {pgpu: string}
+      (** the PGPU has stopped serving work, as its [requires_reset] field
+          says, so whatever room it shows is not offered *)
   | Group_contains_no_pgpus of {gpu_group: string}
       (** asked of a GPU group that holds no PGPUs at all, so there is no
           per-PGPU refusal to report instead *)
@@ -54,6 +57,10 @@ val rank : t -> int
     different reason, and only one reason can be reported. The ranking
     prefers the reason the operator can act on to a state of the world:
 
+    - [Requires_reset]: the PGPU is stuck; reset it. Highest: it is the one
+      reason that no other PGPU's state explains, and without it the
+      operator would read another PGPU's reason, most often that it is full,
+      and wait for room that never comes.
     - [Type_incompatible_with_running]: the PGPU could host the type but is
       running another one; stop or move those VGPUs.
     - [Type_not_enabled]: the PGPU supports the type; enable it.

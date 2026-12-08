@@ -19,6 +19,8 @@ let _every_constructor_is_accounted_for (r : t) =
       ()
   | Insufficient_capacity _ ->
       ()
+  | Requires_reset _ ->
+      ()
   | Group_contains_no_pgpus _ ->
       ()
   | Unexpected _ ->
@@ -66,6 +68,7 @@ let golden =
     , "PGPU_INSUFFICIENT_CAPACITY_FOR_VGPU"
     , [pgpu; vgpu_type]
     )
+  ; ("Requires_reset", Requires_reset {pgpu}, "PGPU_REQUIRES_RESET", [pgpu])
   ; ( "Group_contains_no_pgpus"
     , Group_contains_no_pgpus {gpu_group}
     , "GPU_GROUP_CONTAINS_NO_PGPUS"
@@ -95,23 +98,26 @@ let describe = Printf.sprintf
    read from rank: the most useful first. The match is exhaustive, so a new
    constructor does not compile until it is given a place here. *)
 let expected_position = function
-  | Type_incompatible_with_running _ ->
+  | Requires_reset _ ->
       0
-  | Type_not_enabled _ ->
+  | Type_incompatible_with_running _ ->
       1
-  | Type_not_supported _ ->
+  | Type_not_enabled _ ->
       2
-  | Insufficient_capacity _ ->
+  | Type_not_supported _ ->
       3
-  | Group_contains_no_pgpus _ ->
+  | Insufficient_capacity _ ->
       4
-  | Unexpected _ ->
+  | Group_contains_no_pgpus _ ->
       5
+  | Unexpected _ ->
+      6
 
 (* One reason of each kind, most useful first. *)
 let one_of_each =
   [
-    ( "Type_incompatible_with_running"
+    ("Requires_reset", Requires_reset {pgpu})
+  ; ( "Type_incompatible_with_running"
     , Type_incompatible_with_running {pgpu; vgpu_type; running= other_type}
     )
   ; ("Type_not_enabled", Type_not_enabled {vgpu_type; enabled= [other_type]})
@@ -192,6 +198,11 @@ let best_refusal_checks =
              type conflict, not %s"
             (name_of_best (best_refusal [full; conflict]))
         , picks conflict [full; conflict]
+        )
+      ; ( describe
+            "one PGPU stuck and another full reports the stuck one, not %s"
+            (name_of_best (best_refusal [full; Requires_reset {pgpu}]))
+        , picks (Requires_reset {pgpu}) [full; Requires_reset {pgpu}]
         )
       ; ( "a tie goes to the first in the list"
         , picks conflict [conflict; conflict']

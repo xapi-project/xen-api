@@ -1466,6 +1466,200 @@ let answering =
       (per_gi [(1, Wire.Creatable.(Not_read Section_absent))])
   ]
 
+(* NVIDIA's map of vGPUs to GPU instances *)
+let vgpu_entry ~gi_id type_id : Wire.Vgpu.entry =
+  {uuid= Printf.sprintf "vgpu-on-gi-%d" gi_id; gi_id= Value gi_id; type_id}
+
+(* Page 1 with a vGPU section of this status and list *)
+let with_vgpus ?(status = Wire.Section_status.Ok) ?(kind = Wire.Member.Null)
+    vgpus =
+  with_data (fun d ->
+      {d with Probe.vgpu= Some {status= Known status; kind; vgpus}}
+  )
+
+(* A page's members with this rpc as its slice of NVIDIA's map, as a page
+   after the first holds it. Passed to edit_members, which applies it after
+   after_the_first, which would drop it *)
+let with_vgpu_slice slice members =
+  match List.assoc_opt "data" members with
+  | Some (Rpc.Dict data) ->
+      ("data", Rpc.Dict (("vgpu", Rpc.Dict [("vgpus", slice)]) :: data))
+      :: List.remove_assoc "data" members
+  | Some _ | None ->
+      Alcotest.fail "a page without its data"
+
+let vgpu_slice entries =
+  Rpc.Enum (List.map (Rpcmarshal.marshal Wire.Vgpu.typ_of_entry) entries)
+
+let vgpu_map : Wire.Vgpu.entry list option Alcotest.testable =
+  let print l =
+    Rpcmarshal.marshal (Rpc.Types.List Wire.Vgpu.typ_of_entry) l
+    |> Jsonrpc.to_string
+  in
+  Alcotest.(option (testable (Fmt.of_to_string print) ( = )))
+
+let vgpus_read name ?request pages expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  ask Vgpus (decoded ?request pages)
+  |> Alcotest.check vgpu_map "NVIDIA's map of vGPUs" expected
+
+let backend : Wire.Envelope.Backend.t option Alcotest.testable =
+  let print b =
+    Rpcmarshal.marshal Wire.Envelope.Backend.typ_of b |> Jsonrpc.to_string
+  in
+  Alcotest.(option (testable (Fmt.of_to_string print) ( = )))
+
+let backend_read name pages expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  ask Backend (decoded pages) |> Alcotest.check backend "backend" expected
+
+let with_backend b (r : Probe.reply) =
+  {r with implementation= {r.implementation with backend= b}}
+
+let on_gi_1 = vgpu_entry ~gi_id:1 1546
+
+(* A vGPU type of profile 47 *)
+let profile_of type_id : Wire.Geometry.type_profile =
+  {type_id; gi_profile_id= Value 47; max_instance_per_gi= None}
+
+(* Page 1 with these profiles *)
+let with_type_profiles profiles =
+  with_data (fun d ->
+      {
+        d with
+        Probe.geometry=
+          Option.map
+            (fun (g : Wire.Geometry.t) -> {g with type_profiles= Value profiles})
+            d.Probe.geometry
+      }
+  )
+
+(* A page with every member as typed, which edit_members does not keep for
+   page 1's profiles *)
+let whole (r : Probe.reply) =
+  Rpcmarshal.marshal Probe.typ_of_reply r |> Jsonrpc.to_string
+
+(* A page's members with this rpc as its slice of the profiles, as a page
+   after the first holds it *)
+let with_type_profiles_slice slice members =
+  List.map
+    (function
+      | "data", Rpc.Dict data ->
+          let geometry =
+            match List.assoc_opt "geometry" data with
+            | Some (Rpc.Dict g) ->
+                Rpc.Dict
+                  (("type_profiles", slice)
+                  :: List.remove_assoc "type_profiles" g
+                  )
+            | Some _ | None ->
+                Rpc.Dict [("type_profiles", slice)]
+          in
+          ( "data"
+          , Rpc.Dict
+              (("geometry", geometry) :: List.remove_assoc "geometry" data)
+          )
+      | member ->
+          member
+      )
+    members
+
+let type_map : Wire.Geometry.type_profile list option Alcotest.testable =
+  let print l =
+    Rpcmarshal.marshal (Rpc.Types.List Wire.Geometry.typ_of_type_profile) l
+    |> Jsonrpc.to_string
+  in
+  Alcotest.(option (testable (Fmt.of_to_string print) ( = )))
+
+let type_map_read name pages expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  ask Type_map (decoded pages) |> Alcotest.check type_map "type map" expected
+
+let on_gi_2 = vgpu_entry ~gi_id:2 1546
+
+let mapping =
+  [
+    vgpus_read "ask Vgpus reads NVIDIA's map from page 1"
+      [written (with_vgpus (Value [on_gi_1]) partitions)]
+      (Some [on_gi_1])
+  ; vgpus_read "ask Vgpus reads a map with no vGPU as empty, not as unread"
+      [written (with_vgpus (Value []) partitions)]
+      (Some [])
+  ; vgpus_read "ask Vgpus joins page 1's map with a later page's slice"
+      [
+        written (page ~count:2 1 (with_vgpus (Value [on_gi_1]) later_page))
+      ; edit_members
+          (with_vgpu_slice (vgpu_slice [on_gi_2]))
+          (page ~count:2 2 partitions)
+      ]
+      (Some [on_gi_1; on_gi_2])
+  ; vgpus_read "a later page's slice that cannot be read costs the whole map"
+      [
+        written (page ~count:2 1 (with_vgpus (Value [on_gi_1]) later_page))
+      ; edit_members
+          (with_vgpu_slice (Rpc.Enum [Rpc.Int 1L]))
+          (page ~count:2 2 partitions)
+      ]
+      None
+  ; vgpus_read "a map whose section failed is not read"
+      [
+        written
+          (with_vgpus ~status:Error ~kind:(Value (Known Library_error)) Null
+             partitions
+          )
+      ]
+      None
+  ; vgpus_read "a map not attempted is not read"
+      [written (with_vgpus ~status:Not_attempted Null partitions)]
+      None
+  ; vgpus_read "an ok map without its list is not read"
+      [written (with_vgpus Null partitions)]
+      None
+  ; vgpus_read "a reply without the map reads no map" [written partitions] None
+  ; vgpus_read "a reply whose case was not read reads no map"
+      [without_last_bytes 1 (written (with_vgpus (Value [on_gi_1]) partitions))]
+      None
+  ; vgpus_read "a reply that did not ask for creatable still reads the map"
+      ~request:(request ~page_size:4096 card)
+      [written (with_vgpus (Value [on_gi_1]) partitions)]
+      (Some [on_gi_1])
+  ; type_map_read "ask Type_map joins every page's vGPU types' profiles"
+      [
+        whole (page ~count:2 1 (with_type_profiles [profile_of 1546] later_page))
+      ; edit_members
+          (with_type_profiles_slice
+             (Rpc.Enum
+                [
+                  Rpcmarshal.marshal Wire.Geometry.typ_of_type_profile
+                    (profile_of 1564)
+                ]
+             )
+          )
+          (page ~count:2 2 partitions)
+      ]
+      (Some [profile_of 1546; profile_of 1564])
+  ; type_map_read "a page whose profiles cannot be read costs the whole map"
+      [
+        whole (page ~count:2 1 (with_type_profiles [profile_of 1546] later_page))
+      ; edit_members
+          (with_type_profiles_slice (Rpc.Enum [Rpc.Int 1L]))
+          (page ~count:2 2 partitions)
+      ]
+      None
+  ; type_map_read "a reply whose case was not read reads no type map"
+      [without_last_bytes 1 (written partitions)]
+      None
+  ; backend_read "ask Backend names page 1's backend"
+      [written partitions]
+      (Some (Known Nvml))
+  ; backend_read "ask Backend names the nvidia-smi stand-in"
+      [written (with_backend (Known Nvidia_smi) partitions)]
+      (Some (Known Nvidia_smi))
+  ; backend_read "ask Backend is not read when the case was not read"
+      [without_last_bytes 1 (written partitions)]
+      None
+  ]
+
 (* An observation's state, a start or a refusal, and the reason that its reply
    gives for a GPU that could not be read *)
 let summary (seen : (unit, unit) Gpu_partition_helper.observation) =
@@ -2573,6 +2767,7 @@ let test =
   @ decoding
   @ asking
   @ answering
+  @ mapping
   @ observing
   @ adoption
   @ writing
