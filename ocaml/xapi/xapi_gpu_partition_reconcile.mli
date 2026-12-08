@@ -35,8 +35,14 @@ type manual_plan = {
         (** partitions that overlap a row, or a partition before them in
             [create]: recorded once the row in their way is destroyed *)
   ; unseen: row list  (** rows the read did not show; they are kept *)
+  ; shown: row list
+        (** rows the read shows; empty unless the read shows partitions *)
   ; renumbered: (row * int64) list
         (** rows that the read shows with another vendor id, and that id *)
+  ; identified: (row * int64) list
+        (** rows whose stored profile id (-1, unknown, included) differs from the
+            non-negative id the read gives their partition, and that id; a
+            negative id in a read lists none *)
 }
 
 val plan_manual : rows:row list -> Gpu_partition_probe.t -> manual_plan
@@ -44,8 +50,23 @@ val plan_manual : rows:row list -> Gpu_partition_probe.t -> manual_plan
     placement starts are equal. Only a read that shows partitions creates
     rows; the rows of a GPU that could not be read are not listed *)
 
+val shown_as :
+     row
+  -> Gpu_partition_probe.t
+  -> Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance option
+(** The partition of a read that is the row's partition, as [plan_manual]
+    matches them: the card's own profile id and placement, which the row does
+    not keep. [None] when the read shows no such partition, or is not a read
+    that shows partitions *)
+
 val apply_manual :
   __context:Context.t -> self:API.ref_PGPU -> Gpu_partition_probe.t -> unit
-(** Creates the rows of [plan_manual] for the GPU [self], writes the new vendor
-    ids of the [renumbered] rows and, unless the plan is empty, logs one line
-    naming what it created, withheld, did not see and renumbered *)
+(** Creates the rows of [plan_manual] for the GPU [self], with state [present],
+    managed_by [manual] and the read's profile id, writes the new vendor ids of
+    the [renumbered] rows, the profile ids of the [identified] rows and, unless
+    the plan is empty, logs one line naming what it created, withheld, did not
+    see, shows again (a state change to [present]), renumbered and gave a
+    profile id. The rows of a good read take the state [present] if it shows
+    them and [pending] if it does not, and a write happens only when the state
+    changes; a row that is [destroying] keeps that state, and a GPU that could
+    not be read keeps its rows' states *)

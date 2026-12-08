@@ -416,6 +416,12 @@ let decoding =
       ^ "\n"
       )
       (helper_said (Known Schema_unsupported))
+  ; reads "a card with none carved that lists a GPU instance is refused"
+      [
+        with_geometry Wire.Geometry.Profiles_status.Ok (Value [gpu_instance])
+          mig_on_none_carved
+      ]
+      refused
   ; reads "a reply for another card is refused" ~asked:"0000:27:00.0"
       [partitions] refused
   ; reads "partitions without a GPU instance are refused" [later_page] refused
@@ -1084,7 +1090,12 @@ let answering =
    gives for a GPU that could not be read *)
 let summary (seen : (unit, unit) Gpu_partition_helper.observation) =
   ( Result.fold
-      ~ok:(fun _ -> "a start")
+      ~ok:(function
+        | Gpu.Gpu_partition_order.Holding _ ->
+            "a holding start"
+        | Gpu.Gpu_partition_order.(Vfs_disabled _ | Vfs_enabled _) ->
+            "a start"
+        )
       ~error:Gpu.Gpu_partition_order.string_of_refusal seen.state
   , match seen.reply.probe with
     | Unreadable {reason; _} ->
@@ -1093,17 +1104,24 @@ let summary (seen : (unit, unit) Gpu_partition_helper.observation) =
         ""
   )
 
+let ok_or_fail = function
+  | Ok observation ->
+      observation
+  | Error why ->
+      Alcotest.fail why
+
 (* The observation of the GPU at [card] with [vfs] VFs, whose helper writes
    [replies] *)
 let observed ?(exit = 0) ~vfs replies =
-  Gpu_partition_helper.observe_card
-    ~num_vfs:(fun _ -> Ok vfs)
-    ~read_card:(fun bdf ->
-      decode
-        (request ~page_size:4096 bdf)
-        (Ok {exit= Some exit; stdout= lines replies})
-    )
-    (Xcp_pci.address_of_string card)
+  ok_or_fail
+  @@ Gpu_partition_helper.observe_card
+       ~num_vfs:(fun _ -> Ok vfs)
+       ~read_card:(fun bdf ->
+         decode
+           (request ~page_size:4096 bdf)
+           (Ok {exit= Some exit; stdout= lines replies})
+       )
+       (Xcp_pci.address_of_string card)
 
 let observes name ?exit ~vfs replies expected =
   Alcotest.test_case name `Quick @@ fun () ->
@@ -1111,23 +1129,68 @@ let observes name ?exit ~vfs replies expected =
   |> summary
   |> Alcotest.(check (pair string string)) "state, reason" expected
 
-let a_vf_count_that_cannot_be_read_raises_before_the_gpu_is_read () =
+let a_vf_count_that_cannot_be_read_is_an_error_before_the_gpu_is_read () =
   match
     Gpu_partition_helper.observe_card
       ~num_vfs:(fun _ -> Error "unreadable")
       ~read_card:(fun _ -> Alcotest.fail "the GPU was read")
       (Xcp_pci.address_of_string card)
   with
-  | (_ : (unit, unit) Gpu_partition_helper.observation) ->
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
       Alcotest.fail "the GPU was observed"
-  | exception Api_errors.Server_error (code, _) ->
-      Alcotest.(check string) "error" Api_errors.internal_error code
+  | Error why ->
+      Alcotest.(check string) "text" "the GPU could not be read: unreadable" why
+
+let a_vf_count_that_cannot_be_read_the_second_time_is_an_error () =
+  let counts = ref [Ok (Some 0); Error "unreadable again"] in
+  let num_vfs _ =
+    match !counts with
+    | count :: rest ->
+        counts := rest ;
+        count
+    | [] ->
+        Alcotest.fail "the VF count was read a third time"
+  in
+  match
+    Gpu_partition_helper.observe_card ~num_vfs
+      ~read_card:(fun bdf ->
+        decode
+          (request ~page_size:4096 bdf)
+          (Ok {exit= Some 0; stdout= lines [none_carved]})
+      )
+      (Xcp_pci.address_of_string card)
+  with
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
+      Alcotest.fail "the GPU was observed"
+  | Error why ->
+      Alcotest.(check string)
+        "text" "the GPU could not be read: unreadable again" why
+
+let a_vf_count_that_changes_between_the_reads_is_a_contradiction () =
+  let counts = ref [Some 0; Some 16] in
+  let num_vfs _ =
+    match !counts with
+    | count :: rest ->
+        counts := rest ;
+        Ok count
+    | [] ->
+        Alcotest.fail "the VF count was read a third time"
+  in
+  ok_or_fail
+  @@ Gpu_partition_helper.observe_card ~num_vfs
+       ~read_card:(fun bdf ->
+         decode
+           (request ~page_size:4096 bdf)
+           (Ok {exit= Some 0; stdout= lines [none_carved]})
+       )
+       (Xcp_pci.address_of_string card)
+  |> summary
+  |> Alcotest.(check (pair string string)) "state, reason" ("Contradiction", "")
 
 let observing =
   [
-    observes "a GPU with partitions and no VFs is refused" ~vfs:(Some 0)
-      [partitions]
-      ("Partitions_without_vfs", "")
+    observes "a GPU with partitions and no VFs holds them" ~vfs:(Some 0)
+      [partitions] ("a holding start", "")
   ; observes "a GPU read after a reboot gets a start" ~vfs:(Some 0)
       [none_carved] ("a start", "")
   ; observes "a divided GPU read without VFs or partitions gets a start"
@@ -1141,8 +1204,507 @@ let observing =
       [failed (Known Lock_timeout)]
       ("Mode_unreadable", "lock_timeout")
   ; Alcotest.test_case
-      "a VF count that cannot be read raises before the GPU is read" `Quick
-      a_vf_count_that_cannot_be_read_raises_before_the_gpu_is_read
+      "a VF count that cannot be read is an error before the GPU is read" `Quick
+      a_vf_count_that_cannot_be_read_is_an_error_before_the_gpu_is_read
+  ; Alcotest.test_case
+      "a VF count that cannot be read the second time is an error" `Quick
+      a_vf_count_that_cannot_be_read_the_second_time_is_an_error
+  ; Alcotest.test_case
+      "a VF count that changes between the reads is a contradiction" `Quick
+      a_vf_count_that_changes_between_the_reads_is_a_contradiction
   ]
 
-let test = starting_up @ decoding @ asking @ answering @ observing
+(* The helper's version reply and its reply to the command that removes a
+   partition, as the helper writes them *)
+module Write_wire = Gpumon_interface.Partition_helper.V1_1
+
+let written_by typ r = Rpcmarshal.marshal typ r |> Jsonrpc.to_string
+
+let implementation : Wire.Envelope.implementation =
+  {name= "gpu-partition-helper"; version= "1"; backend= Known Nvml}
+
+let library driver_version : Wire.Envelope.nullable_library =
+  Value {name= "libnvidia-ml"; version= "13"; driver_version}
+
+let destroy_verb = "mig --destroy-instance"
+
+let version_reply ?(verbs = [destroy_verb])
+    ?(status = Wire.Version.Verb_status.Supported) library : Wire.Version.reply
+    =
+  {
+    schema= "gpu-partition-helper"
+  ; schema_version= Wire.schema_version
+  ; page= None
+  ; implementation
+  ; command= ["--version"]
+  ; status= Known Wire.Envelope.Status.Ok
+  ; error= Null
+  ; library
+  ; device= Null
+  ; lock= Null
+  ; data=
+      Wire.Version.make_data ~schema_versions:[Wire.schema_version]
+        ~verbs:
+          (List.map
+             (fun command ->
+               {
+                 Wire.Version.command
+               ; status= Known status
+               ; max_duration_ms= None
+               }
+             )
+             verbs
+          )
+        ~page_encodings:["identity"] ()
+  }
+
+let ran ?(exit = 0) stdout : run_result = Ok {exit= Some exit; stdout}
+
+let version_run ?verbs ?status library =
+  ran
+    (written_by Wire.Version.typ_of_reply (version_reply ?verbs ?status library))
+
+let write_error kind : Write_wire.Write.nullable_error =
+  Value
+    {
+      kind= Known kind
+    ; message= "the helper's words"
+    ; library_call= Null
+    ; symbol= Null
+    ; schema_majors= None
+    }
+
+let write_reply ?(error = Wire.Member.Null) ?report () : Write_wire.Write.reply
+    =
+  {
+    schema= "gpu-partition-helper"
+  ; schema_version= Wire.schema_version
+  ; page= None
+  ; implementation
+  ; command= ["mig"; "--destroy-instance"]
+  ; status= Known Wire.Envelope.Status.Ok
+  ; error
+  ; library= Null
+  ; device= Value (device card)
+  ; lock= Null
+  ; data= {report}
+  }
+
+let report result : Write_wire.Write.report =
+  {
+    result= Known result
+  ; partition= Value {profile_id= 47; placement= {start= 0; size= 1}}
+  }
+
+let destroy_run ?exit ?error ?report () =
+  ran ?exit
+    (written_by Write_wire.Write.typ_of_reply (write_reply ?error ?report ()))
+
+let refusal_name = function Ok () -> "ok" | Error r -> refusal_reason r
+
+let checks_write_verb name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "verdict" expected
+    (refusal_name (check_write_verb run))
+
+let destroy_outcome_name = function
+  | Ok Reported ->
+      "reported"
+  | Ok (Refused r) ->
+      "refused " ^ refusal_reason r
+  | Ok (Incomplete _) ->
+      "incomplete"
+  | Ok (Unknown_outcome _) ->
+      "unknown"
+  | Error `Lock_timeout ->
+      "lock_timeout"
+  | Error `Lock_unsafe ->
+      "lock_unsafe"
+
+let decodes_destroy name run expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check string)
+    "outcome" expected
+    (destroy_outcome_name (decode_destroy run))
+
+let destroy_arguments_name_the_card_and_the_partition () =
+  Alcotest.(check (list string))
+    "arguments"
+    ["mig"; "--id=" ^ card; "--destroy-instance"; "--expect=47:4"; "--schema=0"]
+    (destroy_args ~bdf:card ~profile_id:47 ~start:4)
+
+(* destroy_instance_locked against a lock and a helper that answers each run
+   with the next of [replies]; gives the outcome and the runs made *)
+let locked_destroy ~engaged replies =
+  let dir = Test_common.unused_path () in
+  let lock = Gpu_lock.create ~dir ~engaged:(Fun.const engaged) () in
+  let left = ref replies and runs = ref 0 in
+  let run (_ : string list) =
+    incr runs ;
+    match !left with
+    | reply :: rest ->
+        left := rest ;
+        reply
+    | [] ->
+        Alcotest.fail "the helper ran more often than expected"
+  in
+  let outcome =
+    Gpu_partition_helper.destroy_instance_locked ~lock ~run card ~profile_id:47
+      ~start:0
+  in
+  (destroy_outcome_name (Ok outcome), !runs)
+
+let locked_destroy_is name ~engaged replies expected =
+  Alcotest.test_case name `Quick @@ fun () ->
+  Alcotest.(check (pair string int))
+    "outcome and runs" expected
+    (locked_destroy ~engaged replies)
+
+let writing =
+  [
+    checks_write_verb "a helper that lists the verb on driver 595.80 may write"
+      (version_run (library "595.80"))
+      "ok"
+  ; checks_write_verb "a later driver may write"
+      (version_run (library "600.1"))
+      "ok"
+  ; checks_write_verb "a driver of three parts at the floor may write"
+      (version_run (library "595.80.1"))
+      "ok"
+  ; checks_write_verb "a driver below the floor is refused"
+      (version_run (library "595.79"))
+      "driver_too_old"
+  ; checks_write_verb "a driver compared as numbers, not as text, is refused"
+      (version_run (library "59.100"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version that is not numbers is refused"
+      (version_run (library "abc"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version in hexadecimal is refused"
+      (version_run (library "0x253.0x50"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version with an underscore is refused"
+      (version_run (library "595.8_0"))
+      "driver_too_old"
+  ; checks_write_verb "a driver version in binary is refused"
+      (version_run (library "0b1001010011.0b1010000"))
+      "driver_too_old"
+  ; checks_write_verb "a reply with no library is refused" (version_run Null)
+      "driver_too_old"
+  ; checks_write_verb "a helper that does not list the verb is refused"
+      (version_run ~verbs:["mig --geometry"] (library "595.80"))
+      "no_write_verb"
+  ; checks_write_verb "a verb that is withdrawn is refused"
+      (version_run ~status:Withdrawn (library "595.80"))
+      "no_write_verb"
+  ; checks_write_verb "a helper that is absent is refused" (Error Helper_absent)
+      "no_write_verb"
+  ; checks_write_verb "a helper that timed out is not one lacking the command"
+      (Error Caller_timeout) "helper_refused"
+  ; checks_write_verb "a version reply that is not JSON is refused"
+      (ran "not json") "no_write_verb"
+  ; checks_write_verb "a version run that fails is refused" (ran ~exit:1 "")
+      "no_write_verb"
+  ; Alcotest.test_case "the destroy arguments name the card and the partition"
+      `Quick destroy_arguments_name_the_card_and_the_partition
+  ; decodes_destroy "a destroyed partition is reported"
+      (destroy_run ~report:(report Destroyed) ())
+      "reported"
+  ; decodes_destroy "an absent partition is reported"
+      (destroy_run ~report:(report Absent) ())
+      "reported"
+  ; decodes_destroy "an exit of 0 with no report is unknown" (destroy_run ())
+      "unknown"
+  ; decodes_destroy "a refusal for a partition that is not the one named"
+      (destroy_run ~exit:2 ~error:(write_error (Write Expect_mismatch)) ())
+      "refused expect_mismatch"
+  ; decodes_destroy "a refusal for a vGPU on the partition is in use"
+      (destroy_run ~exit:2 ~error:(write_error (Write Vgpu_resident)) ())
+      "refused in_use_on_card"
+  ; decodes_destroy "a busy partition is in use"
+      (destroy_run ~exit:75 ~error:(write_error (Common In_use)) ())
+      "refused in_use_on_card"
+  ; decodes_destroy
+      "an error of the helper's own, not of the card, is not in use"
+      (destroy_run ~exit:2 ~error:(write_error (Common Usage)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a lock timeout is the lock's refusal"
+      (destroy_run ~exit:75 ~error:(write_error (Common Lock_timeout)) ())
+      "lock_timeout"
+  ; decodes_destroy "an unsafe lock is the lock's refusal"
+      (destroy_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ())
+      "lock_unsafe"
+  ; decodes_destroy "a gate key that is not on refuses the write"
+      (destroy_run ~exit:77 ~error:(write_error (Common Gate_key_not_on)) ())
+      "refused no_write_verb"
+  ; decodes_destroy "a missing permission is the helper's refusal"
+      (destroy_run ~exit:77 ~error:(write_error (Common No_permission)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a withdrawn command refuses the write"
+      (destroy_run ~exit:2 ~error:(write_error (Common Withdrawn)) ())
+      "refused no_write_verb"
+  ; decodes_destroy "a compute instance destroyed with its GPU instance kept"
+      (destroy_run ~exit:3 ~error:(write_error (Write Ci_destroyed_gi_kept)) ())
+      "incomplete"
+  ; decodes_destroy
+      "a card that refuses the call, exit 1, is the helper's refusal"
+      (destroy_run ~exit:1 ~error:(write_error (Common Invalid_state)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a usage error, exit 64, is the helper's refusal"
+      (destroy_run ~exit:64 ~error:(write_error (Common Usage)) ())
+      "refused helper_refused"
+  ; decodes_destroy "a library that is absent, exit 69, is the helper's refusal"
+      (destroy_run ~exit:69 ~error:(write_error (Common Library_absent)) ())
+      "refused helper_refused"
+  ; decodes_destroy "an internal error, exit 70, is unknown"
+      (destroy_run ~exit:70 ~error:(write_error (Common Internal)) ())
+      "unknown"
+  ; decodes_destroy "an unusable card, exit 4, is unknown"
+      (destroy_run ~exit:4 ~error:(write_error (Common Gpu_lost)) ())
+      "unknown"
+  ; decodes_destroy "a helper killed by a signal is unknown"
+      (Ok {exit= None; stdout= ""})
+      "unknown"
+  ; decodes_destroy "output that is not JSON after exit 0 is unknown"
+      (ran "not json") "unknown"
+  ; decodes_destroy "a helper that is absent refuses the write"
+      (Error Helper_absent) "refused no_write_verb"
+  ; decodes_destroy "a helper that timed out is unknown" (Error Caller_timeout)
+      "unknown"
+  ; locked_destroy_is "a locked destroy runs the command under the lock"
+      ~engaged:true
+      [
+        version_run (library "595.80"); destroy_run ~report:(report Destroyed) ()
+      ]
+      ("reported", 2)
+  ; locked_destroy_is "a locked destroy repairs a lock the helper found unsafe"
+      ~engaged:true
+      [
+        version_run (library "595.80")
+      ; destroy_run ~exit:77 ~error:(write_error (Common Lock_unsafe)) ()
+      ; destroy_run ~report:(report Destroyed) ()
+      ]
+      ("reported", 3)
+  ; locked_destroy_is "a locked destroy with the gate key off is refused"
+      ~engaged:true
+      [
+        version_run (library "595.80")
+      ; destroy_run ~exit:77 ~error:(write_error (Common Gate_key_not_on)) ()
+      ]
+      ("refused no_write_verb", 2)
+  ; locked_destroy_is "a locked destroy without the lock engaged runs nothing"
+      ~engaged:false
+      [version_run (library "595.80")]
+      ("refused gpu_lock_refused", 1)
+  ; locked_destroy_is "a locked destroy is not run when the verb is missing"
+      ~engaged:true
+      [version_run ~verbs:["mig --geometry"] (library "595.80")]
+      ("refused no_write_verb", 1)
+  ]
+
+(* -- run_steps ----------------------------------------------------------- *)
+
+module Order = Gpu.Gpu_partition_order
+
+(* The plan of a divided GPU with VFs and no partition: the one that a
+   destroy of each of [places] extends, the first of them first *)
+let destroying places =
+  match
+    Order.observe ~vfs:(Some 16) ~mode:(Some Partition_mode.Enabled)
+      Order.Absent
+  with
+  | Ok (Order.Vfs_enabled (Order.Divided plan)) ->
+      Order.steps
+        (List.fold_left (fun plan place -> Order.destroy place plan) plan places)
+  | Ok
+      ( Order.Vfs_enabled (Order.Undivided _)
+      | Order.Vfs_disabled (Order.Undivided _ | Order.Divided _)
+      | Order.Holding _ )
+  | Error _ ->
+      Alcotest.fail "the observation was not of a divided GPU with VFs"
+
+let name_of_step : (unit, int) Order.step -> string = function
+  | Order.Vf_enable ->
+      "vf_enable"
+  | Order.Divide () ->
+      "divide"
+  | Order.Destroy place ->
+      "destroy " ^ string_of_int place
+  | Order.Undivide place ->
+      "undivide " ^ string_of_int place
+
+(* Runs the steps with an [exec] that fails on the steps that [fails_on]
+   names. Gives what the runner answers, and the steps that [exec] was given *)
+let run_destroying ~fails_on places =
+  let given = ref [] in
+  let exec step =
+    given := name_of_step step :: !given ;
+    if List.exists (String.equal (name_of_step step)) fails_on then
+      Error "failed"
+    else
+      Ok ()
+  in
+  let answer =
+    Gpu_partition_helper.run_steps ~exec (destroying places)
+    |> Result.map_error (fun (step, failure) -> (name_of_step step, failure))
+  in
+  (answer, List.rev !given)
+
+let run_steps_answer = Alcotest.(result unit (pair string string))
+
+let runs_the_steps_in_the_order_they_were_planned () =
+  let answer, given = run_destroying ~fails_on:[] [1; 2; 3] in
+  Alcotest.check run_steps_answer "no failure" (Ok ()) answer ;
+  Alcotest.(check (list string))
+    "the first planned step first"
+    ["destroy 1"; "destroy 2"; "destroy 3"]
+    given
+
+let runs_nothing_for_a_plan_with_no_step () =
+  let answer, given = run_destroying ~fails_on:[] [] in
+  Alcotest.check run_steps_answer "no failure" (Ok ()) answer ;
+  Alcotest.(check (list string)) "no step was run" [] given
+
+let stops_at_the_first_failure_and_names_the_first_step () =
+  let answer, given = run_destroying ~fails_on:["destroy 1"] [1; 2; 3] in
+  Alcotest.check run_steps_answer "the failed step and its failure"
+    (Error ("destroy 1", "failed"))
+    answer ;
+  Alcotest.(check (list string)) "no later step was run" ["destroy 1"] given
+
+let names_a_later_step_that_fails_after_the_earlier_ones_ran () =
+  let answer, given = run_destroying ~fails_on:["destroy 2"] [1; 2; 3] in
+  Alcotest.check run_steps_answer "the failed step and its failure"
+    (Error ("destroy 2", "failed"))
+    answer ;
+  Alcotest.(check (list string))
+    "the steps up to the failed one were run" ["destroy 1"; "destroy 2"] given
+
+let order_refusal_reason_no_sriov () =
+  Alcotest.(check string)
+    "no_sriov" "no_sriov"
+    (Gpu_partition_helper.order_refusal_reason Order.No_sriov)
+
+let order_refusal_reason_mode_unreadable () =
+  Alcotest.(check string)
+    "mode_unreadable" "mode_unreadable"
+    (Gpu_partition_helper.order_refusal_reason Order.Mode_unreadable)
+
+let order_refusal_reason_not_divisible () =
+  Alcotest.(check string)
+    "not_divisible" "not_divisible"
+    (Gpu_partition_helper.order_refusal_reason Order.Not_divisible)
+
+let order_refusal_reason_mode_pending () =
+  Alcotest.(check string)
+    "mode_pending" "mode_pending"
+    (Gpu_partition_helper.order_refusal_reason Order.Mode_pending)
+
+let order_refusal_reason_partitions_without_vfs () =
+  Alcotest.(check string)
+    "partitions_without_vfs" "partitions_without_vfs"
+    (Gpu_partition_helper.order_refusal_reason Order.Partitions_without_vfs)
+
+let order_refusal_reason_partitions_unreadable () =
+  Alcotest.(check string)
+    "partitions_unreadable" "partitions_unreadable"
+    (Gpu_partition_helper.order_refusal_reason Order.Partitions_unreadable)
+
+let order_refusal_reason_contradiction () =
+  Alcotest.(check string)
+    "contradiction" "contradiction"
+    (Gpu_partition_helper.order_refusal_reason Order.Contradiction)
+
+let order_refusal_message_no_sriov () =
+  Alcotest.(check string)
+    "no_sriov" "the GPU does not support SR-IOV"
+    (Gpu_partition_helper.order_refusal_message Order.No_sriov)
+
+let order_refusal_message_mode_unreadable () =
+  Alcotest.(check string)
+    "mode_unreadable" "the GPU's partition mode could not be read"
+    (Gpu_partition_helper.order_refusal_message Order.Mode_unreadable)
+
+let order_refusal_message_not_divisible () =
+  Alcotest.(check string)
+    "not_divisible" "the GPU cannot be divided"
+    (Gpu_partition_helper.order_refusal_message Order.Not_divisible)
+
+let order_refusal_message_mode_pending () =
+  Alcotest.(check string)
+    "mode_pending"
+    "the partition mode changes at the GPU's next reset; reset it first"
+    (Gpu_partition_helper.order_refusal_message Order.Mode_pending)
+
+let order_refusal_message_partitions_without_vfs () =
+  Alcotest.(check string)
+    "partitions_without_vfs"
+    "the GPU shows partitions while its VFs are disabled"
+    (Gpu_partition_helper.order_refusal_message Order.Partitions_without_vfs)
+
+let order_refusal_message_partitions_unreadable () =
+  Alcotest.(check string)
+    "partitions_unreadable" "the GPU's partitions could not be read; try again"
+    (Gpu_partition_helper.order_refusal_message Order.Partitions_unreadable)
+
+let order_refusal_message_contradiction () =
+  Alcotest.(check string)
+    "contradiction"
+    "two reads of the GPU disagree (for example its VF count changed between \
+     them); try again"
+    (Gpu_partition_helper.order_refusal_message Order.Contradiction)
+
+let refusal_texts =
+  [
+    Alcotest.test_case "order_refusal_reason of No_sriov" `Quick
+      order_refusal_reason_no_sriov
+  ; Alcotest.test_case "order_refusal_reason of Mode_unreadable" `Quick
+      order_refusal_reason_mode_unreadable
+  ; Alcotest.test_case "order_refusal_reason of Not_divisible" `Quick
+      order_refusal_reason_not_divisible
+  ; Alcotest.test_case "order_refusal_reason of Mode_pending" `Quick
+      order_refusal_reason_mode_pending
+  ; Alcotest.test_case "order_refusal_reason of Partitions_without_vfs" `Quick
+      order_refusal_reason_partitions_without_vfs
+  ; Alcotest.test_case "order_refusal_reason of Partitions_unreadable" `Quick
+      order_refusal_reason_partitions_unreadable
+  ; Alcotest.test_case "order_refusal_reason of Contradiction" `Quick
+      order_refusal_reason_contradiction
+  ; Alcotest.test_case "order_refusal_message of No_sriov" `Quick
+      order_refusal_message_no_sriov
+  ; Alcotest.test_case "order_refusal_message of Mode_unreadable" `Quick
+      order_refusal_message_mode_unreadable
+  ; Alcotest.test_case "order_refusal_message of Not_divisible" `Quick
+      order_refusal_message_not_divisible
+  ; Alcotest.test_case "order_refusal_message of Mode_pending" `Quick
+      order_refusal_message_mode_pending
+  ; Alcotest.test_case "order_refusal_message of Partitions_without_vfs" `Quick
+      order_refusal_message_partitions_without_vfs
+  ; Alcotest.test_case "order_refusal_message of Partitions_unreadable" `Quick
+      order_refusal_message_partitions_unreadable
+  ; Alcotest.test_case "order_refusal_message of Contradiction" `Quick
+      order_refusal_message_contradiction
+  ]
+
+let running =
+  [
+    Alcotest.test_case "run_steps runs the steps in the planned order" `Quick
+      runs_the_steps_in_the_order_they_were_planned
+  ; Alcotest.test_case "run_steps runs nothing for a plan with no step" `Quick
+      runs_nothing_for_a_plan_with_no_step
+  ; Alcotest.test_case "run_steps stops at the first failure and names its step"
+      `Quick stops_at_the_first_failure_and_names_the_first_step
+  ; Alcotest.test_case "run_steps names a later step that fails" `Quick
+      names_a_later_step_that_fails_after_the_earlier_ones_ran
+  ]
+
+let test =
+  starting_up
+  @ decoding
+  @ asking
+  @ answering
+  @ observing
+  @ writing
+  @ running
+  @ refusal_texts

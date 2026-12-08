@@ -678,6 +678,93 @@ let held_gpu_uuid ~__context =
   let self = make_pgpu ~__context ~pCI ~host () in
   (self, Db.PGPU.get_uuid ~__context ~self)
 
+(* The hold on the GPU partitioning lock, as GPU_partition.destroy takes it.
+   Its bound is 30 s: a lock left taken makes the second hold wait that long
+   and answer busy, so these fail rather than pass by being slow *)
+let test_hold_released_after_a_run () =
+  let ran = ref false in
+  let first = Xapi_host.with_gpu_partitioning_hold (fun _ -> ran := true) in
+  Alcotest.(check bool) "the first hold ran its function" true !ran ;
+  Alcotest.(check bool) "the first hold answered Ran" true (first = `Ran) ;
+  Alcotest.(check bool)
+    "the lock is free again: a second hold runs" true
+    (Xapi_host.with_gpu_partitioning_hold ignore = `Ran)
+
+exception Hold_function_failed
+
+let test_hold_released_after_an_exception () =
+  Alcotest.check_raises "the function's exception is raised, not hidden"
+    Hold_function_failed (fun () ->
+      Xapi_host.with_gpu_partitioning_hold (fun _ -> raise Hold_function_failed)
+      |> ignore
+  ) ;
+  Alcotest.(check bool)
+    "the lock is free again: a second hold runs" true
+    (Xapi_host.with_gpu_partitioning_hold ignore = `Ran)
+
+(* [read_gpu] on one card of a host; the helper is a program that fails, and
+   must not run in these cases *)
+let read_one_gpu ~start_sync ~lock () =
+  let __context = make_test_database () in
+  let host = Helpers.get_localhost ~__context in
+  let pCI =
+    make_pci ~__context ~host ~vendor_id:"10de" ~driver_name:"nvidia" ()
+  in
+  let card = make_pgpu ~__context ~pCI ~host () in
+  let helper = !Xapi_globs.gpu_partition_helper in
+  Xapi_globs.gpu_partition_helper := "/bin/false" ;
+  Atomic.set Xapi_pgpu.start_sync start_sync ;
+  Fun.protect
+    ~finally:(fun () ->
+      Xapi_globs.gpu_partition_helper := helper ;
+      Atomic.set Xapi_pgpu.start_sync None
+    )
+    (fun () ->
+      let answer = ref None in
+      let ran =
+        Xapi_host.with_gpu_partitioning_hold (fun held ->
+            answer := Some (Xapi_host.read_gpu ~held ~__context ~lock ~card)
+        )
+      in
+      match (ran, !answer) with
+      | `Ran, Some read ->
+          read
+      | `Ran, None ->
+          Alcotest.fail "the hold ran without making the read"
+      | `Busy, (None | Some _) ->
+          Alcotest.fail "the hold was busy and did not run the read"
+    )
+
+let unused_gpu_lock () =
+  Gpu_lock.create
+    ~dir:(Test_common.unused_path ())
+    ~engaged:Xapi_pgpu.gpu_lock_engaged ()
+
+let check_not_read msg = function
+  | Error (_ : string) ->
+      ()
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
+      Alcotest.fail (msg ^ ": the GPU was read")
+
+let test_read_gpu_start_sync_held_back () =
+  read_one_gpu ~start_sync:(Some `Held_back) ~lock:(unused_gpu_lock ()) ()
+  |> check_not_read "this start's GPU sync was held back"
+
+let test_read_gpu_start_sync_not_run () =
+  read_one_gpu ~start_sync:None ~lock:(unused_gpu_lock ()) ()
+  |> check_not_read "this start's GPU sync has not run"
+
+let test_read_gpu_lock_not_engaged () =
+  match
+    read_one_gpu ~start_sync:(Some `Synced) ~lock:(unused_gpu_lock ()) ()
+  with
+  | Error message ->
+      Alcotest.(check bool)
+        "the error says the GPU lock is not engaged" true
+        (String.starts_with ~prefix:"the GPU lock is not engaged: " message)
+  | Ok (_ : (unit, unit) Gpu_partition_helper.observation) ->
+      Alcotest.fail "a GPU was read with the lock not engaged"
+
 let test_scan_answer_held_names_the_gpu () =
   let __context = make_test_database () in
   let self, uuid = held_gpu_uuid ~__context in
@@ -1119,6 +1206,26 @@ let gpu_partitioning_tests =
        names no task"
     , `Quick
     , test_apply_leg_evaluation_still_running
+    )
+  ; ( "hold: the lock is released after the function ran"
+    , `Quick
+    , test_hold_released_after_a_run
+    )
+  ; ( "hold: the lock is released after the function raised"
+    , `Quick
+    , test_hold_released_after_an_exception
+    )
+  ; ( "read GPU: refused while the start's GPU sync was held back"
+    , `Quick
+    , test_read_gpu_start_sync_held_back
+    )
+  ; ( "read GPU: refused while the start's GPU sync has not run"
+    , `Quick
+    , test_read_gpu_start_sync_not_run
+    )
+  ; ( "read GPU: refused while the GPU lock is not engaged"
+    , `Quick
+    , test_read_gpu_lock_not_engaged
     )
   ; ("scan answer: done is success", `Quick, test_scan_answer_done)
   ; ( "scan answer: a leave held by a GPU names it"

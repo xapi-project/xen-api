@@ -106,3 +106,48 @@ type _ question =
 
 val ask : 'a question -> reply -> 'a
 (** The answer to a question about a decoded reply *)
+
+(** Why the helper declines to remove a partition, before it changes the card
+    or because it could not *)
+type refusal =
+  | No_write_verb  (** the helper does not list the command *)
+  | Driver_too_old of string  (** the driver version, when reported *)
+  | In_use of string  (** a vGPU or another user holds the partition *)
+  | Expect_mismatch of string  (** the card's partition is not the one named *)
+  | Lock_refused of string  (** the host GPU lock was not got *)
+  | Helper_refused of string
+      (** the helper refused before it touched the card: it may not act, or
+          the card or library refused the call *)
+
+val refusal_reason : refusal -> string
+(** The reason as the error [GPU_PARTITION_REQUEST_REFUSED] names it *)
+
+val refusal_message : refusal -> string
+
+(** What a run of the remove command did *)
+type destroy_outcome =
+  | Reported  (** the helper reports the partition removed or absent *)
+  | Refused of refusal  (** it changed nothing *)
+  | Incomplete of string
+      (** it removed the partition's compute instance and kept the GPU
+          instance; the message says so *)
+  | Unknown_outcome of string
+      (** it may or may not have changed the card: no answer, or one that is
+          not understood *)
+
+val version_args : string list
+(** The helper's arguments to list its commands and its library *)
+
+val destroy_args : bdf:string -> profile_id:int -> start:int -> string list
+(** The helper's arguments to remove the GPU instance of a profile that starts
+    at a placement; the lock arguments follow *)
+
+val check_write_verb : run_result -> (unit, refusal) result
+(** From a run of [version_args]: the helper lists the remove command as
+    supported, and the NVIDIA driver is 595.80 or later. A reply that does not
+    say so is a refusal *)
+
+val decode_destroy :
+  run_result -> (destroy_outcome, [`Lock_timeout | `Lock_unsafe]) result
+(** The outcome of a run of the remove command. The error is the host GPU
+    lock's own refusal, which the caller words *)

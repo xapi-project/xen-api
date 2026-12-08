@@ -33,6 +33,8 @@ type vfs_disabled = [`Vfs_disabled]
 
 type vfs_enabled = [`Vfs_enabled]
 
+type holding = [`Holding]
+
 type undivided = [`Undivided]
 
 type divided = [`Divided]
@@ -61,6 +63,11 @@ type ('c, 'd, 'v) by_division =
 type ('c, 'd) observed =
   | Vfs_disabled of ('c, 'd, vfs_disabled) by_division
   | Vfs_enabled of ('c, 'd, vfs_enabled) by_division
+  | Holding of ('c, 'd, holding * divided) plan
+      (** the GPU is divided, shows partitions and has no VFs: its partitions
+          can be destroyed, but the VFs cannot be enabled, since that would
+          destroy them. Nothing more is planned from here: observe again after
+          the teardown *)
 
 (** What the observation found of the GPU's partitions *)
 type partitions = Present | Absent | Unreadable
@@ -74,7 +81,9 @@ type refusal =
   | Not_divisible  (** nothing: the GPU cannot be divided *)
   | Mode_pending  (** the mode changes at the GPU's next reset *)
   | Partitions_without_vfs
-      (** enabling the VFs would destroy them: destroy them first *)
+      (** enabling the VFs would destroy them: destroy them first. [observe]
+          answers [Holding] for this, and a caller that needs VFs gives this
+          refusal for it *)
   | Partitions_unreadable
       (** the reply that was observed says why, and what to wait for or fix *)
   | Contradiction  (** the readings disagree: observe again *)
@@ -101,7 +110,7 @@ val divide :
 
 val destroy :
      'd
-  -> ('c, 'd, ([< vfs_disabled | vfs_enabled] as 'v) * divided) plan
+  -> ('c, 'd, ([< vfs_disabled | vfs_enabled | holding] as 'v) * divided) plan
   -> ('c, 'd, 'v * divided) plan
 
 val undivide :

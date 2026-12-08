@@ -1191,6 +1191,12 @@ let gen_cmds rpc session_id =
           ["uuid"; "vendor-name"; "model-name"; "max-resolution"; "max-heads"]
           rpc session_id
       )
+    ; Client.GPU_partition.(
+        mk get_all_records_where get_by_uuid gpu_partition_record
+          "gpu-partition" []
+          ["uuid"; "pgpu-uuid"; "profile"; "vendor-slot-id"; "state"]
+          rpc session_id
+      )
     ; Client.DR_task.(
         mk get_all_records_where get_by_uuid dr_task_record "drtask" [] [] rpc
           session_id
@@ -7717,6 +7723,11 @@ let gpu_group_get_remaining_capacity printer rpc session_id params =
       ~vgpu_type
   in
   printer (Cli_printer.PMsg (Int64.to_string result))
+
+let gpu_partition_destroy _printer rpc session_id params =
+  let uuid = Cli_args.get "uuid" params in
+  let self = Client.GPU_partition.get_by_uuid ~rpc ~session_id ~uuid in
+  Client.GPU_partition.destroy ~rpc ~session_id ~self
 
 let vgpu_create printer rpc session_id params =
   let device =

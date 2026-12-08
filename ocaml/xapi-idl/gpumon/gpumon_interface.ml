@@ -1365,5 +1365,149 @@ module Partition_helper = struct
     end
   end
 
-  include V1_0
+  (* The types minor version 1.1 adds: the kinds of a command that changes the
+     GPU, and the reply that carries them. It restates only what the reply of
+     such a command needs; the rest of 1.0 is included as it is. *)
+  module V1_1 = struct
+    include V1_0
+
+    (* schema_version stays the draft value of 1.0: the text of minor 1.1 sets
+       the value before the draft major is dropped, and no reader tells the two
+       apart meanwhile *)
+
+    module Member = struct
+      include Member
+
+      (* A value that is one of two enumerations, as the type [union] names
+         them. It is one string on the wire: the first enumeration's names are
+         tried first, then the second's, and any other string is Unknown. [split]
+         says which enumeration a known value belongs to, and the two [of_]
+         functions are its inverse. *)
+      let typ_of_open_enum_union ~first ~second ~of_first ~of_second ~split =
+        let of_rpc rpc =
+          Result.bind (Rpcmarshal.unmarshal first rpc) (function
+            | Known v ->
+                Ok (Known (of_first v))
+            | Unknown s ->
+                Rpcmarshal.unmarshal second rpc
+                |> Result.map (function
+                  | Known v ->
+                      Known (of_second v)
+                  | Unknown _ ->
+                      Unknown s
+                  )
+            )
+        in
+        let rpc_of = function
+          | Known v -> (
+            match split v with
+            | Either.Left v ->
+                Rpcmarshal.marshal first (Known v)
+            | Either.Right v ->
+                Rpcmarshal.marshal second (Known v)
+          )
+          | Unknown s ->
+              Rpc.String s
+        in
+        Rpc.Types.Abstract
+          {aname= "open_enum_union"; test_data= []; rpc_of; of_rpc}
+    end
+
+    open Member
+
+    (* The kinds of the commands that change the GPU. The kinds of 1.0 are not
+       among them. *)
+    module Write_kind = struct
+      type known = Expect_mismatch | Vgpu_resident | Ci_destroyed_gi_kept
+      [@@deriving rpcty]
+
+      type t = known open_enum
+
+      let typ_of = typ_of_open_enum typ_of_known
+    end
+
+    (* The reply of a command that changes the GPU *)
+    module Write = struct
+      (* The error's kind is a kind of a write command or a kind of 1.0, which
+         the helper's other commands share. Their names do not overlap. *)
+      module Error_kind = struct
+        type known = Write of Write_kind.known | Common of Kind.known
+
+        type t = known open_enum
+
+        let typ_of =
+          typ_of_open_enum_union ~first:Write_kind.typ_of ~second:Kind.typ_of
+            ~of_first:(fun kind -> Write kind)
+            ~of_second:(fun kind -> Common kind)
+            ~split:(function
+              | Write kind ->
+                  Either.Left kind
+              | Common kind ->
+                  Either.Right kind
+              )
+      end
+
+      (* The helper's own error, as Envelope.error with the kind restated *)
+      type error = {
+          kind: Error_kind.t
+        ; message: string
+        ; library_call: Envelope.nullable_library_call
+        ; symbol: nullable_string
+        ; schema_majors: integer list option
+      }
+      [@@deriving rpcty]
+
+      type nullable_error = error nullable
+
+      let typ_of_nullable_error = typ_of_nullable typ_of_error
+
+      (* What the command did to the instance it was asked to remove. A later
+         minor version adds an outcome as a new case; an older reader reads it
+         as Unknown, and the rest of the reply still reads. *)
+      module Outcome = struct
+        type known = Destroyed | Absent [@@deriving rpcty]
+
+        type t = known open_enum
+
+        let typ_of = typ_of_open_enum typ_of_known
+      end
+
+      (* The instance the command removed, as the probe's gpu_instance names
+         its profile and placement *)
+      type partition = {profile_id: integer; placement: Geometry.placement}
+      [@@deriving rpcty]
+
+      type nullable_partition = partition nullable
+
+      let typ_of_nullable_partition = typ_of_nullable typ_of_partition
+
+      (* The partition is the one read before the destroy, and null when the
+         outcome is that the instance was absent *)
+      type report = {result: Outcome.t; partition: nullable_partition}
+      [@@deriving rpcty]
+
+      (* The report is left out when the command did not get as far as one *)
+      type data = {report: report option} [@@deriving rpcty]
+
+      (* Envelope.Reply's reply, with the same members in the same order, and
+         the error and the data restated: a member added to Envelope.Reply is
+         added here too *)
+      type reply = {
+          schema: string
+        ; schema_version: integer * integer
+        ; page: Envelope.page option
+        ; implementation: Envelope.implementation
+        ; command: string list
+        ; status: Envelope.Status.t
+        ; error: nullable_error
+        ; library: Envelope.nullable_library
+        ; device: Device.nullable
+        ; lock: Lock.nullable
+        ; data: data
+      }
+      [@@deriving rpcty]
+    end
+  end
+
+  include V1_1
 end

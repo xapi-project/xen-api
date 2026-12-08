@@ -79,6 +79,28 @@ let read_card_locked ~lock ~run bdf =
   | Error refusal, None ->
       raise (Gpu_lock.Refused refusal)
 
+(* The helper takes the host GPU lock itself, exclusive, for the one verb that
+   removes the partition. Before that, its version reply says whether it has
+   the verb and the driver is new enough, which reads no card and takes no
+   lock. A lock that cannot be got, or is not engaged, is a refusal: nothing
+   ran *)
+let destroy_instance_locked ~lock ~run bdf ~profile_id ~start =
+  let open Gpu_partition_probe in
+  match check_write_verb (run (version_args @ no_lock_args)) with
+  | Error refusal ->
+      Refused refusal
+  | Ok () -> (
+      let destroy ~lock_args =
+        decode_destroy (run (destroy_args ~bdf ~profile_id ~start @ lock_args))
+      in
+      let card = Gpu_lock.Destroy_instance (Xcp_pci.address_of_string bdf) in
+      match Gpu_lock.delegate lock card ~timeout:lock_timeout destroy with
+      | Ok outcome ->
+          outcome
+      | Error refusal ->
+          Refused (Lock_refused (Gpu_lock.describe refusal))
+    )
+
 let cards_bound_to_nvidia ~__context ~host =
   Xapi_pgpu.nvidia_cards ~__context ~host
   |> List.filter (fun (_, pci) -> pci.API.pCI_driver_name = "nvidia")
@@ -179,20 +201,78 @@ let observe_card ?num_vfs ~read_card card =
   let num_vfs =
     Option.value num_vfs ~default:(fun pci -> Gpu_lock.num_vfs ~err pci)
   in
-  let vfs =
-    match num_vfs bdf with
-    | Ok count ->
-        count
-    | Error msg ->
-        Helpers.internal_error ~log_err:true "%s" msg
+  let ( let* ) = Result.bind in
+  let read_vfs () =
+    num_vfs bdf
+    |> Result.map_error (fun msg ->
+        D.warn "%s: %s" __FUNCTION__ msg ;
+        "the GPU could not be read: " ^ msg
+    )
   in
+  let* vfs = read_vfs () in
   let reply = read_card bdf in
   let probe = reply.Gpu_partition_probe.probe in
   (* The mode that Xapi_pgpu.update_partition_mode stores for this reply *)
   let mode =
     Gpu.Partition_mode.of_observations (Gpu_partition_probe.axes probe)
   in
-  {
-    reply
-  ; state= Gpu.Gpu_partition_order.observe ~vfs ~mode (partitions_of_probe probe)
-  }
+  let* again = read_vfs () in
+  let state =
+    if not (Option.equal Int.equal again vfs) then (
+      let count = Option.fold ~none:"none" ~some:string_of_int in
+      D.warn "%s: GPU %s: the VF count changed from %s to %s while it was read"
+        __FUNCTION__ bdf (count vfs) (count again) ;
+      Error Gpu.Gpu_partition_order.Contradiction
+    ) else
+      Gpu.Gpu_partition_order.observe ~vfs ~mode (partitions_of_probe probe)
+  in
+  Ok {reply; state}
+
+let run_steps (type c d e)
+    ~(exec : (c, d) Gpu.Gpu_partition_order.step -> (unit, e) result)
+    (ordered : (c, d) Gpu.Gpu_partition_order.ordered) =
+  let rec run = function
+    | [] ->
+        Ok ()
+    | step :: rest -> (
+      match exec step with
+      | Ok () ->
+          run rest
+      | Error failure ->
+          Error (step, failure)
+    )
+  in
+  run (ordered :> (c, d) Gpu.Gpu_partition_order.step list)
+
+let order_refusal_reason = function
+  | Gpu.Gpu_partition_order.No_sriov ->
+      "no_sriov"
+  | Gpu.Gpu_partition_order.Mode_unreadable ->
+      "mode_unreadable"
+  | Gpu.Gpu_partition_order.Not_divisible ->
+      "not_divisible"
+  | Gpu.Gpu_partition_order.Mode_pending ->
+      "mode_pending"
+  | Gpu.Gpu_partition_order.Partitions_without_vfs ->
+      "partitions_without_vfs"
+  | Gpu.Gpu_partition_order.Partitions_unreadable ->
+      "partitions_unreadable"
+  | Gpu.Gpu_partition_order.Contradiction ->
+      "contradiction"
+
+let order_refusal_message = function
+  | Gpu.Gpu_partition_order.No_sriov ->
+      "the GPU does not support SR-IOV"
+  | Gpu.Gpu_partition_order.Mode_unreadable ->
+      "the GPU's partition mode could not be read"
+  | Gpu.Gpu_partition_order.Not_divisible ->
+      "the GPU cannot be divided"
+  | Gpu.Gpu_partition_order.Mode_pending ->
+      "the partition mode changes at the GPU's next reset; reset it first"
+  | Gpu.Gpu_partition_order.Partitions_without_vfs ->
+      "the GPU shows partitions while its VFs are disabled"
+  | Gpu.Gpu_partition_order.Partitions_unreadable ->
+      "the GPU's partitions could not be read; try again"
+  | Gpu.Gpu_partition_order.Contradiction ->
+      "two reads of the GPU disagree (for example its VF count changed between \
+       them); try again"

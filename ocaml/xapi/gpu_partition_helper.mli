@@ -40,6 +40,20 @@ val read_card_locked :
     through {!read_cards_at_start} then finds the GPU unreadable, as when the
     helper crashes. *)
 
+val destroy_instance_locked :
+     lock:Gpu_lock.t
+  -> run:(string list -> Gpu_partition_probe.run_result)
+  -> string
+  -> profile_id:int
+  -> start:int
+  -> Gpu_partition_probe.destroy_outcome
+(** Removes the GPU instance of a profile and placement from the GPU at a PCI
+    address. [run] first lists the helper's commands, to find that it has the
+    remove command and a driver that allows it; the command itself then runs
+    with [lock]'s lock arguments: the helper takes the host GPU lock, exclusive,
+    waiting up to 10 s for it. A lock that is not got, or not engaged, is
+    [Refused (Lock_refused _)]: nothing ran. *)
+
 val read_cards_of_host :
      __context:Context.t
   -> host:API.ref_host
@@ -75,12 +89,30 @@ val observe_card :
      ?num_vfs:(string -> (int option, string) result)
   -> read_card:(string -> Gpu_partition_probe.reply)
   -> Xcp_pci.address
-  -> ('c, 'd) observation
+  -> (('c, 'd) observation, string) result
 (** Reads the VF count of the GPU at a PCI address with [num_vfs], by default
-    [Gpu_lock.num_vfs], then [read_card]'s answer for it: two reads, so a VF
-    count that changes between them is not seen. It
-    takes no GPU lock, and must not run while the caller holds the host's GPU
-    lock, which [read_card] may take. Raises an internal error when the VF
-    count cannot be read, as a VF enable does, and lets through what
-    [read_card] raises: a caller that observes several GPUs catches that for
-    each GPU, as [read_cards_at_start] does *)
+    [Gpu_lock.num_vfs], then [read_card]'s answer for it, then the VF count
+    again: a count that differs between the two reads gives a [Contradiction]
+    state, and a warning that names both counts. It takes no GPU lock, and
+    must not run while the caller holds the host's GPU lock, which [read_card]
+    may take. Returns [Error] with the reason when either VF count cannot be
+    read, and lets through what [read_card] raises: a caller that observes
+    several GPUs catches that for each GPU, as [read_cards_at_start] does *)
+
+val run_steps :
+     exec:(('c, 'd) Gpu.Gpu_partition_order.step -> (unit, 'e) result)
+  -> ('c, 'd) Gpu.Gpu_partition_order.ordered
+  -> (unit, ('c, 'd) Gpu.Gpu_partition_order.step * 'e) result
+(** Runs [exec] on each step of the plan's order, and stops at the first one
+    that fails: [Error] with that step and the failure. The steps after it do
+    not run. *)
+
+val order_refusal_reason : Gpu.Gpu_partition_order.refusal -> string
+(** The snake-case name of a refusal of the order, as the reason of
+    [GPU_PARTITION_REQUEST_REFUSED]: [no_sriov], [mode_unreadable],
+    [not_divisible], [mode_pending], [partitions_without_vfs],
+    [partitions_unreadable] or [contradiction] *)
+
+val order_refusal_message : Gpu.Gpu_partition_order.refusal -> string
+(** A sentence that tells an administrator what the refusal of the order
+    means, and what to do when there is something to do *)

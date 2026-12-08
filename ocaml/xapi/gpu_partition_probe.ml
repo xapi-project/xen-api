@@ -296,8 +296,10 @@ let case_of_probe ~gpu_instances ~(error : Wire.Envelope.Core.nullable_error)
     when mig_on && gpu_instances <> [] ->
       Ok (Partitions {mode; gpu_instances})
   | Some {result= Known Probe.Case.None_carved; _}, Some mode
-    when (not mig_on) || profiles = Some (Known Wire.Geometry.Profiles_status.Ok)
-    ->
+    when gpu_instances = []
+         && ((not mig_on)
+            || profiles = Some (Known Wire.Geometry.Profiles_status.Ok)
+            ) ->
       Ok (None_carved {mode})
   | Some {result= Known Probe.Case.Not_applicable; _}, _
     when capable = Some (Value false) ->
@@ -524,3 +526,191 @@ let ask : type a. a question -> reply -> a =
             ~gi_ids:(gpu_instance_ids pages) (creatable_sections pages)
         )
         reply.pages
+
+(* The write verbs are the helper's minor version 1.1 *)
+module Write_wire = Gpumon_interface.Partition_helper.V1_1
+
+type refusal =
+  | No_write_verb
+  | Driver_too_old of string
+  | In_use of string
+  | Expect_mismatch of string
+  | Lock_refused of string
+  | Helper_refused of string
+
+let refusal_reason = function
+  | No_write_verb ->
+      "no_write_verb"
+  | Driver_too_old _ ->
+      "driver_too_old"
+  | In_use _ ->
+      "in_use_on_card"
+  | Expect_mismatch _ ->
+      "expect_mismatch"
+  | Lock_refused _ ->
+      "gpu_lock_refused"
+  | Helper_refused _ ->
+      "helper_refused"
+
+let refusal_message = function
+  | No_write_verb ->
+      "the GPU partition helper does not offer the command that removes a \
+       partition"
+  | Driver_too_old version ->
+      Printf.sprintf
+        "the NVIDIA driver (%s) is older than 595.80, which a partition can be \
+         removed under"
+        version
+  | In_use message
+  | Expect_mismatch message
+  | Lock_refused message
+  | Helper_refused message ->
+      message
+
+type destroy_outcome =
+  | Reported
+  | Refused of refusal
+  | Incomplete of string
+  | Unknown_outcome of string
+
+let version_args = ["--version"; Printf.sprintf "--schema=%d" schema_major]
+
+let destroy_command = "mig --destroy-instance"
+
+(* The lowest driver that the card's partition can be removed under *)
+let driver_floor = [595; 80]
+
+(* A driver version is dotted decimal integers (no 0x, 0b or _ forms); one
+   that is not, or is not reported, is below the floor *)
+let driver_at_least_floor version =
+  let part n acc = Option.bind n (fun n -> Option.map (List.cons n) acc) in
+  let digits_only field =
+    field <> "" && String.for_all (fun c -> c >= '0' && c <= '9') field
+  in
+  let number field =
+    if digits_only field then
+      int_of_string_opt field
+    else
+      None
+  in
+  let parts =
+    List.fold_right part
+      (List.map number (String.split_on_char '.' version))
+      (Some [])
+  in
+  Option.fold ~none:false ~some:(fun p -> p >= driver_floor) parts
+
+let destroy_args ~bdf ~profile_id ~start =
+  [
+    "mig"
+  ; "--id=" ^ bdf
+  ; "--destroy-instance"
+  ; Printf.sprintf "--expect=%d:%d" profile_id start
+  ; Printf.sprintf "--schema=%d" schema_major
+  ]
+
+let parse_json typ_of stdout =
+  match Jsonrpc.of_string (String.trim stdout) with
+  | rpc ->
+      Result.to_option (Rpcmarshal.unmarshal typ_of rpc)
+  | exception (Yojson.Json_error _ | Failure _) ->
+      None
+
+(* The helper lists the command, and the driver is at the floor. Anything the
+   reply does not say counts against the write *)
+let check_write_verb : run_result -> (unit, refusal) result = function
+  | Error (Helper_absent | Helper_not_executable) ->
+      Error No_write_verb
+  | Error (Caller_timeout | Helper_crashed | Decode_failed | Card_busy) ->
+      Error (Helper_refused "the helper did not answer; try again")
+  | Ok {exit= Some 0; stdout} -> (
+    match parse_json Wire.Version.typ_of_reply stdout with
+    | None ->
+        Error No_write_verb
+    | Some {data= {verbs; _}; library; _} ->
+        let listed =
+          List.exists
+            (fun (v : Wire.Version.verb) ->
+              v.command = destroy_command
+              && v.status = Known Wire.Version.Verb_status.Supported
+            )
+            verbs
+        in
+        let driver =
+          match library with
+          | Value {driver_version; _} ->
+              driver_version
+          | Null ->
+              ""
+        in
+        if not listed then
+          Error No_write_verb
+        else if driver_at_least_floor driver then
+          Ok ()
+        else
+          Error (Driver_too_old driver)
+  )
+  | Ok {exit= Some _ | None; _} ->
+      Error No_write_verb
+
+(* What a run of the destroy command did. The lock's own refusals are given
+   back, for the caller to say with the lock's words *)
+let decode_destroy :
+    run_result -> (destroy_outcome, [`Lock_timeout | `Lock_unsafe]) result =
+  function
+  | Error (Helper_absent | Helper_not_executable) ->
+      Ok (Refused No_write_verb)
+  | Error (Caller_timeout | Helper_crashed | Decode_failed | Card_busy) ->
+      Ok (Unknown_outcome "the helper did not answer in time")
+  | Ok {exit; stdout} -> (
+      let reply = parse_json Write_wire.Write.typ_of_reply stdout in
+      let message =
+        match reply with
+        | Some {error= Value {message; _}; _} ->
+            message
+        | Some {error= Null; _} | None ->
+            "the helper gave no reason"
+      in
+      let kind =
+        match reply with
+        | Some {error= Value {kind; _}; _} ->
+            Some kind
+        | Some {error= Null; _} | None ->
+            None
+      in
+      match (exit, reply) with
+      | ( Some 0
+        , Some {data= {report= Some {result= Known (Destroyed | Absent); _}}; _}
+        ) ->
+          Ok Reported
+      | Some 0, _ ->
+          Ok (Unknown_outcome "the helper's report was not understood")
+      | Some (2 | 75 | 77), _ -> (
+        match kind with
+        | Some (Known (Write Expect_mismatch)) ->
+            Ok (Refused (Expect_mismatch message))
+        | Some (Known (Common Lock_timeout)) ->
+            Error `Lock_timeout
+        | Some (Known (Common Lock_unsafe)) ->
+            Error `Lock_unsafe
+        | Some (Known (Common (Gate_key_not_on | Withdrawn))) ->
+            Ok (Refused No_write_verb)
+        | Some (Known (Common No_permission)) ->
+            Ok (Refused (Helper_refused message))
+        | Some (Known (Write (Vgpu_resident | Ci_destroyed_gi_kept)))
+        | Some (Known (Common In_use)) ->
+            Ok (Refused (In_use message))
+        | Some (Known (Common _)) | Some (Unknown _) | None ->
+            Ok (Refused (Helper_refused message))
+      )
+      (* These exits are given only before the card is touched: a usage
+         error, a library that is not there, a card or library that refuses
+         the destroy call itself. A failure after the first destroy is given
+         as the partly done exit, so these are a refusal *)
+      | Some (1 | 64 | 69), _ ->
+          Ok (Refused (Helper_refused message))
+      | Some 3, _ ->
+          Ok (Incomplete message)
+      | Some _, _ | None, _ ->
+          Ok (Unknown_outcome message)
+    )

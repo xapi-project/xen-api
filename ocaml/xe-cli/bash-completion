@@ -222,6 +222,7 @@ _xe()
                     host-cpu-*|\
                     host-crashdump-*|\
                     gpu-group-*|\
+                    gpu-partition-*|\
                     vgpu-type-*|\
                     pvs-server-*|\
                     pvs-proxy-*|\
