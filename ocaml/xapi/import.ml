@@ -2174,8 +2174,56 @@ let check_references ~__context (table : table) =
   in
   List.iter go table
 
+(** A full import creates every VDI of the export, except those from an ISO SR,
+    in [sr]. Refuse an export holding a VDI larger than
+    [Constants.max_vhd_size] before anything is created, unless the SM of [sr]
+    supports large VDIs. Otherwise the import fails part-way through with an
+    error from SM which names neither the VDI nor the SR. The limit comes from
+    the VHD format, so a VDI requested as raw is not checked. *)
+let assert_vdis_fit_in_sr ~__context ~sr (xs : obj list) =
+  let sr_type = Db.SR.get_type ~__context ~self:sr in
+  let features =
+    Xapi_sr_operations.features_of_sr_internal ~__context ~_type:sr_type
+  in
+  if not Smint.Feature.(has_capability Large_vdi features) then
+    List.iter
+      (fun x ->
+        if x.cls = Datamodel_common._vdi then
+          let vdi = API.vDI_t_of_rpc x.snapshot in
+          let size = vdi.API.vDI_virtual_size in
+          (* The same sm_config entry as [Xha_statefile.statefile_sm_config],
+             which asks SM for a raw VDI *)
+          let raw = List.mem ("type", "raw") vdi.API.vDI_sm_config in
+          if size > Constants.max_vhd_size && not raw then
+            let original_sr =
+              API.sR_t_of_rpc (find_in_export (Ref.string_of vdi.API.vDI_SR) xs)
+            in
+            if original_sr.API.sR_content_type <> "iso" then (
+              error
+                "%s: VDI %s has virtual_size %Ld, above the maximum %Ld, but \
+                 SR %s of type %s does not support large VDIs"
+                __FUNCTION__ vdi.API.vDI_uuid size Constants.max_vhd_size
+                (Db.SR.get_uuid ~__context ~self:sr)
+                sr_type ;
+              raise
+                Api_errors.(
+                  Server_error
+                    ( vdi_too_large
+                    , [vdi.API.vDI_uuid; Int64.to_string Constants.max_vhd_size]
+                    )
+                )
+            )
+      )
+      xs
+
 (** Take a list of objects, lookup the handlers by class name and 'handle' them *)
 let handle_all __context config rpc session_id (xs : obj list) =
+  ( match config.import_type with
+  | Full_import sr ->
+      assert_vdis_fit_in_sr ~__context ~sr xs
+  | Metadata_import _ ->
+      ()
+  ) ;
   let state = initial_state xs in
   try
     let one_type (cls, handler) =
