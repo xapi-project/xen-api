@@ -244,7 +244,8 @@ val destroy :
     row. [read] observes the GPU, and runs inside [hold], with the witness that
     [hold] gives; an [Error] says why it could not. [write] removes the GPU
     instance of a profile id that starts at a placement, and runs inside [hold]
-    too.
+    too. Every read that answers stores the GPU's supported and remaining
+    partition profiles, also when the call is then refused.
     Raises [NOT_SUPPORTED_DURING_UPGRADE]
     while the pool is being updated or upgraded. If the GPU is gone from the
     database, the row is deleted and nothing is read. Otherwise, while the
@@ -259,9 +260,9 @@ val destroy :
       is divided, or holds its partitions without VFs), and the write scope is
       [Whole_card] and [card_occupied] says a VM runs on the GPU:
       [GPU_PARTITION_REQUEST_REFUSED] with the reason [vgpu_resident]; the row
-      stays, and nothing is written. This is checked under the host's GPU
-      partitioning lock, which a VM start does not take: a VM that starts
-      during the write is not refused;
+      stays, and nothing is written to the GPU. This is checked under the
+      host's GPU partitioning lock, which a VM start does not take: a VM that
+      starts during the write is not refused;
     - it shows the partition, and the observation allows removing it, and
       the write scope is [Targeted] or no VM runs on the GPU: [write] runs. If
       it reports the partition removed or already gone, the row is deleted,

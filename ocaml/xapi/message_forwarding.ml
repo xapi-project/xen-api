@@ -6489,8 +6489,9 @@ functor
          writes nothing and does not reach the host. The host checks the intent
          and the profile again against its own read: these are advisory, as
          those of the per-card setter are. The room left for a profile is not
-         checked here: the stored room is stale after a destroy or a change
-         made by hand, and the host checks room on its own read *)
+         checked here: the stored room is only as fresh as the GPU's last
+         read, and a change made by hand does not update it; the host checks
+         room on its own read *)
       let create ~__context ~pGPU ~profile ~placement_start =
         info
           "GPU_partition.create: pgpu = '%s'; profile = '%s'; placement_start \

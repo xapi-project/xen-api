@@ -401,7 +401,17 @@ let removal_in_scope ~__context ~card ~card_occupied instance state =
 let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
     ~card_occupied =
   let row = (self, Db.GPU_partition.get_record_internal ~__context ~self) in
-  let seen () = seen_of row (read ~held ~__context ~card) in
+  (* every good read stores the card's profile sets, so that after the removal
+     the remaining ones are those of the card as it is now *)
+  let seen () =
+    let observed = read ~held ~__context ~card in
+    Result.iter
+      (fun {Gpu_partition_helper.reply; _} ->
+        Gpu_partition_helper.record_profile_sets ~__context ~self:card reply
+      )
+      observed ;
+    seen_of row observed
+  in
   let unavailable reason message =
     refuse Api_errors.gpu_partition_helper_unavailable
       [Ref.string_of host; reason; message]

@@ -127,6 +127,31 @@ let with_geometry profiles_status gpu_instances =
       {d with Probe.geometry= Some (geometry profiles_status gpu_instances)}
   )
 
+let profile ?(remaining = 1) ~id name starts size : Wire.Geometry.profile =
+  {
+    profile_id= id
+  ; name
+  ; name_status= None
+  ; instance_count= 7
+  ; remaining= Value remaining
+  ; placements= List.map (fun start -> {Wire.Geometry.start; size}) starts
+  ; signature= Null
+  }
+
+(* The reply with the catalogue [profiles] *)
+let with_profiles profiles =
+  with_data (fun d ->
+      {
+        d with
+        Probe.geometry=
+          Option.map
+            (fun (g : Wire.Geometry.t) ->
+              {g with Wire.Geometry.profiles= Value profiles}
+            )
+            d.Probe.geometry
+      }
+  )
+
 let with_probe ?(reason = Wire.Member.Null) result =
   with_data (fun d -> {d with Probe.probe= Some {result; reason}})
 

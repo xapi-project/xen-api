@@ -804,6 +804,73 @@ let test_destroy_on_card () =
     !calls ;
   Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
 
+(* The card as it reads after the destroy: MIG on, none carved, and a catalogue
+   in which "2g" has room left *)
+let none_carved_with_room () =
+  observe
+    [
+      Test_gpu_partition_helper.(
+        with_profiles [profile ~id:47 "2g" [0; 2; 4] 2] mig_on_none_carved
+      )
+    ]
+
+(* Planted fault: [destroy] drops the reads' profile sets, as [seen_of] alone
+   does. The stored remaining profiles then stay as they were before the
+   destroy, and understate the card until the next scan *)
+let test_destroy_stores_the_remaining_profiles_that_the_read_after_it_shows () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.PGPU.set_remaining_partition_profiles ~__context ~self:card.pgpu
+    ~value:["stale"] ;
+  destroy ~__context ~self:row
+    ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved_with_room ())])
+    ~write:(writes Reported (ref []))
+    ~hold:holds ;
+  Alcotest.(check (list string))
+    "the remaining profiles are those of the card after the destroy" ["2g"]
+    (Db.PGPU.get_remaining_partition_profiles ~__context ~self:card.pgpu)
+
+(* Planted fault: only the read after the removal stores the profile sets, so
+   a destroy that is refused after its first read leaves the stored ones as
+   they were *)
+let test_a_refused_destroy_stores_the_profile_sets_its_read_shows () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.PGPU.set_remaining_partition_profiles ~__context ~self:card.pgpu
+    ~value:["stale"] ;
+  let shows_the_row_and_one_profile () =
+    observe
+      [
+        Test_gpu_partition_helper.(
+          with_profiles
+            [profile ~id:19 "1g" [0] 1]
+            (partitions_reply [instance ~profile_name:"2g" ~start:0 ~size:2])
+        )
+      ]
+  in
+  Alcotest.check_raises "the destroy is incomplete"
+    Api_errors.(
+      Server_error
+        ( gpu_partition_operation_incomplete
+        , [
+            Ref.string_of card.pgpu
+          ; "ci_destroyed_gi_kept"
+          ; "its GPU instance stayed; call destroy again"
+          ]
+        )
+    )
+    (fun () ->
+      destroy ~__context ~self:row
+        ~read:(reads_in_turn [Ok (shows_the_row_and_one_profile ())])
+        ~write:(writes (Incomplete "its GPU instance stayed") (ref []))
+        ~hold:holds
+    ) ;
+  Alcotest.(check (list string))
+    "the remaining profiles are those the refused destroy's read showed" ["1g"]
+    (Db.PGPU.get_remaining_partition_profiles ~__context ~self:card.pgpu)
+
 let test_destroy_marks_before_card_step () =
   let __context = Test_common.make_test_database () in
   let card = make_card ~__context () in
@@ -1840,6 +1907,14 @@ let test =
   ; ( "on_card_partition_is_destroyed_then_row_deleted"
     , `Quick
     , test_destroy_on_card
+    )
+  ; ( "a_destroy_stores_the_remaining_profiles_that_the_read_after_it_shows"
+    , `Quick
+    , test_destroy_stores_the_remaining_profiles_that_the_read_after_it_shows
+    )
+  ; ( "a_refused_destroy_stores_the_profile_sets_its_read_shows"
+    , `Quick
+    , test_a_refused_destroy_stores_the_profile_sets_its_read_shows
     )
   ; ( "row_is_destroying_before_the_card_step"
     , `Quick
