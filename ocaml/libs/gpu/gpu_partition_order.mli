@@ -44,6 +44,9 @@ type divided = [`Divided]
 type ('c, 'd) step =
   | Vf_enable
   | Divide of 'c  (** divides the GPU if it is not, then creates *)
+  | Restore of 'c
+      (** makes the kept partitions again on a GPU that is divided already, so
+          its mode is on: there is no mode step *)
   | Destroy of 'd  (** the GPU stays divided *)
   | Undivide of 'd  (** destroys, then undivides the GPU *)
 
@@ -113,6 +116,15 @@ val divide :
   -> ('c, 'd, vfs_enabled * [< undivided | divided]) plan
   -> ('c, 'd, vfs_enabled * divided) plan
 (** Only with the VFs enabled, since enabling them destroys partitions *)
+
+val restore :
+     'c
+  -> ('c, 'd, vfs_enabled * divided) plan
+  -> ('c, 'd, vfs_enabled * divided) plan
+(** Creates on a GPU that is divided already; needs the VFs, as enabling them
+    later would destroy what it made. It differs from [divide] only by the step
+    it builds, [Restore] rather than [Divide]: a runner that reads the step
+    can tell a GPU that needs no mode step from one that may need it *)
 
 val destroy :
      'd

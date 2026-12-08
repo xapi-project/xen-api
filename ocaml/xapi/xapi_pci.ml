@@ -126,7 +126,7 @@ let get_idle_vf_nums ~__context ~self =
   in
   List.filter not_attached vfs |> List.length |> Int64.of_int
 
-let update_pcis ~__context =
+let update_pcis_unlocked ~read_pcis ~__context =
   let host = Helpers.get_localhost ~__context in
   let existing =
     List.filter_map
@@ -230,7 +230,7 @@ let update_pcis ~__context =
         in
         update_or_create ((obj, pci) :: cur) remaining_pcis
   in
-  let host_pcis = Xapi_pci_helpers.get_host_pcis () in
+  let host_pcis = read_pcis () in
   let class_pcis =
     List.filter
       (fun pci ->
@@ -286,6 +286,21 @@ let update_pcis ~__context =
   let obsolete = Listext.List.set_difference existing current in
   List.iter (fun (self, _) -> Db.PCI.destroy ~__context ~self) obsolete ;
   update_pf_vf_relations ~__context pfs vfs
+
+(* One update of this host's PCI rows at a time: an update reads the rows and
+   then creates the missing ones, so two at once would create a row twice.
+   A leaf: nothing under it takes another lock but the database's, so it is
+   taken after every other mutex that a caller holds, and never before one.
+   [read_pcis] reads the devices; it is called after the rows are read *)
+let update_pcis_m = Mutex.create ()
+
+let update_pcis_using ~read_pcis ~__context =
+  Xapi_stdext_threads.Threadext.Mutex.execute update_pcis_m (fun () ->
+      update_pcis_unlocked ~read_pcis ~__context
+  )
+
+let update_pcis ~__context =
+  update_pcis_using ~read_pcis:Xapi_pci_helpers.get_host_pcis ~__context
 
 let with_vga_arbiter ~readonly f =
   Unixext.with_file "/dev/vga_arbiter"

@@ -562,6 +562,11 @@ val apply_guest_agent_config : __context:Context.t -> host:API.ref_host -> unit
 (* See Xapi_pgpu.mxgpu_vf_setup *)
 val mxgpu_vf_setup : __context:Context.t -> host:API.ref_host -> unit
 
+val with_busy_vf_setup_answer :
+  __context:Context.t -> pf:API.ref_PCI -> (unit -> 'a) -> 'a
+(** [f ()], with the host GPU lock's busy refusal of a card's VF set-up
+    answered as OTHER_OPERATION_IN_PROGRESS on the card's GPU *)
+
 (* See Xapi_host.nvidia_vf_setup *)
 val nvidia_vf_setup :
      __context:Context.t
@@ -759,6 +764,25 @@ val with_gpu_partitioning_hold : (held -> unit) -> [`Ran | `Busy]
     evaluation keeps the lock for longer than 30 s (a provisional value), [f]
     does not run and the answer is [`Busy]. *)
 
+val reapply_partition_mode_intent :
+  __context:Context.t -> host:API.ref_host -> pgpu:API.ref_PGPU -> unit
+(** Runs again the request that is stored on one of the host's GPUs, as a new
+    request would, but stores nothing and reads no fence: it adds one to the
+    GPU's count of requests, and carries the stored request out. Raises
+    OTHER_OPERATION_IN_PROGRESS for the GPU if an evaluation keeps the lock for
+    more than the bound of {!with_gpu_partitioning_hold}, and the error of the
+    run when it fails. A GPU that the host does not bind to the nvidia driver
+    runs nothing. *)
+
+val reapply_partition_mode_intent_within :
+     hold:((held -> unit) -> [`Ran | `Busy])
+  -> __context:Context.t
+  -> host:API.ref_host
+  -> pgpu:API.ref_PGPU
+  -> unit
+(** {!reapply_partition_mode_intent} with the hold given: [hold] stands in for
+    {!with_gpu_partitioning_hold} *)
+
 val scan_cards :
      __context:Context.t
   -> host:API.ref_host
@@ -817,6 +841,19 @@ val set_mig_mode_on_gpu :
     [Mode_refused (Lock_refused _)], and nothing ran. Needs [held], so it runs
     inside {!with_gpu_partitioning_hold}. *)
 
+val create_instances_on_gpu :
+     held:held
+  -> __context:Context.t
+  -> lock:Gpu_lock.t
+  -> card:API.ref_PGPU
+  -> instances:(int * int) list
+  -> Gpu_partition_probe.create_outcome
+(** Makes the GPU instances of [instances], each a pair of profile id and
+    placement start, on the one GPU [card], behind the same gate as
+    {!destroy_instance_on_gpu}; otherwise [Create_refused (Lock_refused _)],
+    and nothing ran. Needs [held], so it runs inside
+    {!with_gpu_partitioning_hold}. *)
+
 (* Below exposed only for ease of testing *)
 
 val scan_answer : __context:Context.t -> gpu_partitioning_outcome -> unit
@@ -828,12 +865,42 @@ val gpu_partitioning_m : Mutex.t
 val gpu_partitioning_started : bool Atomic.t
 (** Set by {!write_gpu_partitioning_at_start}; tests set it themselves *)
 
+val gpu_drain_attempt_cap : int
+(** How many evaluations in a row may find a GPU not drained, or may fail a
+    card's owed request in a way that asks for a retry, before the GPU or card
+    is held with an error log *)
+
 val sync_gpu_partitioning_on :
-     lock:Gpu_lock.t
+     ?read:
+       (   __context:Context.t
+        -> host:API.ref_host
+        -> read_card:(string -> Gpu_partition_probe.reply)
+        -> API.ref_PGPU list
+       )
+  -> ?converge:(held:held -> pgpu:API.ref_PGPU -> Xapi_gpu_converge.answer)
+  -> ?turn_off:(held:held -> pgpu:API.ref_PGPU -> Xapi_gpu_converge.answer)
+  -> lock:Gpu_lock.t
   -> retry:(unit -> unit)
   -> __context:Context.t
+  -> unit
   -> gpu_partitioning_outcome
-(** One evaluation on the given GPU lock, which tests make their own *)
+(** One evaluation on the given GPU lock, which tests make their own. [read]
+    reads the GPUs, by default as {!Gpu_partition_helper.read_cards_at_start}
+    does, and answers the GPUs it left unread. When every GPU was read, the
+    evaluation runs [converge] (or [turn_off], for a request that is disabled)
+    on each card whose request is owed, as the host does with its own
+    converges. Each pass that asks for a retry, or whose converge raises, is
+    counted on the card. A card whose request did so [gpu_drain_attempt_cap]
+    evaluations in a row is held: the evaluation no longer converges it and
+    asks for no retry for it *)
+
+val converge_cards :
+     __context:Context.t
+  -> cards:(API.ref_PGPU * API.pCI_t) list
+  -> run:(API.ref_PGPU -> unit)
+  -> (exn * Printexc.raw_backtrace) option
+(** Runs [run] on every card, whatever one of them raises (except what cannot
+    be survived), and answers the first failure with its backtrace *)
 
 val set_gpu_partitioning_forced :
      __context:Context.t

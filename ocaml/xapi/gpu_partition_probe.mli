@@ -118,6 +118,11 @@ type refusal =
   | Helper_refused of string
       (** the helper refused before it touched the card: it may not act, or
           the card or library refused the call *)
+  | Row_without_profile_id of string
+      (** a kept partition cannot be made again, as its row stores no profile
+          id; the message names the row. Nothing ran *)
+  | No_vfs_on_card of string
+      (** the helper found no virtual functions enabled on the card *)
 
 val refusal_reason : refusal -> string
 (** The reason as the error [GPU_PARTITION_REQUEST_REFUSED] names it *)
@@ -132,6 +137,17 @@ type destroy_outcome =
       (** it removed the partition's compute instance and kept the GPU
           instance; the message says so *)
   | Unknown_outcome of string
+      (** it may or may not have changed the card: no answer, or one that is
+          not understood *)
+
+(** What a run of the create command did *)
+type create_outcome =
+  | Create_done  (** the helper reports the instances created *)
+  | Create_refused of refusal  (** it changed nothing *)
+  | Create_partly of string
+      (** a create failed and the rollback did not finish: instances that this
+          call made remain on the card; the message says so *)
+  | Create_unknown of string
       (** it may or may not have changed the card: no answer, or one that is
           not understood *)
 
@@ -157,6 +173,15 @@ val version_args : string list
 val destroy_args : bdf:string -> profile_id:int -> start:int -> string list
 (** The helper's arguments to remove the GPU instance of a profile that starts
     at a placement; the lock arguments follow *)
+
+val create_command : string
+(** The name under which the helper lists the command that creates GPU
+    instances *)
+
+val create_args : bdf:string -> instances:(int * int) list -> string list
+(** The helper's arguments to create, on the GPU at [bdf], the GPU instance of
+    each [(profile id, placement start)] pair, in that order; the lock
+    arguments follow *)
 
 val check_write_verb : run_result -> (unit, refusal) result
 (** From a run of [version_args]: the helper lists the remove command as
@@ -199,3 +224,15 @@ val decode_destroy :
   run_result -> (destroy_outcome, [`Lock_timeout | `Lock_unsafe]) result
 (** The outcome of a run of the remove command. The error is the host GPU
     lock's own refusal, which the caller words *)
+
+val decode_create :
+  run_result -> (create_outcome, [`Lock_timeout | `Lock_unsafe]) result
+(** The outcome of a run of the create command, with the exits of
+    {!decode_destroy}: a refusal before the card is touched is
+    [Create_refused], and so is a refusal by the card, after which the helper
+    has destroyed again what the call made; exit 3, a rollback that did not
+    finish, is [Create_partly], and so is a create or rollback that failed,
+    at any exit code, when it may have changed the card. The error side is
+    the case where the host GPU lock was not got, by a timeout
+    ([`Lock_timeout]) or as unsafe ([`Lock_unsafe]), so the command did not
+    run; the caller words it *)

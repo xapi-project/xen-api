@@ -22,7 +22,12 @@ type undivided = [`Undivided]
 
 type divided = [`Divided]
 
-type ('c, 'd) step = Vf_enable | Divide of 'c | Destroy of 'd | Undivide of 'd
+type ('c, 'd) step =
+  | Vf_enable
+  | Divide of 'c
+  | Restore of 'c
+  | Destroy of 'd
+  | Undivide of 'd
 
 (* Newest first, so that each builder adds one step *)
 type ('c, 'd, 'state) plan = ('c, 'd) step list
@@ -120,6 +125,8 @@ let observe ~vfs ~(mode : Partition_mode.mode option) found =
   )
 
 let vf_enable before = Vf_enable :: before
+
+let restore c before = Restore c :: before
 
 let divide c before = Divide c :: before
 

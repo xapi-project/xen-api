@@ -7510,7 +7510,26 @@ module PGPU = struct
 
   let set_GPU_group =
     call ~name:"set_GPU_group"
-      ~lifecycle:[(Published, rel_vgpu_tech_preview, "")]
+      ~lifecycle:
+        [
+          (Published, rel_vgpu_tech_preview, "")
+        ; ( Changed
+          , "26.24.0-next"
+          , "Also asks the host to run the GPU's partitioning request, so that \
+             a GPU moved into a group is divided at once. An error from that \
+             run leaves the GPU in its new group: repeat the call to run it \
+             again"
+          )
+        ]
+      ~errs:
+        [
+          Api_errors.pgpu_in_use_by_vm
+        ; Api_errors.pgpu_not_compatible_with_gpu_group
+        ; Api_errors.gpu_partition_helper_unavailable
+        ; Api_errors.gpu_partition_request_refused
+        ; Api_errors.gpu_partition_operation_incomplete
+        ; Api_errors.other_operation_in_progress
+        ]
       ~versioned_params:
         [
           {

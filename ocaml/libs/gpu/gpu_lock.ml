@@ -33,6 +33,7 @@ let label_of_key = function Pending -> 0 | On -> 1 | Off -> 2
 type helper =
   | Read of Xcp_pci.address
   | Destroy_instance of Xcp_pci.address
+  | Create_instances of Xcp_pci.address
   | Set_mig_mode of Xcp_pci.address
 
 type reason =
@@ -102,6 +103,8 @@ let helper_text = function
       "read " ^ Xcp_pci.string_of_address card
   | Destroy_instance card ->
       "destroy a GPU instance of " ^ Xcp_pci.string_of_address card
+  | Create_instances card ->
+      "create GPU instances of " ^ Xcp_pci.string_of_address card
   | Set_mig_mode card ->
       "set the MIG mode of " ^ Xcp_pci.string_of_address card
 

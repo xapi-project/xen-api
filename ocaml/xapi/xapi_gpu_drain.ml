@@ -44,7 +44,11 @@ let refusal_verdict refusal =
   match refusal with
   | Probe.In_use _ | Probe.Lock_refused _ | Probe.Expect_mismatch _ ->
       Transient (Probe.refusal_message refusal)
-  | Probe.No_write_verb | Probe.Driver_too_old _ | Probe.Helper_refused _ ->
+  | Probe.No_write_verb
+  | Probe.Driver_too_old _
+  | Probe.Helper_refused _
+  | Probe.Row_without_profile_id _
+  | Probe.No_vfs_on_card _ ->
       Declined refusal
 
 let verdict_of_stopped = function
@@ -99,7 +103,7 @@ let exec ~destroy ~mode_off = function
           (Ok ()) instances
       in
       mode_step mode_off ()
-  | Order.Vf_enable | Order.Divide _ | Order.Destroy _ ->
+  | Order.Vf_enable | Order.Divide _ | Order.Restore _ | Order.Destroy _ ->
       raise
         (Api_errors.Server_error
            ( Api_errors.internal_error
@@ -282,7 +286,7 @@ let leave_wait verdict outcome =
   | _, (Done | Held _) ->
       None
 
-let card_occupied ~__context ~card =
+let occupied_by ~holds ~__context ~card =
   let open Xapi_database.Db_filter_types in
   let on_card =
     Db.PGPU.get_resident_VGPUs ~__context ~self:card
@@ -297,6 +301,7 @@ let card_occupied ~__context ~card =
   | [] ->
       Db.GPU_partition.get_refs_where ~__context
         ~expr:(Eq (Field "PGPU", Literal (Ref.string_of card)))
+      |> List.filter holds
       |> List.exists (fun self ->
           match Xapi_gpu_partition.occupants ~__context ~self with
           | _ :: _ ->
@@ -304,6 +309,21 @@ let card_occupied ~__context ~card =
           | [] ->
               false
       )
+
+let card_occupied = occupied_by ~holds:(Fun.const true)
+
+(* A VM bound to a row that the last read did not show does not hold the card:
+   there is no partition for it to use. The drain keeps [card_occupied], which
+   counts every row, as it must wait for each VM before it removes anything *)
+let card_occupied_by_shown_rows ~__context ~card =
+  let shown self =
+    match Db.GPU_partition.get_state ~__context ~self with
+    | `pending ->
+        false
+    | `present | `destroying ->
+        true
+  in
+  occupied_by ~holds:shown ~__context ~card
 
 (* Unlike a read of the whole host, this also writes the mode after a read that
    waited for the GPU lock in vain, as unknown: the drain's own run changed

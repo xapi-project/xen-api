@@ -44,14 +44,23 @@ end
 
 type owed =
   | Occupied
-  | Vfs_not_up
   | Gate_closed of Gate.closed
   | Reset_needed of string
   | Reset_needed_off of string
       (** the mode turns off at the GPU's next reset; the drain's read has
           recorded that, so nothing is written for it *)
   | Driver_too_old of string
-      (** the host's driver is below the floor, and the card is as it was *)
+      (** the host's driver is below the floor, and the card is as it was,
+          except for a VF or mode step that ran first *)
+
+(** Why the VFs were not enabled *)
+type vf_failure =
+  | Vf_busy
+      (** the card's VF set-up mutex, or the host's GPU lock, was not taken
+          within its bound: nothing ran *)
+  | Vf_misconfigured of string
+      (** the card does not report how many VFs it has: nothing ran *)
+  | Vf_failed of string  (** the enabling failed or ran out of time *)
 
 type failure =
   | Not_read of string
@@ -59,25 +68,56 @@ type failure =
   | Step_declined of Gpu_partition_probe.refusal
   | Incomplete of {message: string; read: bool}
       (** the GPU could not be read after the step when [read] is false *)
+  | Step_unsure of string
+      (** the step's outcome is not known and the GPU, read again, has its MIG
+          mode on and misses no kept partition *)
   | Drain_unsettled of string
       (** the drain did not finish; the next scan or call that names the GPU runs
           it again *)
   | Drain_stuck of string  (** the drain stopped, and a person must act *)
   | Drain_partly of string
       (** a destroy did only part of its work; asking again retries it *)
+  | Rows_not_restored of string
+      (** the mode is on and kept rows are still not on the card; the string
+          names them by uuid *)
+  | Vfs_not_enabled of vf_failure
 
 type answer = Done | Owed of owed | Failed of failure
 
 val converge_card :
      gate:(unit -> (Gate.t, Gate.closed) result)
   -> occupied:(unit -> bool)
+  -> restore:(Gpu_partition_probe.t -> Xapi_gpu_partition_reconcile.kept list)
   -> observe:
-       (unit -> ((unit, unit) Gpu_partition_helper.observation, string) result)
+       (   unit
+        -> ( ( Xapi_gpu_partition_reconcile.kept list
+             , unit
+             )
+             Gpu_partition_helper.observation
+           , string
+           )
+           result
+       )
+  -> create_offered:(unit -> (unit, Gpu_partition_probe.refusal) result)
   -> mode_on:(unit -> Gpu_partition_probe.mode_outcome)
+  -> create_instances:((int * int) list -> Gpu_partition_probe.create_outcome)
+  -> vf_enable:(unit -> (unit, vf_failure) result)
   -> record:(Gpu_partition_probe.reply -> unit)
   -> answer
-(** A GPU that is divided already needs nothing. A mode that is set to turn on
-    at the next reset is owed, as is a card whose host driver is too old *)
+(** A GPU that is divided already needs nothing, unless [restore] finds kept
+    rows missing in its read: [restore] runs after [record], and the kept
+    partitions are made again at their stored placements, with
+    [create_instances] taking the pairs of profile id and placement start. A
+    GPU whose VFs are down has them enabled by [vf_enable] only when it shows
+    no partitions, and is read again before it is divided; once. A kept row
+    that stores no profile id refuses the step before any partition is made,
+    though the VFs may be enabled first; [create_offered] refuses before the
+    card is touched when it refuses, and runs before the mode is turned on and
+    only when there is a row to make. A refusal of the create
+    step, after the mode is on, is answered after a read that records the
+    card's mode; a create that finds no VFs on the card fails as the VF step
+    does. A mode that is set to turn on at the next reset is owed, as is a card
+    whose host driver is too old *)
 
 val turn_off_card :
      gate:(unit -> (Gate.t, Gate.closed) result)
@@ -88,8 +128,19 @@ val turn_off_card :
 
 val describe_owed : owed -> string
 
+val describe_failure : failure -> string
+(** The failure in words, for a log line *)
+
+val asks_retry : answer -> bool
+(** Whether {!record_answer} asks for a retry, which is the host's
+    GPU-partitioning evaluation a minute later: a failure to change or to read
+    the GPU, a drain that did not settle, kept partitions that are not yet back
+    on the card, or VFs that failed to enable (not a busy card or a card that
+    does not report its VF count) *)
+
 val raise_failure : card:API.ref_PGPU -> host:API.ref_host -> failure -> 'a
-(** The error that the setter's call answers *)
+(** The error that the setter's call answers. A VF set-up that was not taken in
+    time answers OTHER_OPERATION_IN_PROGRESS *)
 
 val record_answer :
      __context:Context.t
@@ -101,6 +152,6 @@ val record_answer :
     [partition_requested] when done; a mode that waits for a reset is
     [enable_on_reboot]; a failed step that left the outcome unknown keeps the
     GPU's mode [possibly_enabled]. Other answers write nothing. A step whose
-    outcome is unknown or that left the mode off, or a GPU that could not be
-    read, also calls [retry], which the caller uses to have the GPUs read
-    again; no other answer does *)
+    outcome is unknown or that left the mode off, a failed VF enabling, or a GPU
+    that could not be read, also calls [retry], which the caller uses to have
+    the GPUs read again; no other answer does *)

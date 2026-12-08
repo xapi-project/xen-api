@@ -1371,6 +1371,9 @@ let test_exec_vf_enable =
 let test_exec_divide =
   raises_internal_error_for_a_step_destroy_does_not_build (Order.Divide ())
 
+let test_exec_restore =
+  raises_internal_error_for_a_step_destroy_does_not_build (Order.Restore ())
+
 let test_exec_undivide =
   raises_internal_error_for_a_step_destroy_does_not_build
     (Order.Undivide (instance ~profile_name:"2g" ~start:0 ~size:2))
@@ -1870,6 +1873,7 @@ let test =
     )
   ; ("vf_enable_is_not_built_by_destroy", `Quick, test_exec_vf_enable)
   ; ("divide_is_not_built_by_destroy", `Quick, test_exec_divide)
+  ; ("restore_is_not_built_by_destroy", `Quick, test_exec_restore)
   ; ("undivide_is_not_built_by_destroy", `Quick, test_exec_undivide)
   ; ("contradiction_is_refused_and_kept", `Quick, test_destroy_contradiction)
   ; ( "unreadable_partitions_are_refused_and_kept"
