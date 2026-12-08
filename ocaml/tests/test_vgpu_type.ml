@@ -30,7 +30,7 @@ module NvidiaTest = struct
           "None"
     in
     Printf.sprintf
-      "%04x %s %04x %04x %Ld %Ld %Ld %Ldx%Ld slices=%s max_vgpus=%s"
+      "%04x %s %04x %04x %Ld %Ld %Ld %Ldx%Ld name=%S slices=%s max_vgpus=%s"
       conf.identifier.pdev_id
       ( match conf.identifier.psubdev_id with
       | Some id ->
@@ -39,7 +39,7 @@ module NvidiaTest = struct
           "None"
       )
       conf.identifier.vdev_id conf.identifier.vsubdev_id conf.framebufferlength
-      conf.num_heads conf.max_instance conf.max_x conf.max_y
+      conf.num_heads conf.max_instance conf.max_x conf.max_y conf.type_name
       (opt conf.partition_slices)
       (opt conf.partition_max_vgpus)
 
@@ -65,6 +65,7 @@ module NvidiaTest = struct
       ; max_y= 4320L
       ; file_path= "test_data/nvidia-whitelist.xml"
       ; type_id
+      ; type_name= name
       ; compatible_model_names_in_vm= []
       ; compatible_model_names_on_pgpu= [name]
       ; partition_slices
@@ -113,6 +114,7 @@ module NvidiaTest = struct
                 ; max_y= 1200L
                 ; file_path= "test_data/nvidia-whitelist.xml"
                 ; type_id= "11"
+                ; type_name= "TYPE FOO1"
                 ; compatible_model_names_in_vm= []
                 ; compatible_model_names_on_pgpu= ["TYPE FOO1"]
                 ; partition_slices= None
@@ -141,6 +143,7 @@ module NvidiaTest = struct
                 ; max_y= 1200L
                 ; file_path= "test_data/nvidia-whitelist.xml"
                 ; type_id= "11"
+                ; type_name= "TYPE FOO1"
                 ; compatible_model_names_in_vm= []
                 ; compatible_model_names_on_pgpu= ["TYPE FOO1"]
                 ; partition_slices= None
@@ -169,6 +172,7 @@ module NvidiaTest = struct
                 ; max_y= 1600L
                 ; file_path= "test_data/nvidia-whitelist.xml"
                 ; type_id= "20"
+                ; type_name= "TYPE FOO2"
                 ; compatible_model_names_in_vm= []
                 ; compatible_model_names_on_pgpu= ["TYPE FOO2"]
                 ; partition_slices= None
@@ -193,6 +197,7 @@ module NvidiaTest = struct
                 ; max_y= 1200L
                 ; file_path= "test_data/nvidia-whitelist.xml"
                 ; type_id= "21"
+                ; type_name= "TYPE FOO3"
                 ; compatible_model_names_in_vm= []
                 ; compatible_model_names_on_pgpu= ["TYPE FOO3"]
                 ; partition_slices= None
@@ -227,6 +232,44 @@ module NvidiaTest = struct
                 ~partition_max_vgpus:(Some 12L)
             ]
           )
+        ]
+  end)
+
+  module ModelName = Generic.MakeStateless (struct
+    module Io = struct
+      (* subsystem id * the manifest's name * the PCI-id name *)
+      type input_t = int * string * string option
+
+      type output_t = string
+
+      let string_of_input_t (vsubdev_id, type_name, pci_name) =
+        let opt f = function Some x -> "Some " ^ f x | None -> "None" in
+        Printf.sprintf "(%04x, %S, %s)" vsubdev_id type_name
+          (opt (Printf.sprintf "%S") pci_name)
+
+      let string_of_output_t = Printf.sprintf "%S"
+    end
+
+    let transform (vsubdev_id, type_name, pci_name) =
+      Vendor_nvidia.model_name_of ~vsubdev_id ~type_name pci_name
+
+    let tests =
+      `QuickAndAutoDocumented
+        [
+          (* The PCI-id database names the type: its name is kept *)
+          ((0x115e, "TYPE FOO1", Some "GRID M60-8Q"), "GRID M60-8Q")
+        ; (* No name, an empty name, or this id's placeholder: the
+             manifest's name *)
+          ((0x2160, "TYPE FOO1", None), "TYPE FOO1")
+        ; ((0x2160, "TYPE FOO1", Some ""), "TYPE FOO1")
+        ; ( (0x2160, "NVIDIA RTX Pro 6000 Blackwell DC-1-2Q", Some "Device 2160")
+          , "NVIDIA RTX Pro 6000 Blackwell DC-1-2Q"
+          )
+        ; (* Another id's placeholder text is a name, and is kept *)
+          ((0x2161, "TYPE FOO1", Some "Device 2160"), "Device 2160")
+        ; (* The manifest gives no name either: what the lookup gave *)
+          ((0x2160, "", Some "Device 2160"), "Device 2160")
+        ; ((0x2160, "", None), "")
         ]
   end)
 
@@ -1090,6 +1133,7 @@ let tests =
   make_suite "vgpu_type"
     [
       ("_nvidia_read_whitelist", NvidiaTest.ReadWhitelist.tests)
+    ; ("_nvidia_model_name", NvidiaTest.ModelName.tests)
     ; ( "_nvidia_host_driver_support_multiple_vgpu"
       , NvidiaTest.HostDriverMultipleVgpuSupport.tests
       )
