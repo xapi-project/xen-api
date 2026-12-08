@@ -165,3 +165,16 @@ val classify : report -> verdict option
 
 val health : report -> health option
 (** [classify]'s health alone *)
+
+val confirm_gap : Mtime.Span.t
+(** How far apart two verdicts must be taken for {!confirms}: 2 s *)
+
+val confirms : apart:Mtime.Span.t -> verdict -> verdict -> bool
+(** [confirms ~apart first second] is whether two verdicts on one card agree
+    that it is stuck, [apart] being the time from the end of the run that
+    gave [first] to the start of the run that gave [second]: both are
+    [Wedged], [apart] is at least {!confirm_gap}, and some GPU instance is
+    [Wedged] in both. A VM that stops while the card is read can make one
+    verdict [Wedged], never two that agree some seconds apart. As a slot is
+    a number for one boot of the card, the caller takes both verdicts in one
+    boot, and in one division of the card *)

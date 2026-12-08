@@ -1366,6 +1366,12 @@ let server_init () =
                 Xapi_host.write_gpu_partitioning_at_start ~__context
                   ~after_boot:!Xapi_globs.on_system_boot
             )
+          ; ( "Forget the stuck verdicts of this host's GPUs"
+            , [Startup.NoExnRaising]
+            , fun () ->
+                Xapi_gpu_health.forget_at_start ~__context
+                  ~host:(Helpers.get_localhost ~__context)
+            )
           ; ( "initialising storage"
             , [Startup.NoExnRaising]
             , fun () ->

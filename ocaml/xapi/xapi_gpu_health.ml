@@ -12,6 +12,8 @@
  * GNU Lesser General Public License for more details.
  *)
 
+module D = Debug.Make (struct let name = "xapi_gpu_health" end)
+
 module By_slot = Map.Make (Int)
 
 let not_found_is_none f = try f () with Db_exn.DBCache_NotFound _ -> []
@@ -73,3 +75,58 @@ let holdings ~__context ~card =
     )
     By_slot.empty rows
   |> By_slot.bindings
+
+(* Written only when it changes, so that a card read again and again writes
+   nothing, and each change is logged with its reason *)
+let set_requires_reset ~__context ~card ~why value =
+  if Db.PGPU.get_requires_reset ~__context ~self:card <> value then (
+    D.info "GPU %s: requires_reset is now %b: %s"
+      (Db.PGPU.get_uuid ~__context ~self:card)
+      value why ;
+    Db.PGPU.set_requires_reset ~__context ~self:card ~value
+  )
+
+let describe = function
+  | None ->
+      "no verdict"
+  | Some (v : Gpu_health.verdict) ->
+      Printf.sprintf "%s (%s)"
+        (Gpu_health.string_of_health v.health)
+        (Gpu_health.string_of_card_cause v.card_cause)
+
+let record ~__context ~card ~apart first second =
+  match (first, second) with
+  | Some f, Some s when Gpu_health.confirms ~apart f s ->
+      set_requires_reset ~__context ~card true
+        ~why:
+          (Printf.sprintf "two verdicts %s apart agree that it is stuck"
+             (Fmt.to_to_string Mtime.Span.pp apart)
+          )
+  | (None | Some _), (None | Some _) ->
+      set_requires_reset ~__context ~card false
+        ~why:
+          (Printf.sprintf "the verdicts are %s, then %s" (describe first)
+             (describe second)
+          )
+
+let forget ~__context ~card ~why =
+  set_requires_reset ~__context ~card false ~why
+
+let forget_after_mode_change ~__context ~card
+    (outcome : Gpu_partition_probe.mode_outcome) =
+  match outcome with
+  | Mode_set _ | Mode_unknown _ ->
+      forget ~__context ~card
+        ~why:"xapi has changed the card's MIG mode, or may have"
+  | Mode_already _ | Mode_refused _ | Mode_instances_present _ | Mode_pending _
+    ->
+      ()
+
+let forget_at_start ~__context ~host =
+  Db.Host.get_PGPUs ~__context ~self:host
+  |> List.iter (fun card ->
+      try
+        forget ~__context ~card
+          ~why:"xapi has started, and the card may have been reset meanwhile"
+      with Db_exn.DBCache_NotFound _ -> ()
+  )

@@ -350,3 +350,23 @@ let classify report =
       )
 
 let health report = Option.map (fun v -> v.health) (classify report)
+
+let confirm_gap = Mtime.Span.(2 * s)
+
+(* The GPU instances a verdict finds stuck *)
+let wedged_instances verdict =
+  List.filter_map
+    (function
+      | gi_id, (Wedged, _) -> Some gi_id | _, ((Healthy | Unknown), _) -> None
+      )
+    verdict.per_gpu_instance
+
+let confirms ~apart first second =
+  match (first.health, second.health) with
+  | Wedged, Wedged ->
+      Mtime.Span.compare apart confirm_gap >= 0
+      && List.exists
+           (fun gi_id -> List.mem gi_id (wedged_instances second))
+           (wedged_instances first)
+  | (Wedged | Healthy | Unknown), (Wedged | Healthy | Unknown) ->
+      false

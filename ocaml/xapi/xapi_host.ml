@@ -2962,20 +2962,26 @@ let destroy_instance_on_gpu ~held:(_ : held) ~__context ~lock ~card ~profile_id
 
 (* The helper's command that sets the MIG mode of [card], behind the same gate
    as [read_gpu]. A gate that stays shut is a refusal: nothing ran. Callers
-   hold gpu_partitioning_m *)
+   hold gpu_partitioning_m. A stuck verdict is forgotten after a run that
+   changed the mode, or may have: it was taken of GPU instances that the
+   change removes *)
 let set_mig_mode_on_gpu ~held:(_ : held) ~__context ~lock ~card ~enable =
   let bdf = card_bdf ~__context card in
-  match
-    when_start_synced (fun () ->
-        Gpu_partition_helper.(
-          set_mig_mode_locked ~lock ~run:run_helper_within bdf ~enable
-        )
-    )
-  with
-  | Ok outcome ->
-      outcome
-  | Error message ->
-      Gpu_partition_probe.(Mode_refused (Lock_refused message))
+  let outcome =
+    match
+      when_start_synced (fun () ->
+          Gpu_partition_helper.(
+            set_mig_mode_locked ~lock ~run:run_helper_within bdf ~enable
+          )
+      )
+    with
+    | Ok outcome ->
+        outcome
+    | Error message ->
+        Gpu_partition_probe.(Mode_refused (Lock_refused message))
+  in
+  Xapi_gpu_health.forget_after_mode_change ~__context ~card outcome ;
+  outcome
 
 (* The helper's command that makes the GPU instances of [instances], pairs of
    profile id and placement start, on [card], behind the same gate as
