@@ -1702,6 +1702,169 @@ let test_write_scope_unknown_value () =
     Xapi_globs.Targeted
     (Xapi_globs.gpu_partitioning_write_scope_of_string "whole_card")
 
+(* -- destroy: the audit span ---------------------------------------------- *)
+
+module Audit = Xapi_gpu_audit
+
+let audited ~__context =
+  ignore (Test_common.make_observer ~__context ~enabled:true ~purpose:[] ())
+
+let audit_records f =
+  let _, records = Audit.For_test.capture f in
+  records
+
+let one_record = function
+  | [(record : Audit.For_test.record)] ->
+      record
+  | records ->
+      Alcotest.failf "%d audit spans, expected one" (List.length records)
+
+let audit_value key (record : Audit.For_test.record) =
+  List.assoc_opt key record.attributes
+
+let check_audit_error code (record : Audit.For_test.record) =
+  match record.outcome with
+  | Api_error (got, _) ->
+      Alcotest.(check string) "the error recorded" code got
+  | Succeeded _ | Failed _ ->
+      Alcotest.fail "the refusal was not recorded"
+
+(* The release event: the row is gone when the call ends. Fault: the subject
+   is read after the body, or the hook is removed *)
+let test_destroy_audit_names_the_released_row () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let uuid = Db.GPU_partition.get_uuid ~__context ~self:row in
+  let calls = ref [] in
+  let record =
+    one_record
+    @@ audit_records (fun () ->
+        destroy ~__context ~self:row
+          ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+          ~write:(writes Reported calls) ~hold:holds
+    )
+  in
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row) ;
+  Alcotest.(check string)
+    "the span" "gpu_partition.destroy"
+    (Audit.span_name record.event) ;
+  Alcotest.(check (option string))
+    "the row's uuid" (Some uuid)
+    (audit_value "xs.gpu_partition.uuid" record) ;
+  Alcotest.(check (option string))
+    "the card"
+    (Some (Db.PGPU.get_uuid ~__context ~self:card.pgpu))
+    (audit_value "xs.pgpu.uuid" record) ;
+  Alcotest.(check (option string))
+    "the state before" (Some "present")
+    (audit_value "xs.gpu_partition.state" record) ;
+  match record.outcome with
+  | Succeeded _ ->
+      ()
+  | Api_error _ | Failed _ ->
+      Alcotest.fail "a destroy that succeeded was recorded as failed"
+
+(* Fault: a refusal before the card is read leaves no record *)
+let test_destroy_audit_refused_not_active () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let record =
+    one_record
+    @@ audit_records (fun () ->
+        with_lock_engaged false (fun () ->
+            Xapi_gpu_partition.destroy ~__context ~self:row ~read:reads_nothing
+              ~write:writes_nothing ~hold:hold_never_taken
+              ~card_occupied:nothing_runs
+        )
+    )
+  in
+  check_audit_error Api_errors.gpu_partition_helper_unavailable record ;
+  match record.outcome with
+  | Api_error (_, [_; reason; _]) ->
+      Alcotest.(check string) "the reason" "partitioning_not_active" reason
+  | _ ->
+      Alcotest.fail "the reason was not recorded"
+
+(* Fault: a call refused as busy leaves no record *)
+let test_destroy_audit_refused_busy () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let record =
+    one_record
+    @@ audit_records (fun () ->
+        destroy ~__context ~self:row ~read:reads_nothing ~write:writes_nothing
+          ~hold:(fun _ -> `Busy
+        )
+    )
+  in
+  check_audit_error Api_errors.other_operation_in_progress record ;
+  Alcotest.(check bool) "the row is kept" true (row_exists ~__context row)
+
+(* Fault: a destroy that the card left half done is recorded as a success *)
+let test_destroy_audit_partly_done () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  mark ~__context row ;
+  let calls = ref [] in
+  let record =
+    one_record
+    @@ audit_records (fun () ->
+        destroy ~__context ~self:row
+          ~read:(reads_in_turn [Ok (shows_the_row ())])
+          ~write:(writes (Incomplete "kept") calls)
+          ~hold:holds
+    )
+  in
+  check_audit_error Api_errors.gpu_partition_operation_incomplete record
+
+(* The coordinator marks the row before it forwards the destroy, so the
+   host's span finds it destroying. Fault: the mark is moved after the call, or
+   the subject is read on the coordinator, and this documented value changes *)
+let test_destroy_audit_forwarded_state () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let record =
+    one_record
+    @@ audit_records (fun () ->
+        destroy_marked ~__context row
+          ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+          ~write:(writes Reported (ref []))
+          ~hold:holds
+    )
+  in
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row) ;
+  Alcotest.(check (option string))
+    "the state when the host's span opens" (Some "destroying")
+    (audit_value "xs.gpu_partition.state" record)
+
+(* Fault: the span is recorded with no observer labelled for audit *)
+let test_destroy_audit_off () =
+  let __context = Test_common.make_test_database () in
+  Test_common.make_observer ~__context ~enabled:true ~purpose:["performance"] ()
+  |> ignore ;
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let records =
+    audit_records (fun () ->
+        destroy ~__context ~self:row ~read:(reads shows_another)
+          ~write:writes_nothing ~hold:holds
+    )
+  in
+  Alcotest.(check int) "no span" 0 (List.length records) ;
+  Alcotest.(check bool)
+    "the row is still deleted" false
+    (row_exists ~__context row)
+
 let test =
   [
     ("test_partitions_of_pgpu", `Quick, test_partitions_of_pgpu)
@@ -1968,5 +2131,20 @@ let test =
   ; ( "entry_read_failure_restores_present"
     , `Quick
     , test_destroy_entry_read_failure_restores_present
+    )
+  ; ( "audit: the span names the released row"
+    , `Quick
+    , test_destroy_audit_names_the_released_row
+    )
+  ; ( "audit: a refusal before the card is read"
+    , `Quick
+    , test_destroy_audit_refused_not_active
+    )
+  ; ("audit: a busy refusal", `Quick, test_destroy_audit_refused_busy)
+  ; ("audit: a partly done destroy", `Quick, test_destroy_audit_partly_done)
+  ; ("audit: label off, no span", `Quick, test_destroy_audit_off)
+  ; ( "audit: a forwarded destroy finds its row destroying"
+    , `Quick
+    , test_destroy_audit_forwarded_state
     )
   ]

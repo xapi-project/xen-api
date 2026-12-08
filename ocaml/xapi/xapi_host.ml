@@ -3953,7 +3953,24 @@ let answer_hold ~pgpu = function
 (* Stores the request if [fence] still names the newest call, then carries it
    out, all under the hold *)
 let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
+  let result () =
+    [
+      ( "xs.pgpu.partition_mode.after"
+      , API.partition_mode_to_string
+          (Db.PGPU.get_partition_mode ~__context ~self:pgpu)
+      )
+    ]
+  in
+  (* One audit span per call. It opens under the hold, so that the request and
+     mode it records as before are the ones this call replaces; a hold that is
+     not taken changes nothing, and its refusal opens the span outside *)
+  let audited f =
+    Xapi_gpu_audit.with_span ~__context Partition_mode_change
+      (Xapi_gpu_audit.of_mode_change ~__context ~card:pgpu ~requested:value)
+      ~result f
+  in
   let under_hold held =
+    audited @@ fun () ->
     if
       not
         (String.equal
@@ -3981,7 +3998,11 @@ let apply_partition_mode_intent ~__context ~host ~pgpu ~value ~fence =
       ~turn_off:(fun () -> turn_off_card_run ~held ~__context ~host ~pgpu)
       ~nothing:()
   in
-  with_gpu_partitioning_hold under_hold |> answer_hold ~pgpu
+  match with_gpu_partitioning_hold under_hold with
+  | `Ran ->
+      ()
+  | `Busy ->
+      audited (fun () -> answer_hold ~pgpu `Busy)
 
 (* Asks for a run of the request that is stored on the GPU, as a new request
    does, but writes no request: a card that this host does not bind to the

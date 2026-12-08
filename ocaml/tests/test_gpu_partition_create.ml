@@ -746,6 +746,130 @@ let test_remaining_is_empty_when_mig_is_off () =
     (["1g"; "2g"], [])
     (sets ~__context pgpu)
 
+(* -- the audit span ------------------------------------------------------ *)
+
+module Audit = Xapi_gpu_audit
+
+let audited ~__context =
+  ignore (Test_common.make_observer ~__context ~enabled:true ~purpose:[] ())
+
+let audit_record f =
+  match Audit.For_test.capture f with
+  | ended, [record] ->
+      (ended, record)
+  | _, records ->
+      Alcotest.failf "%d audit spans, expected one" (List.length records)
+
+let audit_error (record : Audit.For_test.record) =
+  match record.outcome with
+  | Api_error (code, params) ->
+      (code, params)
+  | Succeeded _ | Failed _ ->
+      Alcotest.fail "the failure was not recorded"
+
+(* Fault: the hook is removed, or the made row is not named on success *)
+let test_audit_names_the_made_row () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let pgpu = scene ~__context () in
+  let ended, record =
+    audit_record (fun () ->
+        create ~__context ~profile:"2g"
+          ~read:(reads [on_card ()])
+          ~hold:holds ~run:made pgpu
+    )
+  in
+  let row = match ended with Ok row -> row | Error e -> raise e in
+  Alcotest.(check string)
+    "the span" "gpu_partition.create"
+    (Audit.span_name record.event) ;
+  let get key = List.assoc_opt key record.attributes in
+  Alcotest.(check (option string))
+    "the profile asked for" (Some "2g")
+    (get "xs.gpu_partition.profile") ;
+  Alcotest.(check (option string))
+    "the card"
+    (Some (Db.PGPU.get_uuid ~__context ~self:pgpu))
+    (get "xs.pgpu.uuid") ;
+  match record.outcome with
+  | Succeeded result ->
+      Alcotest.(check (option string))
+        "the made row's uuid"
+        (Some (Db.GPU_partition.get_uuid ~__context ~self:row))
+        (List.assoc_opt "xs.gpu_partition.uuid" result) ;
+      Alcotest.(check (option string))
+        "the made row's state" (Some "present")
+        (List.assoc_opt "xs.gpu_partition.state" result)
+  | Api_error _ | Failed _ ->
+      Alcotest.fail "a create that succeeded was recorded as failed"
+
+(* Fault: a busy refusal, which runs no body, leaves no record *)
+let test_audit_records_a_busy_refusal () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let pgpu = scene ~__context () in
+  let _, record =
+    audit_record (fun () ->
+        create ~__context ~read:reads_nothing ~hold:busy ~run:never_run pgpu
+    )
+  in
+  let code, _ = audit_error record in
+  Alcotest.(check string)
+    "the error" Api_errors.other_operation_in_progress code
+
+(* Fault: the run's refusal is recorded as a success, or with another reason *)
+let test_audit_records_a_declined_run () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let pgpu = scene ~__context () in
+  let _, record =
+    audit_record (fun () ->
+        create ~__context
+          ~read:(reads [on_card ()])
+          ~hold:holds ~run:(declined a_refusal) pgpu
+    )
+  in
+  Alcotest.(check (pair string (list string)))
+    "the refusal and its reason"
+    (Api_errors.gpu_partition_request_refused, ["card"; "step"; "declined"])
+    (audit_error record)
+
+(* Fault: an unfinished run is recorded as a success *)
+let test_audit_records_an_unfinished_run () =
+  let __context = Test_common.make_test_database () in
+  audited ~__context ;
+  let pgpu = scene ~__context () in
+  let _, record =
+    audit_record (fun () ->
+        create ~__context
+          ~read:(reads [on_card ()])
+          ~hold:holds
+          ~run:(unfinished an_incomplete_run)
+          pgpu
+    )
+  in
+  let code, _ = audit_error record in
+  Alcotest.(check string)
+    "the error" Api_errors.gpu_partition_operation_incomplete code
+
+(* Fault: the span is recorded with the audit label switched off *)
+let test_audit_off () =
+  let __context = Test_common.make_test_database () in
+  Test_common.make_observer ~__context ~enabled:false ~purpose:["audit"] ()
+  |> ignore ;
+  let pgpu = scene ~__context () in
+  match
+    Audit.For_test.capture (fun () ->
+        create ~__context ~read:(reads [on_card ()]) ~hold:holds ~run:made pgpu
+    )
+  with
+  | Ok _, [] ->
+      ()
+  | Ok _, _ :: _ ->
+      Alcotest.fail "a span with the label switched off"
+  | Error e, _ ->
+      raise e
+
 let test =
   [
     ( "create inserts a pending manual row"
@@ -891,4 +1015,9 @@ let test =
     , `Quick
     , test_refuses_a_profile_with_no_free_place
     )
+  ; ("audit: the span names the made row", `Quick, test_audit_names_the_made_row)
+  ; ("audit: a busy refusal", `Quick, test_audit_records_a_busy_refusal)
+  ; ("audit: a declined run", `Quick, test_audit_records_a_declined_run)
+  ; ("audit: an unfinished run", `Quick, test_audit_records_an_unfinished_run)
+  ; ("audit: label off, no span", `Quick, test_audit_off)
   ]
