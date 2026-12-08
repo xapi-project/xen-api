@@ -55,6 +55,21 @@ val get_remaining_capacity_internal :
   -> pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
   -> (int64, Vgpu_refusal.t) result
 
+val get_remaining_capacity_returning :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> vgpu_type:API.ref_VGPU_type
+  -> vgpu:API.ref_VGPU
+  -> kept:API.ref_GPU_partition
+  -> pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
+  -> (int64, Vgpu_refusal.t) result
+(** As {!get_remaining_capacity_internal}, for [vgpu], of type [vgpu_type],
+    whose VM resumes and which kept the partition [kept] when the VM was
+    suspended: for a partition-backed type, only [kept] is counted, and
+    [vgpu]'s own binding to it takes no slot. So a VM resumes on the partition
+    it had, even on a GPU with no other room, and is refused when that one is
+    no longer a present partition of this PGPU. *)
+
 (* Return the number of VGPUs of the specified type for which capacity
  * remains on the PGPU. *)
 val get_remaining_capacity :

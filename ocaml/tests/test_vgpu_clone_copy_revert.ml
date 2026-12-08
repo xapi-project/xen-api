@@ -32,11 +32,11 @@
      below, which is the only one that fails if Xapi_vgpu.copy starts
      carrying them over.
    - Each path ends in Xapi_vm_lifecycle.force_state_reset, which applies
-     Release_halted for Halted AND for Suspended (outside a checkpoint). So
-     today the path tests would pass even if create' leaked. They pin the
-     outcome per path, and become the only guard for a suspended source once
-     the planned split lets a suspended VM keep its partition — which is why
-     the source here is suspended rather than halted.
+     Release_halted for Halted, and Release_suspended, which keeps the
+     resident reference, for Suspended (outside a checkpoint). So for a
+     suspended source the path tests are the only guard of the copy's
+     references, which is why the source here is suspended rather than
+     halted.
 
    The Nvidia compatibility metadata is cleared only on a reset to Halted, so
    for a suspended source the metadata path test is load-bearing today. *)

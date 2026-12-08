@@ -158,6 +158,11 @@ val resolve_ref :
     a migration, the generation describes the reservation, so the resident
     reference's generation check compares against the wrong card. *)
 
+val holds_partition : __context:Context.t -> self:API.ref_VGPU -> bool
+(** Whether either of [self]'s references is set, whatever it names now. For
+    a caller that only needs to know whether there is a partition's id to
+    refresh; a caller that acts on the partition uses {!resolve_ref} *)
+
 val string_of_binding : binding -> string
 
 val string_of_resolution : resolution -> string
@@ -168,6 +173,35 @@ val occupants :
     partition [self] whose reference to it resolves as {!Live} on its host.
     A VGPU whose binding is stale does not occupy the partition, so counting
     it would refuse VMs that fit. Empty if [self] no longer exists. *)
+
+val kept_partition :
+  __context:Context.t -> self:API.ref_VGPU -> API.ref_GPU_partition option
+(** [kept_partition ~__context ~self] is the partition [self] kept when its VM
+    was suspended: its resident reference, while its VM is [Suspended]. A
+    VGPU of a VM in any other state, or of no VM, or that holds no partition,
+    kept none. The reference is given as it is: the partition may since have
+    gone or stopped being [present]. *)
+
+val kept_partition_on :
+     __context:Context.t
+  -> self:API.ref_VGPU
+  -> host:API.ref_host
+  -> API.ref_GPU_partition option
+(** [kept_partition_on ~__context ~self ~host] is {!kept_partition} when that
+    partition is on [host]: a resume on [host] books that partition or none.
+    A partition kept on another host, or gone, gives [None]: the VM is tied to
+    no host, and a resume books a partition anew wherever it runs. *)
+
+val kept_host : __context:Context.t -> vm:API.ref_VM -> API.ref_host option
+(** The host of a partition that a VGPU of [vm] kept, if any: the host a
+    resume of [vm] prefers. *)
+
+val resident_partitions :
+     __context:Context.t
+  -> vm:API.ref_VM
+  -> (API.ref_VGPU * API.ref_GPU_partition) list
+(** Each VGPU of [vm] bound to a resident partition, with that partition:
+    read before a resume, so that a failed one can be undone. *)
 
 (** {2 Destroying a row} *)
 
@@ -369,13 +403,37 @@ val assert_profile_offered :
 val start_extra_args :
      __context:Context.t
   -> scheduled:API.ref_GPU_partition
+  -> resident:API.ref_GPU_partition
   -> extra_args:string
   -> string
-(** The arguments that a start hands to xenopsd for a VGPU whose [extra_args]
-    are given and whose scheduled partition is [scheduled]: [extra_args] when
-    [scheduled] is null, else [extra_args] with the partition's GPU-instance
-    id, never stored in the VGPU. Refuses with VALUE_NOT_SUPPORTED an
-    [extra_args] that holds an id of its own *)
+(** The arguments handed to xenopsd for a VGPU whose [extra_args] are given
+    and whose partitions are [scheduled] and [resident]: [extra_args] with the
+    GPU-instance id of the partition it is booked on, which is never stored in
+    the VGPU. That is [scheduled] when it is not null: a start, a resume, or a
+    move the destination's vGPU is built for. Else [resident], so that the
+    stored config of a running VM keeps the id its vGPU runs on. [extra_args]
+    as they are when both are null, or [resident] no longer exists.
+
+    A [scheduled] partition must be [present], or the start is refused with
+    GPU_PARTITION_REQUEST_REFUSED; a [resident] one is not checked, as the
+    VGPU already runs on it and a refresh of the VM's config must not fail.
+    An [extra_args] that holds an id of its own is refused with
+    VALUE_NOT_SUPPORTED when [scheduled] is pinned; when [resident] is, the
+    id is replaced by the resident partition's, with a warning, so that the
+    refresh of a running VM's config never fails on it. *)
+
+val start_extra_args_of_record :
+  __context:Context.t -> Db_actions.vGPU_t -> string
+(** {!start_extra_args} for a VGPU's record: its partition references and its
+    [extra_args], read here so that no other module reads the references *)
+
+val without_instance_id : string -> string
+(** [extra_args] with any GPU-instance id left out *)
+
+val with_instance_id : int64 option -> string -> string
+(** [with_instance_id id extra_args] is [extra_args] with any GPU-instance id
+    replaced by [id], or left out when [id] is [None]. For a vGPU moving to
+    another pool, whose booking there names the instance it is to run on *)
 
 val assert_placement :
      card:[`PGPU] Ref.t
@@ -507,17 +565,29 @@ val reserve_nolock :
 
     A policy is asked only for a VGPU whose type takes a share of a partition
     ([VGPU_type.partition_slices] above zero); any other VGPU of the same VM
-    is [No_partition_needed]. [Reserved] means the pick was written: a pick
-    dropped because it is not on the reserved card is [No_free_partition],
-    even when the reference already named it. *)
+    is [No_partition_needed]. [Reserved] means the pick was written. A pick
+    that is gone, is not [present], does not serve the VGPU's type (both
+    must name the same known GPU-instance profile), or is not on the reserved
+    card is [No_free_partition], even when the reference already named it; it
+    is logged, never raised. *)
 
 val confirm_nolock :
   __context:Context.t -> self:API.ref_VGPU -> pgpu:API.ref_PGPU -> unit
 (** [confirm_nolock ~__context ~self ~pgpu] records that [self] runs on [pgpu]:
     [resident_on] becomes [pgpu], [scheduled_to_be_resident_on] is cleared, and
     [Confirm] promotes the partition reserved, through {!choose_reserved}. The
-    body of [VGPU.atomic_set_resident_on], taking no lock. Running it again
-    changes nothing, as nothing is then scheduled. *)
+    body of [VGPU.atomic_set_resident_on], taking no lock.
+
+    Only a VGPU still scheduled to [pgpu] is confirmed; otherwise nothing is
+    written. Callers pass the scheduled PGPU they read before calling, so a
+    confirm that arrives after a failed start or resume has cleared the
+    reservation writes nothing, for a whole-GPU vGPU as for one on a
+    partition. Running it again changes nothing, as nothing is then
+    scheduled.
+
+    The partition is promoted even if a read has since marked it [pending] or
+    [destroying]: the VM already runs on it, and the record must say so. Only
+    a new booking requires a [present] partition. *)
 
 (** {2 A move that fails after the domain has moved} *)
 
@@ -536,13 +606,12 @@ val with_booking_settled_if_moved :
   -> (mark_moved:(unit -> unit) -> 'a)
   -> 'a
 (** Run a migration on its source host. [f] calls [mark_moved] once the
-    domain has moved. If [f] then raises, every VGPU of [vm] holding a partition
-    reservation has it confirmed on the destination through [settle] (default
-    {!settle_through_master}) before the exception is re-raised, so the
-    master's cleanup, which runs after, finds nothing left to abort. A VGPU
-    holding no partition reservation is not touched, so with no placement
-    policy this does nothing. A failing [settle] is logged and the original
-    exception is raised.
+    domain has moved. If [f] then raises, every VGPU of [vm] still reserved
+    on a PGPU, with a partition or not, has the reservation confirmed on the
+    destination through [settle] (default {!settle_through_master}) before
+    the exception is re-raised, so the master's cleanup, which runs after,
+    finds nothing left to abort. A VGPU reserved on no PGPU is not touched.
+    A failing [settle] is logged and the original exception is raised.
 
     Not covered: a cross-pool migration, whose reservation is in the other
     pool's database and is left to that pool's cleanup, so here this finds
@@ -551,3 +620,12 @@ val with_booking_settled_if_moved :
     destination's Confirm can still run in either order, and if Abort runs
     first the resident reference stays on the source partition while the
     domain runs on the destination. *)
+
+val release_kept_unless_on :
+  __context:Context.t -> vm:API.ref_VM -> host:API.ref_host -> unit
+(** [release_kept_unless_on ~__context ~vm ~host] releases
+    ([Release_halted]) each partition a VGPU of the suspended [vm] kept on
+    another host than [host], or that is gone, and wakes the GPU partitioning
+    evaluation if it released one. For a suspended VM moved to [host] without
+    being started there, as a non-live migration does: its next resume books
+    a partition anew. Takes the global lock. *)

@@ -1005,9 +1005,7 @@ module MD = struct
     in
     let uuid = vgpu.Db_actions.vGPU_uuid in
     let extra_args =
-      Xapi_gpu_partition.start_extra_args ~__context
-        ~scheduled:vgpu.Db_actions.vGPU_scheduled_to_be_resident_on_partition
-        ~extra_args:vgpu.Db_actions.vGPU_extra_args
+      Xapi_gpu_partition.start_extra_args_of_record ~__context vgpu
     in
     let implementation =
       Nvidia
@@ -1494,6 +1492,24 @@ let create_metadata ~__context ~self =
 
 let id_of_vm ~__context ~self = Db.VM.get_uuid ~__context ~self
 
+(* The metadata with each NVIDIA vGPU pinned to the GPU instance that
+   [instance_ids] gives for its device, and a vGPU it gives none for pinned
+   to no instance *)
+let pinned_to ~instance_ids (md : Metadata.t) =
+  let pinned (vgpu : Vgpu.t) =
+    match vgpu.Vgpu.implementation with
+    | Vgpu.Nvidia nvidia ->
+        let extra_args =
+          Xapi_gpu_partition.with_instance_id
+            (List.assoc_opt (snd vgpu.Vgpu.id) instance_ids)
+            nvidia.Vgpu.extra_args
+        in
+        {vgpu with implementation= Vgpu.Nvidia {nvidia with extra_args}}
+    | Vgpu.GVT_g _ | Vgpu.MxGPU _ | Vgpu.Empty ->
+        vgpu
+  in
+  {md with Metadata.vgpus= List.map pinned md.Metadata.vgpus}
+
 (* The SR-IOV function of a vGPU cannot change while its domain exists: a
    migrated domain gets the destination's function from the remapped
    metadata the receiving xenopsd imports, not from xapi. But reserving a
@@ -1892,14 +1908,54 @@ module Xenopsd_metadata = struct
     let@ __context = Context.with_tracing ~__context __FUNCTION__ in
     with_lock metadata_m (fun () -> delete_nolock ~__context id)
 
-  let update ~__context ~self =
+  (* Where a VM is sent. To another pool: the GPU-instance id that the
+     destination booked for each vGPU, by device, read from the destination
+     pool; a vGPU with none listed is sent pinned to no instance, as is every
+     vGPU sent to a pool that cannot book *)
+  type destination = Within_pool | Other_pool of (string * int64) list
+
+  (* The VMs this host is sending live to another pool, by uuid, with the
+     destination's instance ids. Guarded by metadata_m *)
+  let moving_to_another_pool = ref StringMap.empty
+
+  (* The metadata pushed for a VM. While the VM moves to another pool, each
+     vGPU is pinned to the instance booked for it there, which this pool's
+     database does not hold. Every push, from the refresh before the move or
+     from an event on the VM during it, carries the same, or the receiving
+     xenopsd may build the destination on the source's instance id. The
+     caller holds metadata_m *)
+  let metadata_to_push ~__context ~self =
+    let md = create_metadata ~__context ~self in
+    match
+      StringMap.find_opt (id_of_vm ~__context ~self) !moving_to_another_pool
+    with
+    | Some instance_ids ->
+        pinned_to ~instance_ids md
+    | None ->
+        md
+
+  (* Run [f] with the VM marked as moving to another pool, with the
+     destination's [instance_ids], and unmark it however [f] ends. The next
+     push after a failed move pins the vGPUs to the instances they run on
+     again *)
+  let while_moving_to_another_pool ~__context ~self ~instance_ids f =
+    let id = id_of_vm ~__context ~self in
+    let set g =
+      with_lock metadata_m (fun () ->
+          moving_to_another_pool := g !moving_to_another_pool
+      )
+    in
+    set (StringMap.add id instance_ids) ;
+    Fun.protect ~finally:(fun () -> set (StringMap.remove id)) f
+
+  let update ~__context ~self () =
     let@ __context = Context.with_tracing ~__context __FUNCTION__ in
     let id = id_of_vm ~__context ~self in
     let queue_name = queue_of_vm ~__context ~self in
     with_lock metadata_m (fun () ->
         let dbg = Context.string_of_task_and_tracing __context in
         if vm_exists_in_xenopsd queue_name dbg id then
-          let md = create_metadata ~__context ~self in
+          let md = metadata_to_push ~__context ~self in
           let md =
             if
               List.for_all
@@ -1926,6 +1982,58 @@ module Xenopsd_metadata = struct
             Client.VM.import_metadata_async dbg txt
             |> Client.TASK.destroy_on_finish dbg
           )
+    )
+
+  let push_now ~__context ~self = update ~__context ~self ()
+
+  (* The receiving xenopsd builds a moving VM's vGPUs from the metadata this
+     host stored, with only their PCI addresses mapped, so the destination's
+     GPU-instance ids are the ones pushed here last. A refresh on an event on
+     the VM may or may not have run since the destination was booked, so the
+     metadata is pushed again before the VM is sent: within the pool with the
+     booked instance's id from this pool's database, to another pool with
+     the ids that pool booked. A VM none of whose vGPUs holds a partition,
+     here or at the destination, is not touched *)
+  let refresh_before_move ~push ~__context ~self ~booked_elsewhere =
+    let holds_partition vgpu =
+      Xapi_gpu_partition.holds_partition ~__context ~self:vgpu
+    in
+    if
+      booked_elsewhere
+      || List.exists holds_partition (Db.VM.get_VGPUs ~__context ~self)
+    then
+      push ~__context ~self
+
+  (* Send the VM with [f], after refresh_before_move. To another pool the VM
+     is marked as moving there, with the destination's instance ids, until
+     [f] ends, so that every push in that time, the refresh's or one on an
+     event, pins each vGPU to the instance booked for it there. When [f]
+     fails, the VM still runs here, and its stored config names the other
+     pool's instances: it is pushed again once unmarked, so a reboot inside
+     xenopsd does not wait for an event to start it on its own instance. A
+     VM that has left xenopsd here is not pushed. [push] is for tests *)
+  let move ?(push = push_now) ~__context ~self ~destination f =
+    match destination with
+    | Within_pool ->
+        refresh_before_move ~push ~__context ~self ~booked_elsewhere:false ;
+        f ()
+    | Other_pool instance_ids -> (
+      try
+        while_moving_to_another_pool ~__context ~self ~instance_ids (fun () ->
+            refresh_before_move ~push ~__context ~self
+              ~booked_elsewhere:(instance_ids <> []) ;
+            f ()
+        )
+      with e ->
+        Backtrace.is_important e ;
+        ( try push ~__context ~self
+          with e' ->
+            warn
+              "VM %s: its own GPU instances not pushed after a failed move: %s"
+              (id_of_vm ~__context ~self)
+              (Printexc.to_string e')
+        ) ;
+        raise e
     )
 end
 
@@ -3555,7 +3663,7 @@ let events_from_xapi () =
                           debug "Event on VM %s; resident_here = %b" id
                             resident_here ;
                           if resident_here then
-                            Xenopsd_metadata.update ~__context ~self:vm
+                            Xenopsd_metadata.update ~__context ~self:vm ()
                             |> ignore
                         with
                         | e when not (Db.is_valid_ref __context vm) ->
@@ -3772,7 +3880,7 @@ let set_resident_on ~__context ~self =
   refresh_vm ~__context ~self ;
   !trigger_xenapi_reregister () ;
   (* Any future XenAPI updates will trigger events, but we might have missed one so: *)
-  Xenopsd_metadata.update ~__context ~self
+  Xenopsd_metadata.update ~__context ~self ()
 
 let update_debug_info __context t =
   let@ __context = Context.with_tracing ~__context __FUNCTION__ in
