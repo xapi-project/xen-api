@@ -55,14 +55,48 @@ val get_remaining_capacity_internal :
   -> pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
   -> (int64, Vgpu_refusal.t) result
 
-(* Return the number of VGPUs of the specified type for which capacity
- * remains on the PGPU. *)
+val no_free_partition :
+     Xapi_gpu_partition_occupancy.request
+  -> Xapi_gpu_partition_occupancy.instance list
+  -> string
+(** [no_free_partition request instances] says why the partitions
+    [instances] of a GPU have no free slot for [request]: the GPU has no
+    partition of the request's profile, or how many of them are held by
+    another type and how many are full. It begins "no free partition". *)
+
+val partition_room :
+     __context:Context.t
+  -> self:API.ref_PGPU
+  -> vgpu_type:API.ref_VGPU_type
+  -> pre_allocated:API.ref_VGPU list
+  -> (int64, string) result
+(** The free slots that the GPU [self] has for a partition-backed
+    [vgpu_type], counted from its partitions after placing the VGPUs
+    [pre_allocated] in turn, or why it has none. This is the count, and the
+    reason logged, of {!get_remaining_capacity_internal} for such a type once
+    the type's kind has been checked against the GPU's request. *)
+
+val get_remaining_capacity_logged :
+     log:(string -> unit)
+  -> __context:Context.t
+  -> self:API.ref_PGPU
+  -> vgpu_type:API.ref_VGPU_type
+  -> pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
+  -> int64
+(** The number of VGPUs of the specified type for which capacity remains on the
+    PGPU, or [0L] when it refuses the type. A refusal is given to [log] as one
+    line naming the PGPU, the type and the refusal, which begins with the API
+    error code it is reported as. A refusal for no room carries no more than
+    that: the precise reason, such as which partitions are taken, is written
+    to the debug log where it is found, as {!partition_room} gives it. *)
+
 val get_remaining_capacity :
      __context:Context.t
   -> self:API.ref_PGPU
   -> vgpu_type:API.ref_VGPU_type
   -> pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
   -> int64
+(** {!get_remaining_capacity_logged} writing to the debug log. *)
 
 val assert_capacity_exists_for_VGPU_type :
      __context:Context.t

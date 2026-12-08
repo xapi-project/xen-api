@@ -46,11 +46,16 @@ val allocate_vgpu_to_gpu :
      ?dry_run:bool
   -> ?pre_allocate_list:(API.ref_VGPU * API.ref_PGPU) list
   -> ?placement:Xapi_gpu_partition.placement
+  -> ?log:(string -> unit)
   -> __context:Context.t
   -> API.ref_VM
   -> API.ref_host
   -> vgpu_t
   -> (API.ref_VGPU * API.ref_PGPU) list
+(** When [placement] books no partition on the PGPU chosen, the VGPU is
+    refused with [VM_REQUIRES_VGPU], and one line naming the VM, the VGPU, its
+    type, the type's partition profile and the PGPU, and saying "no free
+    partition", is given to [log] (by default the info log). *)
 
 val vgpu_of_ref : __context:Context.t -> API.ref_VGPU -> vgpu_t
 (** Get a vgpu record from vgpu ref *)
