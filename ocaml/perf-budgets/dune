@@ -1,0 +1,130 @@
+; Timing budgets, and the command that judges measurements against them.
+; Each example below is judged in every test run: the command must exit with
+; the status given, and print what the .expected file holds. One example
+; breaks its budget on purpose, so that a check that cannot fail is seen.
+; Exit status: 0 met, 1 broken, 2 nothing usable measured, 3 bad input.
+
+(library
+ (name perf_budgets)
+ (modules perf_budgets)
+ (libraries yojson))
+
+(executable
+ (name perf_spans_reduce)
+ (modules perf_spans_reduce)
+ (libraries perf_budgets))
+
+; a divide within the minute, a failed one and one with nothing to do: exits 0
+(rule
+ (target divide-within-budget.out)
+ (deps budgets.json fixtures/divide-within-budget.ndjson)
+ (action
+  (with-stdout-to
+   %{target}
+   (with-accepted-exit-codes
+    0
+    (run
+     %{exe:perf_spans_reduce.exe}
+     --budgets
+     budgets.json
+     --budget
+     enabling-partitioning-mode-plus-creating-the-instances-completes-within-60-s-on-one-host
+     fixtures/divide-within-budget.ndjson)))))
+
+(rule
+ (alias runtest)
+ (package xapi)
+ (action
+  (diff fixtures/divide-within-budget.expected divide-within-budget.out)))
+
+; a failed divide over the minute: broken, with its time split: exits 1
+(rule
+ (target divide-over-budget.out)
+ (deps budgets.json fixtures/divide-over-budget.ndjson)
+ (action
+  (with-stdout-to
+   %{target}
+   (with-accepted-exit-codes
+    1
+    (run
+     %{exe:perf_spans_reduce.exe}
+     --budgets
+     budgets.json
+     --budget
+     enabling-partitioning-mode-plus-creating-the-instances-completes-within-60-s-on-one-host
+     fixtures/divide-over-budget.ndjson)))))
+
+(rule
+ (alias runtest)
+ (package xapi)
+ (action
+  (diff fixtures/divide-over-budget.expected divide-over-budget.out)))
+
+; 5 s sampling, with a gap inside the collector's dark window: exits 0
+(rule
+ (target cadence-within-budget.out)
+ (deps budgets.json fixtures/cadence-within-budget.json)
+ (action
+  (with-stdout-to
+   %{target}
+   (with-accepted-exit-codes
+    0
+    (run
+     %{exe:perf_spans_reduce.exe}
+     --budgets
+     budgets.json
+     --budget
+     per-slice-metric-polling-interval-60-s-aligned-with-existing-vgpu-polling
+     fixtures/cadence-within-budget.json)))))
+
+(rule
+ (alias runtest)
+ (package xapi)
+ (action
+  (diff fixtures/cadence-within-budget.expected cadence-within-budget.out)))
+
+; MUST BREAK: a mean gap near 1 s with one gap of 90 s: exits 1
+(rule
+ (target cadence-one-90s-gap.out)
+ (deps budgets.json fixtures/cadence-one-90s-gap.json)
+ (action
+  (with-stdout-to
+   %{target}
+   (with-accepted-exit-codes
+    1
+    (run
+     %{exe:perf_spans_reduce.exe}
+     --budgets
+     budgets.json
+     --budget
+     per-slice-metric-polling-interval-60-s-aligned-with-existing-vgpu-polling
+     fixtures/cadence-one-90s-gap.json)))))
+
+(rule
+ (alias runtest)
+ (package xapi)
+ (action
+  (diff fixtures/cadence-one-90s-gap.expected cadence-one-90s-gap.out)))
+
+; three starts in each arm, well within 5 s of each other: exits 0
+(rule
+ (target vm-start-arms.out)
+ (deps budgets.json fixtures/vm-start-arms.ndjson)
+ (action
+  (with-stdout-to
+   %{target}
+   (with-accepted-exit-codes
+    0
+    (run
+     %{exe:perf_spans_reduce.exe}
+     --budgets
+     budgets.json
+     --budget
+     mig-vm-boot-must-not-exceed-non-mig-vgpu-boot-by-more-than-5-s
+     fixtures/vm-start-arms.ndjson)))))
+
+(rule
+ (alias runtest)
+ (package xapi)
+ (action
+  (diff fixtures/vm-start-arms.expected vm-start-arms.out)))

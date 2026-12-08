@@ -1,0 +1,5 @@
+budget "enabling partitioning mode plus creating the instances completes within 60 s on one host" (our name: PERF-1)
+  gpu.divide: n=4 p50=12.400 s p95=41.000 s max=41.000 s, failed 1; excluded: unfinished 0, negative duration 0, nothing to do 1, owed 0
+    child gpu.divide.mode_on: n=4 p50=6.100 s p95=30.200 s max=30.200 s
+    child gpu.divide.create_instances: n=3 p50=7.500 s p95=8.100 s max=8.100 s
+verdict: PASS

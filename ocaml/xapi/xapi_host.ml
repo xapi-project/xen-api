@@ -3268,6 +3268,7 @@ let converge_partition_mode_answer ~held ~__context ~host ~pgpu =
   let mode_on () =
     set_mig_mode_gpumon_stopped ~held ~__context ~lock ~card:pgpu ~enable:true
   in
+  Gpu_divide_trace.with_divide ~__context ~host ~pgpu @@ fun traced ->
   C.converge_card ~gate
     ~occupied:(fun () ->
       Xapi_gpu_drain.card_occupied_by_shown_rows ~__context ~card:pgpu
@@ -3275,11 +3276,13 @@ let converge_partition_mode_answer ~held ~__context ~host ~pgpu =
     ~restore:(Xapi_gpu_partition_reconcile.restore ~__context ~self:pgpu)
     ~observe:(fun () -> read_gpu ~held ~__context ~lock ~card:pgpu)
     ~create_offered:(fun () -> check_create_offered_on_gpu ~held)
-    ~mode_on
-    ~create_instances:(fun instances ->
-      create_instances_on_gpu ~held ~__context ~lock ~card:pgpu ~instances
-    )
-    ~vf_enable:(enable_vfs ~__context ~pgpu)
+    ~mode_on:(traced.mode_on mode_on)
+    ~create_instances:
+      (traced.create_instances (fun instances ->
+           create_instances_on_gpu ~held ~__context ~lock ~card:pgpu ~instances
+       )
+      )
+    ~vf_enable:(traced.vf_enable (enable_vfs ~__context ~pgpu))
     ~record:(Xapi_gpu_drain.record ~__context ~card:pgpu)
 
 let converge_partition_mode ~held ~__context ~host ~pgpu ~retry =

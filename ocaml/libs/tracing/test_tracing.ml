@@ -205,10 +205,66 @@ let test_set_tracer_provider () =
   test_destroy_all_providers [uuid1; uuid2] ;
   assert_observe_mode false
 
+(* A span finished with attributes carries them, and they replace the span's
+   own of the same name; a span finished without keeps its own *)
+let test_finish_with_attributes () =
+  let open Tracing in
+  let _ = create_with (true, [], [], "finish-attributes", uuid1) in
+  ignore (Spans.since ()) ;
+  let start name =
+    match
+      Tracer.start ~tracer:(Tracer.get_tracer ~name)
+        ~attributes:[("kept", "start"); ("replaced", "start")]
+        ~name ~parent:None ()
+    with
+    | Ok (Some _ as span) ->
+        span
+    | Ok None | Error _ ->
+        Alcotest.fail "the enabled provider did not start a span"
+  in
+  let finished =
+    [
+      Tracer.finish
+        ~attributes:[("replaced", "end"); ("error.kind", "late")]
+        (start "with")
+    ; Tracer.finish
+        ~error:(Failure "late", Printexc.get_callstack 1)
+        ~attributes:[("error.kind", "late")]
+        (start "with-error")
+    ; Tracer.finish (start "without")
+    ]
+  in
+  List.iter
+    (function Ok (Some _) -> () | _ -> Alcotest.fail "a span did not finish")
+    finished ;
+  let spans, _ = Spans.since () in
+  let attributes name =
+    match List.filter (fun s -> Span.get_name s = name) spans with
+    | [span] ->
+        Span.get_attributes span
+    | _ ->
+        Alcotest.failf "expected one finished span %s" name
+  in
+  let value name key = List.assoc_opt key (attributes name) in
+  let check name key expected =
+    Alcotest.(check (option string))
+      (name ^ ": " ^ key)
+      expected (value name key)
+  in
+  check "with" "kept" (Some "start") ;
+  check "with" "replaced" (Some "end") ;
+  check "with" "error.kind" (Some "late") ;
+  check "with-error" "error.kind" (Some "late") ;
+  check "with-error" "error" (Some "true") ;
+  check "without" "replaced" (Some "start") ;
+  check "without" "error.kind" None ;
+  test_destroy_all_providers [uuid1]
+
 let test =
   [
     ("Create and destroy tracer providers", `Quick, test_create_and_destroy)
   ; ("Set tracer provider", `Quick, test_set_tracer_provider)
+  ; ("Finish a span with attributes", `Quick, test_finish_with_attributes)
   ]
 
 let () = Alcotest.run "Tracing library" [("trace providers", test)]

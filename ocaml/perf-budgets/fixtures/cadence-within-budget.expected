@@ -1,0 +1,8 @@
+budget "per-slice metric polling interval ≤ 60 s, aligned with existing vGPU polling" (our name: PERF-2)
+  window 600.000 s, collector stopped 80.000 s in 1 intervals; 2 series
+  series gpu_mig_gi_count_0000_3b_00_0: n=104, longest gap 85.000 s, longest while the collector ran 5.000 s, gaps over the limit inside the dark window 1
+  series gpu_mig_gi_vgpus_0000_3b_00_0_0_4: n=104, longest gap 85.000 s, longest while the collector ran 5.000 s, gaps over the limit inside the dark window 1
+  reference gpu_utilisation_0000_3b_00_0: sampled every 5.000 s
+    gpu_mig_gi_count_0000_3b_00_0: sampled every 5.000 s
+    gpu_mig_gi_vgpus_0000_3b_00_0_0_4: sampled every 5.000 s
+verdict: PASS

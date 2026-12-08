@@ -1,0 +1,8 @@
+budget "enabling partitioning mode plus creating the instances completes within 60 s on one host" (our name: PERF-1)
+  gpu.divide: n=2 p50=15.000 s p95=72.400 s max=72.400 s, failed 1; excluded: unfinished 0, negative duration 0, nothing to do 0, owed 0
+    child gpu.divide.mode_on: n=2 p50=2.100 s p95=6.000 s max=6.000 s
+    child gpu.divide.create_instances: n=2 p50=7.000 s p95=65.000 s max=65.000 s
+  over the limit, longest first (1):
+    span b201 of trace b2: 72.400 s = gpu.divide.mode_on 2.100 s + gpu.divide.create_instances 65.000 s + rest 5.300 s [failed: create_unknown]
+  the max of gpu.divide (n=2) is 72.400 s, over the limit of 60.000 s
+verdict: BREACH

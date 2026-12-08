@@ -1,0 +1,4 @@
+budget "MIG VM boot must not exceed non-MIG vGPU boot by more than 5 s" (our name: PERF-3)
+  vm-start, measured from the call of xe vm-start until it returns, timed outside the product, with both arms on the same host, guest image and SR: arm mig n=3, arm vgpu n=3; excluded: unfinished 0, negative duration 0, failed 0, in no arm of the two 0
+  mig minus vgpu: p50 +0.200 s, p95 +0.400 s (n=3 and n=3)
+verdict: PASS

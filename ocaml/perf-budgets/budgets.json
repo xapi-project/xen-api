@@ -1,0 +1,53 @@
+{
+  "about": "Timing budgets of the requirements for dividing NVIDIA GPUs (MIG). Each budget is keyed on the slug of the requirement's own words, which are stored with it: the requirements do not number their performance budgets, and local_id is our own name, which the requirement's authors do not use. A fourth budget, that the database operations for partition objects add no measurable latency to VM operations that do not use them, has no measurement and is not here.",
+  "budgets": [
+    {
+      "key": "enabling-partitioning-mode-plus-creating-the-instances-completes-within-60-s-on-one-host",
+      "bullet": "enabling partitioning mode plus creating the instances completes within 60 s on one host",
+      "local_id": "PERF-1",
+      "shape": "absolute",
+      "span": "gpu.divide",
+      "children": [
+        "gpu.divide.mode_on",
+        "gpu.divide.create_instances"
+      ],
+      "limit_seconds": 60,
+      "statistic": "max",
+      "min_samples": 1,
+      "exclude": [
+        {
+          "tag": "xs.gpu.divide.steps",
+          "value": "0",
+          "as": "nothing to do"
+        },
+        {
+          "tag": "xs.gpu.divide.outcome",
+          "value": "owed",
+          "as": "owed"
+        }
+      ]
+    },
+    {
+      "key": "per-slice-metric-polling-interval-60-s-aligned-with-existing-vgpu-polling",
+      "bullet": "per-slice metric polling interval ≤ 60 s, aligned with existing vGPU polling",
+      "local_id": "PERF-2",
+      "shape": "cadence",
+      "max_gap_seconds": 60,
+      "min_samples": 2,
+      "align_tolerance_seconds": 1
+    },
+    {
+      "key": "mig-vm-boot-must-not-exceed-non-mig-vgpu-boot-by-more-than-5-s",
+      "bullet": "MIG VM boot must not exceed non-MIG vGPU boot by more than 5 s",
+      "local_id": "PERF-3",
+      "shape": "differential",
+      "span": "vm-start",
+      "arm_tag": "xs.perf.arm",
+      "subject_arm": "mig",
+      "baseline_arm": "vgpu",
+      "limit_seconds": 5,
+      "min_samples": 3,
+      "boundary": "the call of xe vm-start until it returns, timed outside the product, with both arms on the same host, guest image and SR"
+    }
+  ]
+}
