@@ -77,9 +77,13 @@ type sriov_vgpu = {
   ; vgpu: API.ref_VGPU
   ; held: API.ref_PCI
   ; reserved: API.ref_PCI
+  ; held_pgpu: API.ref_PGPU
+  ; reserved_pgpu: API.ref_PGPU
 }
 
 let pf_address = "0000:41:00.0"
+
+let held_pf_address = "0000:81:00.0"
 
 let held_address = "0000:81:00.5"
 
@@ -105,11 +109,17 @@ let make_pool other_version =
 (* A VM with an SR-IOV vGPU, assigned a VF on [dest]. If [running], the VM
    runs on [source] and holds a VF there. *)
 let make_sriov_vgpu ~__context ?(running = true) ~source ~dest () =
-  let pci host pci_id = Test_common.make_pci ~__context ~host ~pci_id () in
+  let pci ?physical_function host pci_id =
+    Test_common.make_pci ~__context ?physical_function ~host ~pci_id ()
+  in
   let pf = pci dest pf_address in
-  let held = pci source held_address in
-  let reserved = pci dest reserved_address in
+  let held_pf = pci source held_pf_address in
+  let held = pci ~physical_function:held_pf source held_address in
+  let reserved = pci ~physical_function:pf dest reserved_address in
   let pgpu = Test_common.make_pgpu ~__context ~pCI:pf ~host:dest () in
+  let held_pgpu =
+    Test_common.make_pgpu ~__context ~pCI:held_pf ~host:source ()
+  in
   let power_state =
     if running then
       `Running
@@ -126,6 +136,7 @@ let make_sriov_vgpu ~__context ?(running = true) ~source ~dest () =
   in
   if running then (
     Db.VM.set_resident_on ~__context ~self:vm ~value:source ;
+    Db.VGPU.set_resident_on ~__context ~self:vgpu ~value:held_pgpu ;
     Db.VGPU.set_attached_PCI ~__context ~self:vgpu ~value:held ;
     Db.VGPU.set_PCI ~__context ~self:vgpu ~value:held ;
     Db.PCI.add_attached_VMs ~__context ~self:held ~value:vm
@@ -134,7 +145,7 @@ let make_sriov_vgpu ~__context ?(running = true) ~source ~dest () =
   Vgpuops.assign_virtual_function ~__context dest vm
     (Vgpuops.vgpu_of_ref ~__context vgpu)
     reserved ;
-  {vm; vgpu; held; reserved}
+  {vm; vgpu; held; reserved; held_pgpu; reserved_pgpu= pgpu}
 
 let check_ref = Alcotest.(check (Alcotest_comparators.ref ()))
 
@@ -197,6 +208,8 @@ let xenopsd_reports ~__context v address =
 (* What clear_reservations does on the coordinator *)
 let clear_reservation ~__context v =
   Db.VGPU.set_scheduled_to_be_assigned_to ~__context ~self:v.vgpu
+    ~value:Ref.null ;
+  Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self:v.vgpu
     ~value:Ref.null
 
 (* What the destination's pool_migrate_complete does, with xenopsd reporting
@@ -312,6 +325,10 @@ let test_lost_connection () =
   complete_on_localhost ~__context v reserved_address ;
   check_vgpu ~__context ~attached:v.reserved ~pci:v.reserved ~scheduled:Ref.null
     v ;
+  (* gpumon is asked for the vGPU on the PGPU named by VGPU.resident_on *)
+  Alcotest.(check (Alcotest_comparators.ref ()))
+    "VGPU.resident_on" v.reserved_pgpu
+    (Db.VGPU.get_resident_on ~__context ~self:v.vgpu) ;
   check_attached_pcis ~__context ~expected:[v.reserved] v ;
   check_no_pci_attached ~__context v
 

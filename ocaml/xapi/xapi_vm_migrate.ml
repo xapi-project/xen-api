@@ -604,8 +604,32 @@ let take_reserved_vfs ~__context ~vm =
       )
   )
 
-(* Point VGPU.attached_PCI, and the legacy VGPU.PCI, at the VFs on this host
-   that xenopsd reports for the VM's vGPUs *)
+(* Point VGPU.resident_on at the PGPU on this host that [vf] belongs to. The
+   xenopsd event only moves it when the coordinator still has it scheduled,
+   and it clears that when it loses its connection mid-migration. *)
+let set_vgpu_resident_on_pgpu_of ~__context ~localhost ~vm ~vgpu vf =
+  let pf = Db.PCI.get_physical_function ~__context ~self:vf in
+  let pgpu_of_pf =
+    if Db.is_valid_ref __context pf then
+      Db.Host.get_PGPUs ~__context ~self:localhost
+      |> List.find_opt (fun self -> Db.PGPU.get_PCI ~__context ~self = pf)
+    else
+      None
+  in
+  let current = Db.VGPU.get_resident_on ~__context ~self:vgpu in
+  match pgpu_of_pf with
+  | Some pgpu when pgpu <> current ->
+      debug "%s: VGPU %s of VM %s runs on PGPU %s; setting resident_on from %s"
+        __FUNCTION__ (Ref.string_of vgpu) (Ref.string_of vm)
+        (Ref.string_of pgpu) (Ref.string_of current) ;
+      Db.VGPU.set_resident_on ~__context ~self:vgpu ~value:pgpu ;
+      Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self:vgpu
+        ~value:Ref.null
+  | Some _ | None ->
+      ()
+
+(* Point VGPU.attached_PCI, the legacy VGPU.PCI and VGPU.resident_on at the
+   VFs on this host that xenopsd reports for the VM's vGPUs *)
 let set_vgpu_pcis_from_xenopsd ~__context ~vm xenops_vgpus =
   let localhost = Helpers.get_localhost ~__context in
   let vgpu_of_device =
@@ -636,17 +660,18 @@ let set_vgpu_pcis_from_xenopsd ~__context ~vm xenops_vgpus =
           let current = Db.VGPU.get_attached_PCI ~__context ~self:vgpu in
           let legacy = Db.VGPU.get_PCI ~__context ~self:vgpu in
           match List.assoc_opt address local_pcis with
-          | Some pci when pci <> current || pci <> legacy ->
-              debug
-                "%s: VGPU %s of VM %s uses VF %s; setting attached_PCI from %s \
-                 and PCI from %s"
-                __FUNCTION__ (Ref.string_of vgpu) (Ref.string_of vm)
-                (Ref.string_of pci) (Ref.string_of current)
-                (Ref.string_of legacy) ;
-              Db.VGPU.set_attached_PCI ~__context ~self:vgpu ~value:pci ;
-              Db.VGPU.set_PCI ~__context ~self:vgpu ~value:pci
-          | Some _ ->
-              ()
+          | Some pci ->
+              if pci <> current || pci <> legacy then (
+                debug
+                  "%s: VGPU %s of VM %s uses VF %s; setting attached_PCI from \
+                   %s and PCI from %s"
+                  __FUNCTION__ (Ref.string_of vgpu) (Ref.string_of vm)
+                  (Ref.string_of pci) (Ref.string_of current)
+                  (Ref.string_of legacy) ;
+                Db.VGPU.set_attached_PCI ~__context ~self:vgpu ~value:pci ;
+                Db.VGPU.set_PCI ~__context ~self:vgpu ~value:pci
+              ) ;
+              set_vgpu_resident_on_pgpu_of ~__context ~localhost ~vm ~vgpu pci
           | None ->
               warn "%s: VGPU %s of VM %s uses VF %s, which is not on this host"
                 __FUNCTION__ (Ref.string_of vgpu) (Ref.string_of vm)
