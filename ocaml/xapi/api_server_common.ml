@@ -127,12 +127,14 @@ module Actions = struct
         ~mark:Xapi_gpu_partition.mark_on_coordinator
 
     (* The GPU's host carries out a request that the coordinator stored: the
-       coordinator forwards [destroying] here. [present] is answered on the
-       coordinator and is not forwarded *)
+       coordinator forwards [destroying] here. [present] and [disabled] are
+       answered on the coordinator and are not forwarded *)
     let set_state_intent ~__context ~self ~value =
       match value with
       | `present ->
           cancel_destroy ~__context ~self
+      | `disabled ->
+          disable ~__context ~self
       | `destroying ->
           destroy_on_request ~__context ~self
             ~read:(Xapi_host.read_gpu ~lock:Xapi_pgpu.gpu_lock)

@@ -2324,6 +2324,203 @@ let test_a_cancel_before_a_stored_request_reaches_a_row_whose_card_is_gone_keeps
   Alcotest.(check bool) "the row is kept" true (row_exists ~__context row) ;
   check_intent ~__context "the cancel is kept" `present row
 
+(* The setter with the request [value], where nothing is read or written *)
+let set_intent_nowhere ~__context row ~value =
+  set_intent ~__context row ~value ~read:reads_nothing ~write:writes_nothing
+    ~hold:hold_never_taken
+
+(* Planted fault: a booking is admitted on a partition that is disabled *)
+let test_a_booking_on_a_disabled_partition_is_refused_and_its_vm_stays () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let vgpu = use ~__context card row in
+  set_intent_nowhere ~__context row ~value:`disabled ;
+  ( match books ~__context card row with
+  | _ ->
+      Alcotest.fail "the booking was not refused"
+  | exception Api_errors.Server_error (code, [_; reason; message])
+    when String.equal code Api_errors.gpu_partition_request_refused ->
+      Alcotest.(check string)
+        "the reason" P.Create_reason.partition_disabled reason ;
+      Alcotest.(check bool)
+        "the message names the partition and the way out" true
+        (Astring.String.is_infix
+           ~affix:
+             (Printf.sprintf "the partition %s is disabled"
+                (Db.GPU_partition.get_uuid ~__context ~self:row)
+             )
+           message
+        && Astring.String.is_infix ~affix:"state intent to present" message
+        )
+  ) ;
+  Alcotest.check
+    (Alcotest_comparators.ref ())
+    "the VGPU stays on the partition" row
+    (Db.VGPU.get_resident_on_partition ~__context ~self:vgpu) ;
+  check_intent ~__context "the intent is kept" `disabled row
+
+(* Planted fault: the evaluation finds a disabled row to destroy *)
+let test_a_disabled_partition_is_not_destroyed_when_its_vm_stops () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  let vgpu = use ~__context card row in
+  set_intent_nowhere ~__context row ~value:`disabled ;
+  Db.VGPU.destroy ~__context ~self:vgpu ;
+  let wakes = ref 0 in
+  P.set_evaluation_waker (fun () -> incr wakes) ;
+  Fun.protect
+    ~finally:(fun () -> P.set_evaluation_waker ignore)
+    (fun () -> P.wake_evaluation_if_waiting ~__context) ;
+  Alcotest.(check int) "the evaluation is not asked for" 0 !wakes ;
+  Alcotest.check settled_or_retry "nothing is owed" `Settled
+    (finish ~__context card ~read:reads_nothing ~write:writes_nothing ()) ;
+  Alcotest.(check bool) "the row is kept" true (row_exists ~__context row) ;
+  check_intent ~__context "the intent is kept" `disabled row
+
+(* Planted fault: a request to present is refused on a disabled partition *)
+let test_intent_present_takes_a_disabled_partition_back_and_books_again () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  set_intent_nowhere ~__context row ~value:`disabled ;
+  set_intent_nowhere ~__context row ~value:`present ;
+  check_intent ~__context "the intent is present" `present row ;
+  Alcotest.check
+    (Alcotest_comparators.ref ())
+    "a VGPU is booked on the row" row
+    (books ~__context card row)
+
+(* Planted fault: a stored request to destroy stays when the partition is
+   disabled *)
+let test_a_stored_request_changed_to_disabled_is_not_destroyed () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context ~host:(Helpers.get_localhost ~__context) () in
+  let row = make_row ~__context card in
+  let vgpu = use ~__context card row in
+  set_intent_nowhere ~__context row ~value:`destroying ;
+  set_intent_nowhere ~__context row ~value:`disabled ;
+  check_intent ~__context "the request is taken back" `disabled row ;
+  Db.VGPU.destroy ~__context ~self:vgpu ;
+  Alcotest.check settled_or_retry "nothing is owed" `Settled
+    (finish ~__context card ~read:reads_nothing ~write:writes_nothing ()) ;
+  Alcotest.(check bool) "the row is kept" true (row_exists ~__context row)
+
+(* Planted fault: the change to disabled does not check that the partition is
+   being destroyed *)
+let test_the_change_to_disabled_is_refused_while_the_partition_is_being_destroyed
+    () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  mark ~__context row ;
+  Db.GPU_partition.set_state_intent ~__context ~self:row ~value:`present ;
+  ( match set_intent_nowhere ~__context row ~value:`disabled with
+  | () ->
+      Alcotest.fail "the change was not refused"
+  | exception Api_errors.Server_error (code, [_; reason; _])
+    when String.equal code Api_errors.gpu_partition_request_refused ->
+      Alcotest.(check string)
+        "the reason" P.Create_reason.destroy_in_progress reason
+  ) ;
+  check_intent ~__context "nothing was stored" `present row
+
+(* Planted fault: the whole-card scope refuses the change to disabled *)
+let test_the_change_to_disabled_is_allowed_under_the_whole_card_scope () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Test_gpu_partition_helper.with_write_scope Xapi_globs.Whole_card (fun () ->
+      set_intent_nowhere ~__context row ~value:`disabled
+  ) ;
+  check_intent ~__context "the intent is disabled" `disabled row
+
+(* Planted fault: a refused plain destroy gives back present for a disabled row *)
+let test_a_refused_plain_destroy_of_a_disabled_partition_gives_disabled_back ()
+    =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.GPU_partition.set_state_intent ~__context ~self:row ~value:`disabled ;
+  let calls = ref [] in
+  ( match
+      destroy ~__context ~self:row
+        ~read:(reads_in_turn [Ok (shows_the_row ())])
+        ~write:(writes helper_refuses calls)
+        ~hold:holds
+    with
+  | () ->
+      Alcotest.fail "the destroy was not refused"
+  | exception Api_errors.Server_error _ ->
+      ()
+  ) ;
+  Alcotest.check removed "the card was written once" [(47, 0)] !calls ;
+  check_intent ~__context "the intent is given back" `disabled row
+
+(* Planted fault: a request to destroy a disabled partition is not stored *)
+let test_intent_destroying_on_an_unused_disabled_partition_is_destroyed_in_the_call
+    () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  set_intent_nowhere ~__context row ~value:`disabled ;
+  let calls = ref [] in
+  set_intent ~__context row ~value:`destroying
+    ~read:(reads_in_turn [Ok (shows_the_row ()); Ok (none_carved ())])
+    ~write:(writes Reported calls) ~hold:holds ;
+  Alcotest.check removed "the card's own profile id is written" [(47, 0)] !calls ;
+  Alcotest.(check bool) "the row is deleted" false (row_exists ~__context row)
+
+(* Planted fault: the host that carries out the request takes a row that was
+   changed to disabled meanwhile *)
+let test_a_change_to_disabled_between_a_forwarded_request_and_the_card_hosts_take_keeps_the_row
+    () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  P.set_state_intent ~__context ~self:row ~value:`destroying ~forward:(fun () ->
+      P.set_state_intent ~__context ~self:row ~value:`disabled
+        ~forward:(fun () ->
+          Alcotest.fail "a change to disabled is not forwarded"
+      ) ;
+      destroy_on_request ~__context row ~read:reads_nothing
+        ~write:writes_nothing ~hold:holds
+  ) ;
+  Alcotest.(check bool) "the row is kept" true (row_exists ~__context row) ;
+  check_state ~__context "the state is present" `present row ;
+  check_intent ~__context "the change is kept" `disabled row
+
+(* Planted fault: the host that carries out the request deletes a row whose GPU is
+   gone although the partition was disabled meanwhile *)
+let test_a_change_to_disabled_before_a_stored_request_reaches_a_row_whose_card_is_gone_keeps_the_row
+    () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  P.set_state_intent ~__context ~self:row ~value:`destroying ~forward:(fun () ->
+      P.set_state_intent ~__context ~self:row ~value:`disabled
+        ~forward:(fun () ->
+          Alcotest.fail "a change to disabled is not forwarded"
+      ) ;
+      Db.PGPU.destroy ~__context ~self:card.pgpu ;
+      destroy_on_request ~__context row ~read:reads_nothing
+        ~write:writes_nothing ~hold:hold_never_taken
+  ) ;
+  Alcotest.(check bool) "the row is kept" true (row_exists ~__context row) ;
+  check_intent ~__context "the change is kept" `disabled row
+
+(* Planted fault: the forwarder sends a change to disabled to the GPU's host *)
+let test_the_forwarder_does_not_forward_a_change_to_disabled () =
+  let __context = Test_common.make_test_database () in
+  (* the card is on a host other than the coordinator: a call that was forwarded
+     would fail *)
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Api_server_common.Forwarder.GPU_partition.set_state_intent ~__context
+    ~self:row ~value:`disabled ;
+  check_intent ~__context "the intent is disabled" `disabled row
+
 (* The coordinator's mark is a compare-and-set: a writer that came between the
    card host's read and the mark is not overwritten. Planted fault: the
    coordinator marks without comparing what the host read *)
@@ -2496,6 +2693,26 @@ let test_a_failed_call_for_the_mark_is_asked_again () =
     ) ;
   check_state ~__context "the row is not marked" `present row ;
   check_intent ~__context "the request stays" `destroying row
+
+(* A change to disabled that came between the card host's read and the mark is
+   not overwritten either. Planted fault: the coordinator treats a row that was
+   disabled since it was read as still asked to be destroyed *)
+let test_a_mark_refused_because_the_row_was_disabled_since_it_was_read_leaves_it_disabled
+    () =
+  let __context = Test_common.make_test_database () in
+  let card = make_card ~__context () in
+  let row = make_row ~__context card in
+  Db.GPU_partition.set_state_intent ~__context ~self:row ~value:`destroying ;
+  let disabled_first ~__context ~self before =
+    Db.GPU_partition.set_state_intent ~__context ~self ~value:`disabled ;
+    P.mark_on_coordinator ~__context ~self before
+  in
+  let calls = ref [] in
+  destroy_on_request_with_mark ~mark:disabled_first ~__context row
+    ~read:(reads shows_the_row) ~write:(writes Reported calls) ~hold:holds ;
+  Alcotest.check removed "nothing is written to the card" [] !calls ;
+  check_state ~__context "the row is not marked" `present row ;
+  check_intent ~__context "the row stays disabled" `disabled row
 
 let test =
   [
@@ -2870,6 +3087,53 @@ let test =
     , `Quick
     , test_the_setter_is_refused_while_the_partition_is_being_destroyed
     )
+  ; ( "a booking on a disabled partition is refused and its VM stays"
+    , `Quick
+    , test_a_booking_on_a_disabled_partition_is_refused_and_its_vm_stays
+    )
+  ; ( "a disabled partition is not destroyed when its VM stops"
+    , `Quick
+    , test_a_disabled_partition_is_not_destroyed_when_its_vm_stops
+    )
+  ; ( "intent present takes a disabled partition back and books again"
+    , `Quick
+    , test_intent_present_takes_a_disabled_partition_back_and_books_again
+    )
+  ; ( "a stored request changed to disabled is not destroyed"
+    , `Quick
+    , test_a_stored_request_changed_to_disabled_is_not_destroyed
+    )
+  ; ( "the change to disabled is refused while the partition is being destroyed"
+    , `Quick
+    , test_the_change_to_disabled_is_refused_while_the_partition_is_being_destroyed
+    )
+  ; ( "the change to disabled is allowed under the whole-card scope"
+    , `Quick
+    , test_the_change_to_disabled_is_allowed_under_the_whole_card_scope
+    )
+  ; ( "a refused plain destroy of a disabled partition gives disabled back"
+    , `Quick
+    , test_a_refused_plain_destroy_of_a_disabled_partition_gives_disabled_back
+    )
+  ; ( "intent destroying on an unused disabled partition is destroyed in the \
+       call"
+    , `Quick
+    , test_intent_destroying_on_an_unused_disabled_partition_is_destroyed_in_the_call
+    )
+  ; ( "a change to disabled between a forwarded request and the card host's \
+       take keeps the row"
+    , `Quick
+    , test_a_change_to_disabled_between_a_forwarded_request_and_the_card_hosts_take_keeps_the_row
+    )
+  ; ( "a change to disabled before a stored request reaches a row whose card \
+       is gone keeps the row"
+    , `Quick
+    , test_a_change_to_disabled_before_a_stored_request_reaches_a_row_whose_card_is_gone_keeps_the_row
+    )
+  ; ( "the forwarder does not forward a change to disabled"
+    , `Quick
+    , test_the_forwarder_does_not_forward_a_change_to_disabled
+    )
   ; ( "a cancel before a stored request reaches a row whose card is gone keeps \
        the row"
     , `Quick
@@ -2908,5 +3172,10 @@ let test =
   ; ( "a failed call for the mark is asked again"
     , `Quick
     , test_a_failed_call_for_the_mark_is_asked_again
+    )
+  ; ( "a mark refused because the row was disabled since it was read leaves it \
+       disabled"
+    , `Quick
+    , test_a_mark_refused_because_the_row_was_disabled_since_it_was_read_leaves_it_disabled
     )
   ]

@@ -199,15 +199,28 @@ let same_intent a b =
     match (b : API.gpu_partition_state_intent) with
     | `present ->
         true
+    | `disabled ->
+        false
+    | `destroying ->
+        false
+  )
+  | `disabled -> (
+    match (b : API.gpu_partition_state_intent) with
+    | `present ->
+        false
+    | `disabled ->
+        true
     | `destroying ->
         false
   )
   | `destroying -> (
     match (b : API.gpu_partition_state_intent) with
-    | `destroying ->
-        true
     | `present ->
         false
+    | `disabled ->
+        false
+    | `destroying ->
+        true
   )
 
 (* What the row says now, [None] when it is gone *)
@@ -625,7 +638,7 @@ let take_for_destroy ~__context ~card ~card_occupied ~mark self =
   match read_before ~__context ~self with
   | None ->
       None
-  | Some {intent= `present; _} ->
+  | Some {intent= `present | `disabled; _} ->
       None
   | Some ({intent= `destroying; _} as before) -> (
       if not (ready_to_finish ~__context ~card ~card_occupied self) then
@@ -739,7 +752,7 @@ let destroy_on_request ~__context ~self ~read ~write ~hold ~card_occupied ~mark
             match Db.GPU_partition.get_state_intent ~__context ~self with
             | `destroying ->
                 Db.GPU_partition.destroy ~__context ~self
-            | `present ->
+            | `present | `disabled ->
                 ()
       )
     )
@@ -786,6 +799,8 @@ module Create_reason = struct
   let destroy_requested = "destroy_requested"
 
   let destroy_in_progress = "destroy_in_progress"
+
+  let partition_disabled = "partition_disabled"
 end
 
 let request_refused ~card reason message =
@@ -835,13 +850,24 @@ let assert_not_destroying ~__context ~self =
   | `present | `pending ->
       ()
 
-(* [present] takes a stored request back. One step under the global lock, which
-   bookings are written under *)
-let cancel_destroy ~__context ~self =
+(* One step under the global lock, which bookings are written under: the
+   intent is set unless the row is being destroyed *)
+let store_unless_destroying ~__context ~self value =
   Helpers.with_global_lock (fun () ->
       assert_not_destroying ~__context ~self ;
-      Db.GPU_partition.set_state_intent ~__context ~self ~value:`present
+      Db.GPU_partition.set_state_intent ~__context ~self ~value
   )
+
+(* [present] takes a stored request back *)
+let cancel_destroy ~__context ~self =
+  store_unless_destroying ~__context ~self `present
+
+(* [disabled] keeps the row and refuses new bookings on it, and takes a stored
+   request back: the host's evaluation never destroys the row. The GPU's host
+   has nothing to do, so this is never forwarded, and the whole-card write
+   scope does not refuse it: nothing is written to the card *)
+let disable ~__context ~self =
+  store_unless_destroying ~__context ~self `disabled
 
 (* What a request to destroy the row did, under the global lock *)
 type requested = Stored | Free
@@ -862,16 +888,18 @@ let request_destroying ~__context ~self =
   )
 
 (* The request that the partition is, or is not, destroyed, on the
-   coordinator. [destroying] is stored, and while a VGPU uses the partition
-   that is all; otherwise [forward] sends the request, not a destroy, to the
-   GPU's host, which carries it out only if it is still asked, as its
-   evaluation does. The global lock is released before [forward] runs. A
-   refusal that leaves the card as it was keeps the request, which the host's
-   evaluation carries out *)
+   coordinator. [present] and [disabled] are only written. [destroying] is
+   stored, and while a VGPU uses the partition that is all; otherwise [forward]
+   sends the request, not a destroy, to the GPU's host, which carries it out
+   only if it is still asked, as its evaluation does. The global lock is
+   released before [forward] runs. A refusal that leaves the card as it was
+   keeps the request, which the host's evaluation carries out *)
 let set_state_intent ~__context ~self ~value ~forward =
   match value with
   | `present ->
       cancel_destroy ~__context ~self
+  | `disabled ->
+      disable ~__context ~self
   | `destroying -> (
       assert_scope_allows_waiting ~__context ~self ;
       match request_destroying ~__context ~self with
@@ -1298,6 +1326,16 @@ let assert_intent_present ~__context ~card partition =
               (Db.GPU_partition.get_uuid ~__context ~self:partition)
            )
         )
+  | `disabled ->
+      raise
+        (request_refused ~card Create_reason.partition_disabled
+           (Printf.sprintf
+              "the partition %s is disabled; a VGPU is booked only on a \
+               partition that is present: set its state intent to present to \
+               book on it"
+              (Db.GPU_partition.get_uuid ~__context ~self:partition)
+           )
+        )
 
 let assert_partition_present ~__context ~card partition =
   assert_state_present ~__context ~card partition ;
@@ -1385,7 +1423,7 @@ let abort_booking ~__context ~vgpu =
             __FUNCTION__ (Ref.string_of partition)
             (Db.Host.get_uuid ~__context ~self:host)
             (Db.Host.get_uuid ~__context ~self:host)
-      | Some _, Some {intent= `present | `destroying; _} ->
+      | Some _, Some {intent= `present | `disabled | `destroying; _} ->
           ()
       | Some _, None ->
           ()
@@ -1507,7 +1545,7 @@ let rows_asked_to_destroy ~__context ~host =
           match Db.GPU_partition.get_state_intent ~__context ~self with
           | `destroying ->
               Some (self, card)
-          | `present ->
+          | `present | `disabled ->
               None
       )
   )

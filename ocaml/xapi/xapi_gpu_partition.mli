@@ -241,6 +241,10 @@ val set_state_intent :
     partition is, or is not, destroyed, as the coordinator takes it.
     - [`present]: takes a stored request back; refused with
       [destroy_in_progress] once the row is [destroying];
+    - [`disabled]: keeps the row and refuses new bookings on it, and takes a
+      stored request back, so the host's evaluation never destroys it; refused
+      with [destroy_in_progress] once the row is [destroying]; allowed under the
+      whole-card write scope; never forwarded;
     - [`destroying]: refused with [destroy_in_progress] once the row is
       [destroying], as the cancel is, so that a request is never reported made
       while a call that is under way may give its mark back; refused with
@@ -295,7 +299,12 @@ val destroy_on_request :
     the host, before anything is read. *)
 
 val cancel_destroy : __context:Context.t -> self:API.ref_GPU_partition -> unit
-(** The [`present] half of {!set_state_intent}: takes a stored request back. *)
+(** The [`present] arm of {!set_state_intent}: takes a stored request back. *)
+
+val disable : __context:Context.t -> self:API.ref_GPU_partition -> unit
+(** The [`disabled] arm of {!set_state_intent}: keeps the row, refuses new
+    bookings on it and takes a stored request back; refused with
+    [destroy_in_progress] once the row is [destroying]. *)
 
 (** Why the helper's command that removes a partition did not remove it *)
 type stopped =
@@ -447,6 +456,8 @@ module Create_reason : sig
   val destroy_requested : string
 
   val destroy_in_progress : string
+
+  val partition_disabled : string
 end
 
 val assert_card_enabled :

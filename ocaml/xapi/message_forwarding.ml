@@ -6502,7 +6502,12 @@ functor
          which takes the row and destroys it, as its evaluation does. The
          DB-only cancel is refused during an update or an upgrade by the same
          rule as the whole call, and a stored request can be taken back after
-         the upgrade *)
+         the upgrade. [present] and [disabled] are answered on the coordinator
+         and are not forwarded. The check that partitioning can be enabled is
+         kept for [disabled] as well as [destroying]: hosts not yet upgraded
+         cannot read the value (the generated of_string fails on a value it
+         does not know), so the call is refused only during an upgrade or with
+         mixed host versions, before anything is written *)
       let set_state_intent ~__context ~self ~value =
         info
           "GPU_partition.set_state_intent: gpu_partition = '%s'; value = '%s'"

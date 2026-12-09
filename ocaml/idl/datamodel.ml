@@ -8334,6 +8334,10 @@ let gpu_partition_state_intent =
         , "The partition is to be destroyed: it is destroyed as soon as no VM \
            uses it"
         )
+      ; ( "disabled"
+        , "The partition is kept, and no new VGPU is booked on it; a VM that \
+           uses it keeps running"
+        )
       ]
     )
 
@@ -8437,15 +8441,18 @@ module GPU_partition = struct
   let set_state_intent =
     call ~name:"set_state_intent" ~lifecycle:[]
       ~doc:
-        "Ask for the partition to be destroyed, or take the request back. \
-         [destroying] destroys the partition at once when no VM uses it; \
-         otherwise the request is stored, the partition accepts no new VGPU, \
-         and the host destroys it once no VM uses it. If the call fails after \
-         the request is stored, or the host is busy, the request stays stored \
-         and the host carries it out. Where the host's write scope is \
-         whole-card it is refused: destroy the partition by setting the \
-         partition mode intent of its pGPU instead. [present] takes a stored \
-         request back; it is refused once the partition is being destroyed."
+        "Ask for the partition to be destroyed, or take the request back, or \
+         disable it. [destroying] destroys the partition at once when no VM \
+         uses it; otherwise the request is stored, the partition accepts no \
+         new VGPU, and the host destroys it once no VM uses it. If the call \
+         fails after the request is stored, or the host is busy, the request \
+         stays stored and the host carries it out. Where the host's write \
+         scope is whole-card it is refused: destroy the partition by setting \
+         the partition mode intent of its pGPU instead. [present] takes a \
+         stored request back, and also ends [disabled]. [disabled] keeps the \
+         partition and refuses new VGPUs on it; it also takes a stored request \
+         back. Both are refused once the partition is being destroyed, and \
+         neither is refused under the whole-card write scope."
       ~params:
         [
           (Ref _gpu_partition, "self", "The partition")
@@ -8530,8 +8537,8 @@ module GPU_partition = struct
              partition is being destroyed"
         ; field ~qualifier:DynamicRO ~ty:gpu_partition_state_intent
             ~lifecycle:[] ~default_value:(Some (VEnum "present")) "state_intent"
-            "Whether the partition is to stay, or is to be destroyed as soon \
-             as no VM uses it"
+            "Whether the partition is to stay; to stay with no new VGPU booked \
+             on it; or to be destroyed as soon as no VM uses it"
         ; field ~qualifier:StaticRO ~ty:gpu_partition_managed_by ~lifecycle:[]
             ~default_value:(Some (VEnum "manual")) "managed_by"
             "Who manages this partition: an administrator, xapi, or another \
