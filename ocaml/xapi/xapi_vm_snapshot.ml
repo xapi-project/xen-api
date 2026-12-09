@@ -233,6 +233,54 @@ module VBDSet = Set.Make (struct
   let compare = Ref.compare
 end)
 
+(* After [snapshot_disk] of a snapshot of [vm] has been cloned into a new disk
+   of [vm], return the VDIs whose snapshot_of must move from [previous] (the
+   old snapshot_of of [snapshot_disk]) to the new disk.
+
+   Only VDIs that belong to [vm] may move. Updating every VDI that has
+   [previous] would join the snapshots of unrelated VMs, for example all those
+   with a null snapshot_of, to this VM's disk. A later revert of one of those
+   VMs then does not find its own disk pointed at, and leaves it in the SR
+   (CA-434073).
+
+   - [previous] is a disk of [vm] that the revert replaced: every snapshot of
+     that disk now refers to the new disk, except the disks of snapshots of
+     other VMs.
+   - otherwise: only the snapshot disks of [vm] that share [previous]. A null
+     [previous] matches nothing but [snapshot_disk]. *)
+let vdis_to_repoint ~__context ~vm ~snapshot_disk ~previous ~replaced_disks =
+  let snapshot_owners vdi =
+    Db.VDI.get_VBDs ~__context ~self:vdi
+    |> List.filter_map (fun vbd ->
+        let owner = Db.VBD.get_VM ~__context ~self:vbd in
+        if
+          Db.is_valid_ref __context owner
+          && Db.VM.get_is_a_snapshot ~__context ~self:owner
+        then
+          Some (Db.VM.get_snapshot_of ~__context ~self:owner)
+        else
+          None
+    )
+  in
+  let pointing_at_previous () =
+    let open Xapi_database.Db_filter_types in
+    Db.VDI.get_refs_where ~__context
+      ~expr:(Eq (Field "snapshot_of", Literal (Ref.string_of previous)))
+  in
+  let others =
+    if VDISet.mem previous replaced_disks then
+      pointing_at_previous ()
+      |> List.filter (fun vdi ->
+          List.for_all (fun of_vm -> of_vm = vm) (snapshot_owners vdi)
+      )
+    else if previous = Ref.null then
+      []
+    else
+      pointing_at_previous ()
+      |> List.filter (fun vdi -> List.mem vm (snapshot_owners vdi))
+  in
+  VDISet.of_list (snapshot_disk :: others) |> VDISet.elements
+
 let revert_vbds ~__context ~rpc ~session_id ~snapshot ~vm =
   let get_snapshot_of vdi = Db.VDI.get_snapshot_of ~__context ~self:vdi in
 
@@ -392,22 +440,13 @@ let revert_vbds ~__context ~rpc ~session_id ~snapshot ~vm =
     debug "%s: Updating the snapshot_of fields for relevant VDIs" __FUNCTION__ ;
 
   List.iter
-    (fun ((_, cloned_disk, _), snapshot_of) ->
-      (* For each snapshot disk which was just cloned:
-         1) Find the value of snapshot_of
-         2) Find all snapshots with the same snapshot_of
-         3) Update each of these snapshots so that their snapshot_of points
-            to the new cloned disk. *)
-      let open Xapi_database.Db_filter_types in
-      let all_snaps_in_tree =
-        Db.VDI.get_refs_where ~__context
-          ~expr:(Eq (Field "snapshot_of", Literal (Ref.string_of snapshot_of)))
-      in
-      List.iter
-        (fun snapshot ->
-          Db.VDI.set_snapshot_of ~__context ~self:snapshot ~value:cloned_disk
-        )
-        all_snaps_in_tree
+    (fun ((snap_vbd, cloned_disk, _), previous) ->
+      let snapshot_disk = Db.VBD.get_VDI ~__context ~self:snap_vbd in
+      vdis_to_repoint ~__context ~vm ~snapshot_disk ~previous
+        ~replaced_disks:vm_disks_to_be_destroyed
+      |> List.iter (fun self ->
+          Db.VDI.set_snapshot_of ~__context ~self ~value:cloned_disk
+      )
     )
     cloned_disks ;
   debug "Cloning the suspend VDI if needed" ;
