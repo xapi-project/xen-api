@@ -56,6 +56,16 @@ let test_a_start_on_a_present_row_passes_its_instance_id () =
     "other=1,mig-gpu-instance-id=3"
     (start_args ~__context ~scheduled:row "other=1")
 
+(* Planted fault: the start checks the request as well as the state, so a VM booked
+   before the request cannot start *)
+let test_a_start_on_a_row_asked_to_be_destroyed_passes_its_instance_id () =
+  let __context = Test_common.make_test_database () in
+  let _, row = card_with_row ~__context 3L in
+  Db.GPU_partition.set_state_intent ~__context ~self:row ~value:`destroying ;
+  Alcotest.(check string)
+    "the id is added" "mig-gpu-instance-id=3"
+    (start_args ~__context ~scheduled:row "")
+
 (* Fault: an unbooked VGPU also gets an id, or loses its arguments *)
 let test_a_start_on_no_row_passes_the_extra_args_as_they_are () =
   let __context = Test_common.make_test_database () in
@@ -140,6 +150,10 @@ let test =
     ( "a start on a present row passes its GPU-instance id"
     , `Quick
     , test_a_start_on_a_present_row_passes_its_instance_id
+    )
+  ; ( "a start on a row asked to be destroyed passes its GPU-instance id"
+    , `Quick
+    , test_a_start_on_a_row_asked_to_be_destroyed_passes_its_instance_id
     )
   ; ( "a start on no row passes the extra_args as they are"
     , `Quick

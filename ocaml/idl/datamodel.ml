@@ -8323,6 +8323,20 @@ let gpu_partition_state =
       ]
     )
 
+(** What an administrator has asked for the partition. Lists every value from
+    the first release on, like the enums around it. *)
+let gpu_partition_state_intent =
+  Enum
+    ( "gpu_partition_state_intent"
+    , [
+        ("present", "The partition is to stay on the pGPU")
+      ; ( "destroying"
+        , "The partition is to be destroyed: it is destroyed as soon as no VM \
+           uses it"
+        )
+      ]
+    )
+
 (** Who manages a GPU_partition row. Lists every value from the first release
     on, like the enum above. *)
 let gpu_partition_managed_by =
@@ -8420,11 +8434,63 @@ module GPU_partition = struct
           ]
       ~allowed_roles:_R_POOL_OP ()
 
+  let set_state_intent =
+    call ~name:"set_state_intent" ~lifecycle:[]
+      ~doc:
+        "Ask for the partition to be destroyed, or take the request back. \
+         [destroying] destroys the partition at once when no VM uses it; \
+         otherwise the request is stored, the partition accepts no new VGPU, \
+         and the host destroys it once no VM uses it. If the call fails after \
+         the request is stored, or the host is busy, the request stays stored \
+         and the host carries it out. Where the host's write scope is \
+         whole-card it is refused: destroy the partition by setting the \
+         partition mode intent of its pGPU instead. [present] takes a stored \
+         request back; it is refused once the partition is being destroyed."
+      ~params:
+        [
+          (Ref _gpu_partition, "self", "The partition")
+        ; (gpu_partition_state_intent, "value", "The request")
+        ]
+      ~errs:
+        Api_errors.
+          [
+            not_supported_during_upgrade
+          ; other_operation_in_progress
+          ; gpu_partition_helper_unavailable
+          ; gpu_partition_request_refused
+          ; gpu_partition_operation_incomplete
+          ; gpu_partition_in_use_by_vm
+          ; host_offline
+          ]
+      ~allowed_roles:_R_POOL_OP ()
+
+  let mark_destroying =
+    call ~name:"mark_destroying" ~lifecycle:[]
+      ~doc:
+        "Internal: run on the coordinator by the host of the partition's GPU. \
+         Marks the partition as being destroyed when it still has the expected \
+         state and state intent, and no VM uses it; gives whether it did."
+      ~params:
+        [
+          (Ref _gpu_partition, "self", "The partition")
+        ; (gpu_partition_state, "expected_state", "The state it was read in")
+        ; ( gpu_partition_state_intent
+          , "expected_state_intent"
+          , "The state intent it was read with"
+          )
+        ]
+      ~result:
+        (Bool, "Whether the partition was marked: false when it has changed")
+      ~errs:Api_errors.[gpu_partition_in_use_by_vm]
+      ~hide_from_docs:true ~pool_internal:true ~allowed_roles:_R_LOCAL_ROOT_ONLY
+      ()
+
   let t =
     create_obj ~name:_gpu_partition
       ~descr:"A hardware partition of a physical GPU (pGPU)" ~doccomments:[]
       ~gen_constructor_destructor:false ~gen_events:true ~in_db:true
-      ~lifecycle:[] ~messages:[create; destroy]
+      ~lifecycle:[]
+      ~messages:[create; destroy; set_state_intent; mark_destroying]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
       ~contents:
@@ -8462,6 +8528,10 @@ module GPU_partition = struct
             ~default_value:(Some (VEnum "present")) "state"
             "Whether the pGPU's last read showed this partition, or the \
              partition is being destroyed"
+        ; field ~qualifier:DynamicRO ~ty:gpu_partition_state_intent
+            ~lifecycle:[] ~default_value:(Some (VEnum "present")) "state_intent"
+            "Whether the partition is to stay, or is to be destroyed as soon \
+             as no VM uses it"
         ; field ~qualifier:StaticRO ~ty:gpu_partition_managed_by ~lifecycle:[]
             ~default_value:(Some (VEnum "manual")) "managed_by"
             "Who manages this partition: an administrator, xapi, or another \

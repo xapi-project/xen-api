@@ -1339,8 +1339,8 @@ let owed_setup () =
     ~value:`enabled ;
   __context
 
-let evaluate_owed ?(start_sync = `Synced) ?(retry = ignore) ?read ~__context
-    ~converge ~turn_off () =
+let evaluate_owed ?(start_sync = `Synced) ?(retry = ignore) ?read
+    ?finish_destroys ~__context ~converge ~turn_off () =
   let lock =
     Gpu_lock.create
       ~dir:(Test_common.unused_path ())
@@ -1359,8 +1359,8 @@ let evaluate_owed ?(start_sync = `Synced) ?(retry = ignore) ?read ~__context
         with_gpu_lock_engaged ~engaged:true ~exists:true (fun () ->
             Gpu_lock.Gate.set_key lock ~timeout:Mtime.Span.(5 * s) Gpu_lock.On
             |> Result.iter_error (fun r -> Alcotest.fail (Gpu_lock.describe r)) ;
-            Xapi_host.sync_gpu_partitioning_on ?read ~converge ~turn_off ~lock
-              ~retry ~__context ()
+            Xapi_host.sync_gpu_partitioning_on ?read ~converge ~turn_off
+              ?finish_destroys ~lock ~retry ~__context ()
             |> ignore
         )
       )
@@ -1391,6 +1391,66 @@ let the_evaluation_leaves_a_card_whose_request_is_applied_alone () =
   evaluate_owed ~__context ~converge ~turn_off:(not_called "turn_off") () ;
   Alcotest.(check int) "not converged" 0 !calls ;
   Alcotest.(check int64) "applied as before" 2L (applied ~__context pgpu)
+
+(* The evaluation's finish of the destroys that are asked for. [finish_destroys]
+   stands in for the host's, and answers what the test says *)
+let counted_finish answer =
+  let calls = ref 0 in
+  ((fun ~held:_ -> incr calls ; answer), calls)
+
+(* Planted fault: the evaluation does not run [finish_destroys] *)
+let the_evaluation_finishes_the_destroys_that_are_asked_for () =
+  let __context = owed_setup () in
+  let (_ : API.ref_PGPU) = owed_card ~__context ~requested:2L ~applied:2L () in
+  let finish_destroys, calls = counted_finish `Settled in
+  let retries = ref 0 in
+  evaluate_owed ~__context ~finish_destroys
+    ~retry:(fun () -> incr retries)
+    ~converge:(not_called "converge") ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int) "finished once" 1 !calls ;
+  Alcotest.(check int) "no retry is asked" 0 !retries
+
+(* Planted fault: the answer [`Retry] is dropped *)
+let the_evaluation_asks_for_a_retry_when_a_destroy_is_refused () =
+  let __context = owed_setup () in
+  let (_ : API.ref_PGPU) = owed_card ~__context ~requested:2L ~applied:2L () in
+  let finish_destroys, calls = counted_finish `Retry in
+  let retries = ref 0 in
+  evaluate_owed ~__context ~finish_destroys
+    ~retry:(fun () -> incr retries)
+    ~converge:(not_called "converge") ~turn_off:(not_called "turn_off") () ;
+  Alcotest.(check int) "finished once" 1 !calls ;
+  Alcotest.(check int) "one retry is asked" 1 !retries
+
+(* The evaluation runs on its own thread while the test holds the card as a
+   destroy does. Planted fault: the evaluation runs without taking the hold's
+   lock *)
+let the_evaluation_does_not_finish_destroys_while_a_destroy_holds_the_card () =
+  let __context = owed_setup () in
+  let (_ : API.ref_PGPU) = owed_card ~__context ~requested:2L ~applied:2L () in
+  let finish_destroys, calls = counted_finish `Settled in
+  let evaluation = ref None in
+  let held =
+    Xapi_host.with_gpu_partitioning_hold (fun _held ->
+        evaluation :=
+          Some
+            (Thread.create
+               (fun () ->
+                 evaluate_owed ~__context ~finish_destroys
+                   ~converge:(not_called "converge")
+                   ~turn_off:(not_called "turn_off") ()
+               )
+               ()
+            ) ;
+        Thread.delay 1.0 ;
+        Alcotest.(check int) "nothing is finished during the hold" 0 !calls
+    )
+  in
+  Alcotest.(check bool)
+    "the hold ran" true
+    (match held with `Ran -> true | `Busy -> false) ;
+  Option.iter Thread.join !evaluation ;
+  Alcotest.(check int) "finished once after the hold" 1 !calls
 
 let the_evaluation_turns_off_an_owed_card_whose_intent_is_disabled () =
   let __context = owed_setup () in
@@ -2043,6 +2103,15 @@ let owed_request_tests =
       )
     ; ( "the evaluation turns off an owed card whose intent is disabled"
       , the_evaluation_turns_off_an_owed_card_whose_intent_is_disabled
+      )
+    ; ( "the evaluation finishes the destroys that are asked for"
+      , the_evaluation_finishes_the_destroys_that_are_asked_for
+      )
+    ; ( "the evaluation asks for a retry when a destroy is refused"
+      , the_evaluation_asks_for_a_retry_when_a_destroy_is_refused
+      )
+    ; ( "the evaluation does not finish destroys while a destroy holds the card"
+      , the_evaluation_does_not_finish_destroys_while_a_destroy_holds_the_card
       )
     ; ( "a card that keeps failing is converged at most cap times, then held"
       , a_card_that_keeps_failing_is_converged_at_most_cap_times_then_held

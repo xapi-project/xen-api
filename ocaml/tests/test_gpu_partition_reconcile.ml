@@ -42,6 +42,7 @@ let row ?(profile = "MIG 1g.24gb") ?(size = 1) ?(profile_id = 47L) start : R.row
     ; gPU_partition_resident_VGPUs= []
     ; gPU_partition_scheduled_VGPUs= []
     ; gPU_partition_state= `present
+    ; gPU_partition_state_intent= `present
     ; gPU_partition_managed_by= `manual
     ; gPU_partition_profile_id= profile_id
     }

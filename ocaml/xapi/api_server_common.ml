@@ -124,6 +124,22 @@ module Actions = struct
         ~write:(Xapi_host.destroy_instance_on_gpu ~lock:Xapi_pgpu.gpu_lock)
         ~hold:Xapi_host.with_gpu_partitioning_hold
         ~card_occupied:Xapi_gpu_drain.card_occupied
+        ~mark:Xapi_gpu_partition.mark_on_coordinator
+
+    (* The GPU's host carries out a request that the coordinator stored: the
+       coordinator forwards [destroying] here. [present] is answered on the
+       coordinator and is not forwarded *)
+    let set_state_intent ~__context ~self ~value =
+      match value with
+      | `present ->
+          cancel_destroy ~__context ~self
+      | `destroying ->
+          destroy_on_request ~__context ~self
+            ~read:(Xapi_host.read_gpu ~lock:Xapi_pgpu.gpu_lock)
+            ~write:(Xapi_host.destroy_instance_on_gpu ~lock:Xapi_pgpu.gpu_lock)
+            ~hold:Xapi_host.with_gpu_partitioning_hold
+            ~card_occupied:Xapi_gpu_drain.card_occupied
+            ~mark:Xapi_gpu_partition.mark_on_coordinator
 
     (* Xapi_gpu_partition cannot name Xapi_host, Xapi_gpu_converge or
        Xapi_gpu_drain, which name it *)

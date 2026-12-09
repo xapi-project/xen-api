@@ -381,6 +381,115 @@ let test_a_reboot_wakes_nothing () =
     "no wake for the running VM" 0
     (wakes_when_the_vm_is_reset ~__context ~vm `Running)
 
+(* A partition of the local host that is asked to be destroyed *)
+let make_partition_asked_to_be_destroyed ~__context =
+  let pgpu = make_card ~__context ~requested:2L ~applied:2L () in
+  Test_common.make_gpu_partition ~__context ~pGPU:pgpu ~state_intent:`destroying
+    ()
+
+(* Planted fault: [wake_evaluation_if_waiting] looks only at the cards' owed
+   requests and the host's status *)
+let test_a_release_wakes_when_a_partition_is_asked_to_be_destroyed () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let (_ : API.ref_GPU_partition) =
+    make_partition_asked_to_be_destroyed ~__context
+  in
+  let vm = make_vm_with_a_vgpu ~__context in
+  Alcotest.(check int)
+    "one wake for the halted VM" 1
+    (wakes_when_the_vm_is_reset ~__context ~vm `Halted)
+
+(* Planted fault: the wake of a failed start is removed from
+   [clear_reservations] *)
+let test_a_failed_start_wakes_when_a_partition_is_asked_to_be_destroyed () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let (_ : API.ref_GPU_partition) =
+    make_partition_asked_to_be_destroyed ~__context
+  in
+  let vm = make_vm_with_a_vgpu ~__context in
+  Alcotest.(check int)
+    "one wake for the aborted start" 1
+    (count_wakes (fun () ->
+         Api_server_common.Forwarder.VM.clear_reservations ~__context ~vm
+     )
+    )
+
+(* Planted fault: [destroy_owed] is true of any partition *)
+let test_a_release_wakes_nothing_when_no_partition_is_asked_to_be_destroyed () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let pgpu = make_card ~__context ~requested:2L ~applied:2L () in
+  let (_ : API.ref_GPU_partition) =
+    Test_common.make_gpu_partition ~__context ~pGPU:pgpu ()
+  in
+  let vm = make_vm_with_a_vgpu ~__context in
+  Alcotest.(check int)
+    "no wake for the halted VM" 0
+    (wakes_when_the_vm_is_reset ~__context ~vm `Halted)
+
+(* Planted fault: [destroy_owed] is true of a host whose cards hold no such
+   partition *)
+let test_a_row_asked_to_be_destroyed_on_another_host_wakes_nothing () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let other = Test_common.make_host2 ~__context () in
+  let pgpu = make_card ~host:other ~__context ~requested:2L ~applied:2L () in
+  let (_ : API.ref_GPU_partition) =
+    Test_common.make_gpu_partition ~__context ~pGPU:pgpu
+      ~state_intent:`destroying ()
+  in
+  let vm = make_vm_with_a_vgpu ~__context in
+  Alcotest.(check int)
+    "no wake for the halted VM" 0
+    (wakes_when_the_vm_is_reset ~__context ~vm `Halted)
+
+(* A VM whose one vGPU is booked on [partition] *)
+let make_vm_booked_on ~__context partition =
+  let vm = Test_common.make_vm ~__context () in
+  let gPU_group = Test_common.make_gpu_group ~__context () in
+  let _type =
+    Test_common.make_vgpu_type ~__context ~implementation:`nvidia ()
+  in
+  let vgpu =
+    Test_common.make_vgpu ~__context ~vM:vm ~gPU_group ~_type
+      ~scheduled_to_be_resident_on_partition:partition ()
+  in
+  (vm, vgpu)
+
+(* Planted fault: [clear_reservations] does not call [abort_booking] *)
+let test_a_failed_start_gives_back_the_booked_partition () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let pgpu = make_card ~__context ~requested:2L ~applied:2L () in
+  let partition = Test_common.make_gpu_partition ~__context ~pGPU:pgpu () in
+  let vm, vgpu = make_vm_booked_on ~__context partition in
+  Api_server_common.Forwarder.VM.clear_reservations ~__context ~vm ;
+  check_null "the scheduled partition is given back"
+    (Db.VGPU.get_scheduled_to_be_resident_on_partition ~__context ~self:vgpu)
+
+(* Planted fault: the host's uuid in the log line of [abort_booking] is read
+   from a null reference *)
+let test_a_failed_start_on_another_hosts_card_wakes_nothing () =
+  let __context = Test_common.make_test_database () in
+  set_host_status ~__context `active ;
+  let other = Test_common.make_host2 ~__context () in
+  let pgpu = make_card ~host:other ~__context ~requested:2L ~applied:2L () in
+  let partition =
+    Test_common.make_gpu_partition ~__context ~pGPU:pgpu
+      ~state_intent:`destroying ()
+  in
+  let vm, vgpu = make_vm_booked_on ~__context partition in
+  let wakes =
+    count_wakes (fun () ->
+        Api_server_common.Forwarder.VM.clear_reservations ~__context ~vm
+    )
+  in
+  check_null "the scheduled partition is given back"
+    (Db.VGPU.get_scheduled_to_be_resident_on_partition ~__context ~self:vgpu) ;
+  Alcotest.(check int) "no wake for a card of another host" 0 wakes
+
 let test =
   [
     ( "every transition is inert with the default chooser"
@@ -467,5 +576,31 @@ let test =
   ; ( "a VM reboot does not wake the evaluation"
     , `Quick
     , test_a_reboot_wakes_nothing
+    )
+  ; ( "a VM's release wakes the evaluation when a partition of the host is \
+       asked to be destroyed"
+    , `Quick
+    , test_a_release_wakes_when_a_partition_is_asked_to_be_destroyed
+    )
+  ; ( "a failed start wakes the evaluation when a partition of the host is \
+       asked to be destroyed"
+    , `Quick
+    , test_a_failed_start_wakes_when_a_partition_is_asked_to_be_destroyed
+    )
+  ; ( "a VM's release wakes nothing when no partition is asked to be destroyed"
+    , `Quick
+    , test_a_release_wakes_nothing_when_no_partition_is_asked_to_be_destroyed
+    )
+  ; ( "a row asked to be destroyed on another host wakes nothing"
+    , `Quick
+    , test_a_row_asked_to_be_destroyed_on_another_host_wakes_nothing
+    )
+  ; ( "a failed start gives back the booked partition"
+    , `Quick
+    , test_a_failed_start_gives_back_the_booked_partition
+    )
+  ; ( "a failed start on a card of another host wakes nothing"
+    , `Quick
+    , test_a_failed_start_on_another_hosts_card_wakes_nothing
     )
   ]

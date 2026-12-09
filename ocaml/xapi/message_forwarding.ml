@@ -1544,9 +1544,13 @@ functor
         |> List.iter (fun vgpu ->
             Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self:vgpu
               ~value:Ref.null ;
-            Xapi_gpu_partition.apply_nolock ~__context ~self:vgpu
-              Gpu.Gpu_partition_lifecycle.Abort
+            Xapi_gpu_partition.abort_booking ~__context ~vgpu
         ) ;
+        (* a partition that was asked to be destroyed, and that the aborted
+           start kept, is free now. This wakes this host's evaluation only: a
+           failed start on another host's card is finished by that host's next
+           evaluation, not by this wake *)
+        Xapi_gpu_partition.wake_evaluation_if_waiting ~__context ;
         (* pcis *)
         Db.PCI.get_refs_where ~__context
           ~expr:
@@ -6464,9 +6468,10 @@ functor
       include Local.GPU_partition
 
       (* A row whose GPU is gone is a database operation on the coordinator;
-         otherwise the row is marked [destroying] here, under the lock that
-         bookings are written under, and the GPU's host removes the partition
-         and deletes the row. The check that the pool is not being updated or
+         otherwise the GPU's host marks the row [destroying] under its hold,
+         removes the partition and deletes the row: the GPU's host asks the
+         coordinator for the mark, so that a refusal needs no give-back after
+         the hold is released. The check that the pool is not being updated or
          upgraded is made here too, so that a refused call is not sent to a
          host that cannot answer it *)
       let destroy ~__context ~self =
@@ -6480,9 +6485,45 @@ functor
             local_fn ~__context
         | Some {Xapi_gpu_partition.host; _} ->
             let remote_fn = Client.GPU_partition.destroy ~self in
-            Xapi_gpu_partition.destroy_marked ~__context ~self (fun () ->
+            Xapi_gpu_partition.forward_unless_gone ~__context ~self (fun () ->
                 do_op_on ~local_fn ~__context ~host ~remote_fn
             )
+
+      (* Called by the host of the partition's GPU, on the coordinator: runs
+         there, under the lock that bookings are written under *)
+      let mark_destroying ~__context ~self ~expected_state
+          ~expected_state_intent =
+        Local.GPU_partition.mark_destroying ~__context ~self ~expected_state
+          ~expected_state_intent
+
+      (* A request that the partition is destroyed is stored on the
+         coordinator, under the lock that bookings are written under; when no
+         VM uses the partition, the request is forwarded to the GPU's host,
+         which takes the row and destroys it, as its evaluation does. The
+         DB-only cancel is refused during an update or an upgrade by the same
+         rule as the whole call, and a stored request can be taken back after
+         the upgrade *)
+      let set_state_intent ~__context ~self ~value =
+        info
+          "GPU_partition.set_state_intent: gpu_partition = '%s'; value = '%s'"
+          (Db.GPU_partition.get_uuid ~__context ~self)
+          (API.gpu_partition_state_intent_to_string value) ;
+        Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled
+          ~__context ;
+        let local_fn =
+          Local.GPU_partition.set_state_intent ~self ~value:`destroying
+        in
+        let forward () =
+          match Xapi_gpu_partition.locate ~__context self with
+          | None ->
+              local_fn ~__context
+          | Some {Xapi_gpu_partition.host; _} ->
+              let remote_fn =
+                Client.GPU_partition.set_state_intent ~self ~value:`destroying
+              in
+              do_op_on ~local_fn ~__context ~host ~remote_fn
+        in
+        Xapi_gpu_partition.set_state_intent ~__context ~self ~value ~forward
 
       (* Every refusal that the coordinator's database can give reliably is
          given here, before the GPU's host is asked, so that a refused call

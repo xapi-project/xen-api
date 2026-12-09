@@ -153,19 +153,115 @@ let occupied ~__context ~self =
   | vgpus ->
       Some (Ref.string_of self :: vm_refs ~__context vgpus)
 
+(* The refusal of a caller that the host's evaluations keep busy *)
+let refuse_busy ~host =
+  refuse Api_errors.other_operation_in_progress
+    ["host"; Ref.string_of host; apply_operation_type; Ref.string_of Ref.null]
+
 let refuse_in_use args = refuse Api_errors.gpu_partition_in_use_by_vm args
 
-(* The check and the mark are one step under the global lock, which
-   bookings are written under, so that no VGPU books the partition between
-   them. A row that is [destroying] already is marked again: a call that
-   retries. Gives the state the row had *)
-let mark_destroying ~__context ~self =
-  Helpers.with_global_lock (fun () ->
-      Option.iter refuse_in_use (occupied ~__context ~self) ;
-      let prior = Db.GPU_partition.get_state ~__context ~self in
-      Db.GPU_partition.set_state ~__context ~self ~value:`destroying ;
-      prior
+(* What a row said before a mark: the state, and what is asked of the
+   partition *)
+type before_mark = {
+    state: API.gpu_partition_state
+  ; intent: API.gpu_partition_state_intent
+}
+
+(* Whether two states are the same. One arm per value and no wildcard, so that
+   a new value stops the build here *)
+let same_state a b =
+  match (a : API.gpu_partition_state) with
+  | `present -> (
+    match (b : API.gpu_partition_state) with
+    | `present ->
+        true
+    | `pending | `destroying ->
+        false
   )
+  | `pending -> (
+    match (b : API.gpu_partition_state) with
+    | `pending ->
+        true
+    | `present | `destroying ->
+        false
+  )
+  | `destroying -> (
+    match (b : API.gpu_partition_state) with
+    | `destroying ->
+        true
+    | `present | `pending ->
+        false
+  )
+
+let same_intent a b =
+  match (a : API.gpu_partition_state_intent) with
+  | `present -> (
+    match (b : API.gpu_partition_state_intent) with
+    | `present ->
+        true
+    | `destroying ->
+        false
+  )
+  | `destroying -> (
+    match (b : API.gpu_partition_state_intent) with
+    | `destroying ->
+        true
+    | `present ->
+        false
+  )
+
+(* What the row says now, [None] when it is gone *)
+let read_before ~__context ~self =
+  try
+    Some
+      {
+        state= Db.GPU_partition.get_state ~__context ~self
+      ; intent= Db.GPU_partition.get_state_intent ~__context ~self
+      }
+  with Db_exn.DBCache_NotFound _ -> None
+
+(* The mark, on the coordinator: marks the row [destroying], asked to be
+   destroyed too, when it still says what the caller read, and gives [true].
+   One step under the global lock, which bookings and every change of the
+   intent are written under, so that the mark is atomic with them. [false]
+   when the row is gone or says something else: another writer came first, and
+   the caller decides again. Refused with [gpu_partition_in_use_by_vm] when a
+   VGPU uses the partition. A row that is [destroying] already is marked
+   again: a call that retries *)
+let mark_destroying ~__context ~self ~expected_state ~expected_state_intent =
+  Helpers.with_global_lock (fun () ->
+      match read_before ~__context ~self with
+      | None ->
+          false
+      | Some {state; intent}
+        when not
+               (same_state state expected_state
+               && same_intent intent expected_state_intent
+               ) ->
+          false
+      | Some _ ->
+          Option.iter refuse_in_use (occupied ~__context ~self) ;
+          Db.GPU_partition.set_state ~__context ~self ~value:`destroying ;
+          Db.GPU_partition.set_state_intent ~__context ~self ~value:`destroying ;
+          true
+  )
+
+(* What the card's host calls to mark a row: the coordinator's own function on
+   the coordinator, the message on a member. A member calls only the
+   coordinator, which is upgraded first and is the only one that runs this
+   message, so that a member never asks a coordinator that does not know it *)
+type mark =
+  __context:Context.t -> self:API.ref_GPU_partition -> before_mark -> bool
+
+let mark_on_coordinator ~__context ~self {state; intent} =
+  if Pool_role.is_master () then
+    mark_destroying ~__context ~self ~expected_state:state
+      ~expected_state_intent:intent
+  else
+    Helpers.call_api_functions ~__context (fun rpc session_id ->
+        Client.Client.GPU_partition.mark_destroying ~rpc ~session_id ~self
+          ~expected_state:state ~expected_state_intent:intent
+    )
 
 let outcome_unknown_reason = "destroy_outcome_unknown"
 
@@ -189,30 +285,43 @@ let left_card_unchanged code args =
         ; host_offline
         ]
 
-(* Marks the row, then runs [forward], which sends the destroy to the GPU's
-   host. A refusal that leaves the card as it was gives the mark back, but only
-   when this call turned [present] or [pending] into [destroying]: a call that
-   found the row [destroying] leaves it so, for it is that of a destroy that
-   ran before, or that runs now *)
-let destroy_marked ~__context ~self forward =
-  let prior = mark_destroying ~__context ~self in
-  try forward ()
-  with
-  | Api_errors.Server_error (code, args) as e
-  when left_card_unchanged code args
-  ->
-    (* A second destroy of this row can still be running when the first is
-       refused with OTHER_OPERATION_IN_PROGRESS: the row then reads
-       [present] until the next read of the card records it again *)
-    ( match prior with
-    | (`present | `pending) as before ->
+(* Gives back what a mark changed, but only when the mark turned [present] or
+   [pending] into [destroying]: a row that was [destroying] already is left so,
+   for it is that of a destroy that ran before, or that runs now. The
+   intent goes back with the state, so that a request that was stored stays.
+   The caller holds the card's hold, so that no evaluation takes the row between
+   the refusal and this, and the coordinator refuses every other writer while
+   the row is [destroying] (bookings, the setter, the cancel), so nothing writes
+   the row between the mark and this. On a member the global lock taken here is
+   the member's own, not the coordinator's, so it is the order of the two writes
+   that protects the row: the intent goes back first and the state last, and
+   the row is [destroying], which every writer refuses, until the last write.
+   [between] is run between the two writes, for a test *)
+let give_back ?(between = ignore) ~__context ~self {state; intent} =
+  Helpers.with_global_lock (fun () ->
+      match state with
+      | (`present | `pending) as before -> (
         (* a concurrent call may have deleted the row since the mark *)
-        if Db.is_valid_ref __context self then
+        try
+          Db.GPU_partition.set_state_intent ~__context ~self ~value:intent ;
+          between () ;
           Db.GPU_partition.set_state ~__context ~self ~value:before
-    | `destroying ->
-        ()
-    ) ;
-    raise e
+        with Db_exn.DBCache_NotFound _ ->
+          debug "%s: partition %s is gone: nothing to give back" __FUNCTION__
+            (Ref.string_of self)
+      )
+      | `destroying ->
+          ()
+  )
+
+(* Runs [forward], which sends a call to the GPU's host. The row may be gone
+   when [forward] raises: the host's evaluation, or another call, destroyed it,
+   and then this call has succeeded *)
+let forward_unless_gone ~__context ~self forward =
+  try forward ()
+  with e when not (Db.is_valid_ref __context self) ->
+    debug "%s: partition %s is gone after the destroy: %s" __FUNCTION__
+      (Ref.string_of self) (Printexc.to_string e)
 
 module Order = Gpu.Gpu_partition_order
 
@@ -395,7 +504,7 @@ let removal_in_scope ~__context ~card ~card_occupied instance state =
    recorded is recorded from the same read. One that the card shows is removed
    by the helper, if the observation allows it, and the row goes on its report.
    What the helper did decides the row: nothing changed, and the call is
-   refused as such, for the coordinator to give the mark back; the card changed
+   refused as such, for the caller to give the mark back; the card changed
    in part, or may have, and the call is refused so that the row stays
    [destroying] and a call again finishes the work *)
 let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
@@ -416,7 +525,6 @@ let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
     refuse Api_errors.gpu_partition_helper_unavailable
       [Ref.string_of host; reason; message]
   in
-  let unused () = Option.iter refuse_in_use (occupied ~__context ~self) in
   let unknown message =
     unavailable outcome_unknown_reason (message ^ "; call destroy again")
   in
@@ -432,47 +540,45 @@ let destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
   | Not_read (reason, message) ->
       unavailable reason message
   | Off_card probe ->
-      unused () ;
       delete_and_record ~__context ~self ~card probe
   | On_card (instance, state) -> (
-      unused () ;
-      match removal_in_scope ~__context ~card ~card_occupied instance state with
-      | Error refusal ->
-          refused_by_card refusal
-      | Ok steps -> (
-        match
-          Gpu_partition_helper.run_steps
-            ~exec:(exec_step ~__context ~card ~write:(write ~held))
-            steps
-        with
-        | Ok () ->
-            Db.GPU_partition.destroy ~__context ~self ;
-            record_after_destroy ~__context ~card seen
-        | Error (_, Declined refusal) ->
-            refuse Api_errors.gpu_partition_request_refused
-              [
-                Ref.string_of card
-              ; Gpu_partition_probe.refusal_reason refusal
-              ; Gpu_partition_probe.refusal_message refusal
-              ]
-        | Error (_, Part_done message) ->
-            refuse Api_errors.gpu_partition_operation_incomplete
-              [
-                Ref.string_of card
-              ; "ci_destroyed_gi_kept"
-              ; message ^ "; call destroy again"
-              ]
-        | Error (_, Outcome_unknown message) -> (
-          (* The card may have changed: the row goes only if a good read no
-             longer shows the partition *)
-          match seen () with
-          | Off_card probe ->
-              delete_and_record ~__context ~self ~card probe
-          | Not_read _ | On_card _ ->
-              unknown message
-        )
+    match removal_in_scope ~__context ~card ~card_occupied instance state with
+    | Error refusal ->
+        refused_by_card refusal
+    | Ok steps -> (
+      match
+        Gpu_partition_helper.run_steps
+          ~exec:(exec_step ~__context ~card ~write:(write ~held))
+          steps
+      with
+      | Ok () ->
+          Db.GPU_partition.destroy ~__context ~self ;
+          record_after_destroy ~__context ~card seen
+      | Error (_, Declined refusal) ->
+          refuse Api_errors.gpu_partition_request_refused
+            [
+              Ref.string_of card
+            ; Gpu_partition_probe.refusal_reason refusal
+            ; Gpu_partition_probe.refusal_message refusal
+            ]
+      | Error (_, Part_done message) ->
+          refuse Api_errors.gpu_partition_operation_incomplete
+            [
+              Ref.string_of card
+            ; "ci_destroyed_gi_kept"
+            ; message ^ "; call destroy again"
+            ]
+      | Error (_, Outcome_unknown message) -> (
+        (* The card may have changed: the row goes only if a good read no
+           longer shows the partition *)
+        match seen () with
+        | Off_card probe ->
+            delete_and_record ~__context ~self ~card probe
+        | Not_read _ | On_card _ ->
+            unknown message
       )
     )
+  )
 
 let partitioning_not_active_reason = "partitioning_not_active"
 
@@ -497,29 +603,159 @@ let assert_partitioning_active ~__context ~host =
           pool
       ]
 
-let destroy ~__context ~self ~read ~write ~hold ~card_occupied =
+(* A row waits for the VMs: while a VGPU uses it, and, under the whole-card
+   write scope, while any VM runs on its card *)
+let ready_to_finish ~__context ~card ~card_occupied self =
+  Option.is_none (occupied ~__context ~self)
+  &&
+  match !Xapi_globs.gpu_partitioning_write_scope with
+  | Xapi_globs.Whole_card ->
+      not (card_occupied ~__context ~card)
+  | Xapi_globs.Targeted ->
+      true
+
+(* The row is taken for the destroy: it must be asked to be destroyed and no VM
+   must keep it, as read now, and then the coordinator marks it, so that from
+   then on bookings and the cancel refuse it. [None] when the row is not to be
+   destroyed now: it is gone, not asked, kept by a VM, or the coordinator found
+   that another writer came between the read and the mark, whose value stands.
+   The mark is a compare-and-set on the coordinator, so it is atomic with
+   bookings and with every change of the intent *)
+let take_for_destroy ~__context ~card ~card_occupied ~mark self =
+  match read_before ~__context ~self with
+  | None ->
+      None
+  | Some {intent= `present; _} ->
+      None
+  | Some ({intent= `destroying; _} as before) -> (
+      if not (ready_to_finish ~__context ~card ~card_occupied self) then
+        None
+      else
+        match mark ~__context ~self before with
+        | true ->
+            Some before
+        | false ->
+            None
+        | exception Api_errors.Server_error (code, _)
+          when String.equal code Api_errors.gpu_partition_in_use_by_vm ->
+            None
+    )
+
+(* The mark of a plain destroy, whatever the row says: when the coordinator
+   finds that another writer came between the read and the mark, the row is
+   read again and the mark asked again, up to three times, and then the call is
+   refused as busy. What the last read said is what a refusal gives back, so
+   that a request stored meanwhile stays *)
+let mark_for_plain_destroy ~__context ~card ~mark self =
+  let rec attempt remaining =
+    match read_before ~__context ~self with
+    | None ->
+        None
+    | Some before -> (
+      match mark ~__context ~self before with
+      | true ->
+          Some before
+      | false when remaining > 1 ->
+          attempt (remaining - 1)
+      | false ->
+          refuse_busy ~host:(Db.PGPU.get_host ~__context ~self:card)
+    )
+  in
+  attempt 3
+
+(* On the GPU's host, inside its hold: [take] marks the row, or says that it is
+   not to be destroyed now; then the destroy runs, and a refusal that leaves
+   the card as it was gives the mark back before it is raised. The mark, the
+   work on the card and the give-back are all under the hold, so a row that is
+   [destroying] while the hold is free is that of a destroy that was cut short,
+   never of a call that is still running, and the evaluation finishes it.
+   Lock order, in every caller: the hold, then the global lock (taken by the
+   coordinator's mark, which a member asks by a call, and by the give-back, one
+   at a time); no code that holds the coordinator's global lock waits for a
+   hold; a caller on the coordinator stores its request and releases the
+   global lock before it forwards *)
+let destroy_when_taken ~held ~__context ~self ~card ~host ~read ~write
+    ~card_occupied ~take =
+  match take () with
+  | None ->
+      ()
+  | Some before -> (
+    try
+      destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
+        ~card_occupied
+    with
+    | Api_errors.Server_error (code, args) as e
+    when left_card_unchanged code args
+    ->
+      give_back ~__context ~self before ;
+      raise e
+  )
+
+(* Destroys the row, from a call, on the GPU's host or for it: the row of a
+   card that is gone is dealt with by [on_gone]; otherwise [take] (given the
+   card) marks the row inside the hold, and [on_busy] says what a hold that
+   stays busy past its bound means *)
+let destroy_in_hold ~__context ~self ~read ~write ~hold ~card_occupied ~on_gone
+    ~take ~on_busy =
   Xapi_partition_mode_intent.assert_gpu_partitioning_can_be_enabled ~__context ;
   match locate ~__context self with
   | None ->
-      Db.GPU_partition.destroy ~__context ~self
+      on_gone ()
   | Some {card; host; _} -> (
       assert_partitioning_active ~__context ~host ;
       match
         hold (fun held ->
-            destroy_under_hold ~held ~__context ~self ~card ~host ~read ~write
-              ~card_occupied
+            destroy_when_taken ~held ~__context ~self ~card ~host ~read ~write
+              ~card_occupied ~take:(fun () -> take ~card
+            )
         )
       with
       | `Ran ->
           ()
       | `Busy ->
-          refuse Api_errors.other_operation_in_progress
-            [
-              "host"
-            ; Ref.string_of host
-            ; apply_operation_type
-            ; Ref.string_of Ref.null
-            ]
+          on_busy ~host
+    )
+
+let destroy ~__context ~self ~read ~write ~hold ~card_occupied ~mark =
+  destroy_in_hold ~__context ~self ~read ~write ~hold ~card_occupied
+    ~on_gone:(fun () -> Db.GPU_partition.destroy ~__context ~self)
+    ~take:(fun ~card -> mark_for_plain_destroy ~__context ~card ~mark self)
+    ~on_busy:refuse_busy
+
+(* The GPU's host carries out a stored request to destroy the row: the row is
+   taken if it is still asked to be destroyed and no VM keeps it, and a
+   request that cannot be carried out now stays stored, for the host's
+   evaluation to finish. A row whose GPU is gone is deleted only if it is still
+   asked to be destroyed, read again under the global lock: the request may
+   have been taken back since it was forwarded. It has no VGPU claim to check:
+   the master's database sweep clears the VGPU references to the rows of a
+   gone card before it deletes them *)
+let destroy_on_request ~__context ~self ~read ~write ~hold ~card_occupied ~mark
+    =
+  destroy_in_hold ~__context ~self ~read ~write ~hold ~card_occupied
+    ~on_gone:(fun () ->
+      Helpers.with_global_lock (fun () ->
+          if Db.is_valid_ref __context self then
+            match Db.GPU_partition.get_state_intent ~__context ~self with
+            | `destroying ->
+                Db.GPU_partition.destroy ~__context ~self
+            | `present ->
+                ()
+      )
+    )
+    ~take:(fun ~card ->
+      take_for_destroy ~__context ~card ~card_occupied ~mark self
+    )
+    ~on_busy:(fun ~host ->
+      (* the hold is busy past its bound: the request stays stored, and the
+         host's evaluation finishes it *)
+      info
+        "%s: partition %s: the card is busy, so the request to destroy it \
+         stays stored; the host's next evaluation, [xe pgpu-scan \
+         host-uuid=%s], or setting the request again finishes it"
+        __FUNCTION__
+        (Db.GPU_partition.get_uuid ~__context ~self)
+        (Db.Host.get_uuid ~__context ~self:host)
     )
 
 (* {2 Creating a row} *)
@@ -544,6 +780,12 @@ module Create_reason = struct
   let in_use_on_card = "in_use_on_card"
 
   let partition_not_present = "partition_not_present"
+
+  let whole_card_write_scope = "whole_card_write_scope"
+
+  let destroy_requested = "destroy_requested"
+
+  let destroy_in_progress = "destroy_in_progress"
 end
 
 let request_refused ~card reason message =
@@ -551,6 +793,93 @@ let request_refused ~card reason message =
     Server_error
       (gpu_partition_request_refused, [Ref.string_of card; reason; message])
   )
+
+(* Under the whole-card write scope a partition is not destroyed by a request
+   that waits for the VMs to stop: that scope refuses a write to the card
+   while any VM runs on it, so the message names the request that makes the
+   card's own change. The card is the partition's, when it has one. The scope
+   read is this host's (the coordinator's); the GPU's host applies its own
+   when it carries the request out *)
+let assert_scope_allows_waiting ~__context ~self =
+  match (!Xapi_globs.gpu_partitioning_write_scope, locate ~__context self) with
+  | Xapi_globs.Whole_card, Some {card; _} ->
+      raise
+        (request_refused ~card Create_reason.whole_card_write_scope
+           (Printf.sprintf
+              "the host's write scope is whole-card, so a partition is not \
+               destroyed by a request that waits for the VMs to stop: set the \
+               GPU's partition mode intent instead, with \"xe pgpu-param-set \
+               uuid=%s partition-mode-intent=disabled\" once no VM runs on the \
+               GPU"
+              (Db.PGPU.get_uuid ~__context ~self:card)
+           )
+        )
+  | Xapi_globs.Whole_card, None | Xapi_globs.Targeted, (Some _ | None) ->
+      ()
+
+(* A partition that is being destroyed keeps the request: the destroy that is
+   under way, or that was cut short, is finished, not taken back *)
+let assert_not_destroying ~__context ~self =
+  match Db.GPU_partition.get_state ~__context ~self with
+  | `destroying ->
+      raise
+        (request_refused
+           ~card:(Db.GPU_partition.get_PGPU ~__context ~self)
+           Create_reason.destroy_in_progress
+           (Printf.sprintf
+              "the partition %s is being destroyed: it is destroyed by the \
+               call, or by the host's next evaluation"
+              (Db.GPU_partition.get_uuid ~__context ~self)
+           )
+        )
+  | `present | `pending ->
+      ()
+
+(* [present] takes a stored request back. One step under the global lock, which
+   bookings are written under *)
+let cancel_destroy ~__context ~self =
+  Helpers.with_global_lock (fun () ->
+      assert_not_destroying ~__context ~self ;
+      Db.GPU_partition.set_state_intent ~__context ~self ~value:`present
+  )
+
+(* What a request to destroy the row did, under the global lock *)
+type requested = Stored | Free
+
+(* The request is stored, whatever the row's use. A partition that a VGPU
+   uses keeps the request until no VGPU does, and a stored request refuses new
+   bookings; the row is not marked here: the GPU's host marks it, under its
+   hold, when it carries the request out. A row that is being destroyed is
+   refused, as the cancel refuses it: the call that is under way may give its
+   mark back, and the request would then be lost while the caller is told it
+   was made. One step under the global lock, which bookings are written
+   under *)
+let request_destroying ~__context ~self =
+  Helpers.with_global_lock (fun () ->
+      assert_not_destroying ~__context ~self ;
+      Db.GPU_partition.set_state_intent ~__context ~self ~value:`destroying ;
+      match occupied ~__context ~self with Some _ -> Stored | None -> Free
+  )
+
+(* The request that the partition is, or is not, destroyed, on the
+   coordinator. [destroying] is stored, and while a VGPU uses the partition
+   that is all; otherwise [forward] sends the request, not a destroy, to the
+   GPU's host, which carries it out only if it is still asked, as its
+   evaluation does. The global lock is released before [forward] runs. A
+   refusal that leaves the card as it was keeps the request, which the host's
+   evaluation carries out *)
+let set_state_intent ~__context ~self ~value ~forward =
+  match value with
+  | `present ->
+      cancel_destroy ~__context ~self
+  | `destroying -> (
+      assert_scope_allows_waiting ~__context ~self ;
+      match request_destroying ~__context ~self with
+      | Stored ->
+          ()
+      | Free ->
+          forward_unless_gone ~__context ~self forward
+    )
 
 let refuse_undivided ~card =
   raise
@@ -823,7 +1152,7 @@ let create_under_hold ~held ~__context ~card ~host ~profile ~requested ~read
                 ~pGPU:card ~profile ~vendor_slot_id:0L
                 ~placement_start:(Int64.of_int place.start)
                 ~placement_size:(Int64.of_int place.size) ~state:`pending
-                ~managed_by:`manual
+                ~state_intent:`present ~managed_by:`manual
                 ~profile_id:(profile_id_of_catalogue entry) ;
               info "%s: GPU %s: row %s inserted for the profile %s at %d"
                 __FUNCTION__ (Ref.string_of card) (Ref.string_of row) profile
@@ -939,7 +1268,7 @@ let bindings_set (eff : _ Lifecycle.outcome) =
 (* A VGPU is booked only on a partition that the card's last read showed: the
    row of a partition that is still to be made, or is being destroyed, names no
    GPU instance that the start could use *)
-let assert_partition_present ~__context ~card partition =
+let assert_state_present ~__context ~card partition =
   match Db.GPU_partition.get_state ~__context ~self:partition with
   | `present ->
       ()
@@ -952,6 +1281,27 @@ let assert_partition_present ~__context ~card partition =
               (Db.GPU_partition.get_uuid ~__context ~self:partition)
            )
         )
+
+(* Nor is a VGPU booked on a partition that is asked to be destroyed: the
+   request is carried out once no VGPU uses the partition *)
+let assert_intent_present ~__context ~card partition =
+  match Db.GPU_partition.get_state_intent ~__context ~self:partition with
+  | `present ->
+      ()
+  | `destroying ->
+      raise
+        (request_refused ~card Create_reason.destroy_requested
+           (Printf.sprintf
+              "the partition %s is to be destroyed; a VGPU is booked only on a \
+               partition that is to stay: set its state intent to present to \
+               take the request back"
+              (Db.GPU_partition.get_uuid ~__context ~self:partition)
+           )
+        )
+
+let assert_partition_present ~__context ~card partition =
+  assert_state_present ~__context ~card partition ;
+  assert_intent_present ~__context ~card partition
 
 (* A pick is admitted when the partition still exists and is on the card the
    VGPU holds at the card level for every reference the transition would set
@@ -1014,6 +1364,36 @@ let apply ~__context ~self ?choose transition =
       apply_nolock ~__context ~self ?choose transition
   )
 
+(* An aborted start, resume or migrate gives the partition back. A partition
+   that was asked to be destroyed is free now: the card's own host finishes it
+   at its next evaluation, so a failed start on another host's card only says
+   so *)
+let abort_booking ~__context ~vgpu =
+  let booked = Ref.to_option (get_binding ~__context ~self:vgpu Scheduled) in
+  apply_nolock ~__context ~self:vgpu Lifecycle.Abort ;
+  Option.iter
+    (fun partition ->
+      match
+        (locate ~__context partition, read_before ~__context ~self:partition)
+      with
+      | Some {host; _}, Some {intent= `destroying; _}
+        when host <> Helpers.get_localhost ~__context ->
+          info
+            "%s: partition %s is asked to be destroyed and is free now, but \
+             its card is on host %s: that host finishes it at its next \
+             evaluation; [xe pgpu-scan host-uuid=%s] does it now"
+            __FUNCTION__ (Ref.string_of partition)
+            (Db.Host.get_uuid ~__context ~self:host)
+            (Db.Host.get_uuid ~__context ~self:host)
+      | Some _, Some {intent= `present | `destroying; _} ->
+          ()
+      | Some _, None ->
+          ()
+      | None, _ ->
+          ()
+    )
+    booked
+
 (* {2 The GPU-instance id at a start} *)
 
 (* The argument that tells the vGPU daemon which GPU instance to use; the vGPU
@@ -1062,7 +1442,9 @@ let start_extra_args ~__context vgpu =
     extra_args
   else
     let () =
-      assert_partition_present ~__context
+      (* the state only: a VM that was booked before the request is asked to
+         destroy the partition still starts, for the request waits for it *)
+      assert_state_present ~__context
         ~card:(Db.GPU_partition.get_PGPU ~__context ~self:scheduled)
         scheduled
     in
@@ -1115,6 +1497,62 @@ let card_owed ~__context pgpu =
     (Db.PGPU.get_partition_applied ~__context ~self:pgpu)
   > 0
 
+(* The rows of the host's cards that are asked to be destroyed, with their
+   cards *)
+let rows_asked_to_destroy ~__context ~host =
+  Db.Host.get_PGPUs ~__context ~self:host
+  |> List.concat_map (fun card ->
+      Db.PGPU.get_partitions ~__context ~self:card
+      |> List.filter_map (fun self ->
+          match Db.GPU_partition.get_state_intent ~__context ~self with
+          | `destroying ->
+              Some (self, card)
+          | `present ->
+              None
+      )
+  )
+
+(* Whether a partition of the host's cards is asked to be destroyed. Read from
+   the database only *)
+let destroy_owed ~__context ~host =
+  match rows_asked_to_destroy ~__context ~host with
+  | [] ->
+      false
+  | _ :: _ ->
+      true
+
+(* Under the host's hold, the destroy of every row that is asked to be
+   destroyed and that no VM keeps. The rows that wait for a VM are woken by the
+   VM's release. A destroy that the card or the helper refuses is logged and
+   asked again; it keeps the row [destroying] or asked, as a destroy that was
+   cut short does, and a refusal that leaves the card as it was gives the mark
+   back. Any other failure of a row, such as a failed call for the mark, is
+   logged and asked again too, and gives nothing back: the outcome is not
+   known, so the row keeps its mark and the next pass takes it again. The other
+   rows still run *)
+let finish_owed_destroys ~held ~__context ~host ~read ~write ~card_occupied
+    ~mark =
+  let refused =
+    rows_asked_to_destroy ~__context ~host
+    |> List.filter_map (fun (self, card) ->
+        match
+          destroy_when_taken ~held ~__context ~self ~card ~host ~read ~write
+            ~card_occupied ~take:(fun () ->
+              take_for_destroy ~__context ~card ~card_occupied ~mark self
+          )
+        with
+        | () ->
+            None
+        | exception e ->
+            warn
+              "%s: the destroy of partition %s failed with %s: it is asked \
+               again"
+              __FUNCTION__ (Ref.string_of self) (Printexc.to_string e) ;
+            Some self
+    )
+  in
+  match refused with [] -> `Settled | _ :: _ -> `Retry
+
 (* Runs the registered wake-up when [wanted] says so of the local host. A
    failure to read or to wake is logged and never raised *)
 let wake_evaluation_when ~__context wanted =
@@ -1140,4 +1578,5 @@ let wake_evaluation_if_waiting ~__context =
       host_is_leaving ~__context ~host
       || List.exists (card_owed ~__context)
            (Db.Host.get_PGPUs ~__context ~self:host)
+      || destroy_owed ~__context ~host
   )
