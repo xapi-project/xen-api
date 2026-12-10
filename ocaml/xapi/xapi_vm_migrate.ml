@@ -552,7 +552,7 @@ let pool_migrate ~__context ~vm ~host ~options =
   ) ;
   (* Outside the migration's error handling, so that a failed wake-up is never
      taken for a failed migration. It may run before the destination records
-     the VM's residency; the evaluation's retry covers that. *)
+     the VM's residency; the host's next evaluation covers that. *)
   match Db.VM.get_VGPUs ~__context ~self:vm with
   | [] ->
       ()

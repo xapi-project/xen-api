@@ -3604,14 +3604,26 @@ let take_request_for_every_card ~__context ~host =
           Atomic.set every_card_requested true
       )
 
+(* The destroys that each evaluation finishes: the host's partitions that are
+   asked to be destroyed and that no VM keeps, under the evaluation's hold *)
+let finish_destroys_owed_by_host ~held ~__context =
+  Xapi_gpu_partition.finish_owed_destroys ~held ~__context
+    ~host:(Helpers.get_localhost ~__context)
+    ~read:(read_gpu ~lock:Xapi_pgpu.gpu_lock)
+    ~write:(destroy_instance_on_gpu ~lock:Xapi_pgpu.gpu_lock)
+    ~card_occupied:Xapi_gpu_drain.card_occupied
+    ~mark:Xapi_gpu_partition.mark_on_coordinator
+
 (* Callers hold gpu_partitioning_m. [retry] asks for the evaluation again in a
    minute; any failure that a later run may mend asks for it, and so does a
    card's converge that raises, up to [gpu_drain_attempt_cap] passes in a row,
    and so does an exception that ends the evaluation. [read] reads the
    GPUs. When every GPU was read, the cards with an owed request are converged
-   by [converge] and [turn_off] *)
+   by [converge] and [turn_off], then [finish_destroys] destroys the partitions
+   that are asked to be destroyed and that no VM keeps, and asks for a retry
+   when one is refused *)
 let evaluate_gpu_partitioning ~held ~__context ~lock ~retry ~read ~converge
-    ~turn_off =
+    ~turn_off ~finish_destroys =
   let fn = __FUNCTION__ in
   let retried ?(detail = "") why =
     retry () ;
@@ -3649,6 +3661,12 @@ let evaluate_gpu_partitioning ~held ~__context ~lock ~retry ~read ~converge
             | Ok [] ->
                 converge_owed_cards ~held ~__context ~host:self ~retry ~converge
                   ~turn_off ;
+                ( match finish_destroys ~held with
+                | `Retry ->
+                    retry ()
+                | `Settled ->
+                    ()
+                ) ;
                 Done
             | Ok (_ :: _ as gpus) ->
                 retried
@@ -3751,6 +3769,7 @@ and gpu_partitioning_evaluation =
                  ~read:Gpu_partition_helper.read_cards_at_start
                  ~converge:(converge_owed_by_host ~__context)
                  ~turn_off:(turn_off_owed_by_host ~__context)
+                 ~finish_destroys:(finish_destroys_owed_by_host ~__context)
                |> Atomic.set gpu_partitioning_outcome
            )
          else
@@ -3781,17 +3800,20 @@ let () =
   Xapi_gpu_partition.set_evaluation_waker request_gpu_partitioning_evaluation
 
 (* A test's own GPU lock and retry can be given; production passes the host's *)
-let sync_gpu_partitioning_on ?read ?converge ?turn_off ~lock ~retry ~__context
-    () =
+let sync_gpu_partitioning_on ?read ?converge ?turn_off ?finish_destroys ~lock
+    ~retry ~__context () =
   let read = Option.value read ~default:Gpu_partition_helper.read_cards_at_start
   and converge =
     Option.value converge ~default:(converge_owed_by_host ~__context)
   and turn_off =
     Option.value turn_off ~default:(turn_off_owed_by_host ~__context)
+  and finish_destroys =
+    Option.value finish_destroys
+      ~default:(finish_destroys_owed_by_host ~__context)
   in
   with_lock gpu_partitioning_m @@ fun () ->
   evaluate_gpu_partitioning ~held:Lock_held ~__context ~lock ~retry ~read
-    ~converge ~turn_off
+    ~converge ~turn_off ~finish_destroys
 
 let apply_operation_type = Xapi_gpu_partition.apply_operation_type
 

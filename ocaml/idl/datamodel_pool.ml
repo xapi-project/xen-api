@@ -1496,7 +1496,8 @@ let pool_gpu_partitioning =
     )
 
 let set_gpu_partitioning =
-  call ~name:"set_gpu_partitioning" ~lifecycle:[]
+  call ~name:"set_gpu_partitioning"
+    ~lifecycle:[(Published, "26.24.0-next", "")]
     ~doc:
       "Set whether GPU partitioning may be used on the pool's hosts, then make \
        every host apply it. Enabling is refused during a pool update or \
@@ -1957,7 +1958,9 @@ let t =
             "lldp_multicast_address"
             "The multicast MAC address used for LLDP advertising. To apply a \
              change, use pool.set_lldp_enabled(with force=true)."
-        ; field ~qualifier:DynamicRO ~lifecycle:[] ~ty:pool_gpu_partitioning
+        ; field ~qualifier:DynamicRO
+            ~lifecycle:[(Published, "26.24.0-next", "")]
+            ~ty:pool_gpu_partitioning
             ~default_value:(Some (VEnum "default_policy")) "gpu_partitioning"
             "Whether GPU partitioning may be used on the pool's hosts. Set it \
              with pool.set_gpu_partitioning. In this version, default_policy \

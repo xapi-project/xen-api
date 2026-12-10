@@ -2152,7 +2152,8 @@ let emergency_reenable_tls_verification =
 
 let emergency_disable_gpu_partitioning =
   call ~flags:[`Session] ~name:"emergency_disable_gpu_partitioning"
-    ~lifecycle:[] ~in_oss_since:None ~params:[]
+    ~lifecycle:[(Published, "26.24.0-next", "")]
+    ~in_oss_since:None ~params:[]
     ~errs:Api_errors.[other_operation_in_progress; internal_error]
     ~doc:
       "Force GPU partitioning off on this host only, whatever the pool's \
@@ -2173,7 +2174,8 @@ let emergency_disable_gpu_partitioning =
 
 let emergency_reenable_gpu_partitioning =
   call ~flags:[`Session] ~name:"emergency_reenable_gpu_partitioning"
-    ~lifecycle:[] ~in_oss_since:None ~params:[]
+    ~lifecycle:[(Published, "26.24.0-next", "")]
+    ~in_oss_since:None ~params:[]
     ~errs:Api_errors.[other_operation_in_progress; internal_error]
     ~doc:
       "End a force-off of GPU partitioning on this host only, so that it \
@@ -2903,14 +2905,16 @@ let t =
         ; field ~qualifier:DynamicRO ~lifecycle:[] ~ty:String
             ~default_value:(Some (VString "UTC")) "timezone"
             "The time zone identifier as defined in the IANA Time Zone Database"
-        ; field ~qualifier:DynamicRO ~lifecycle:[]
+        ; field ~qualifier:DynamicRO
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~ty:host_gpu_partitioning_status
             ~default_value:(Some (VEnum "not_reported"))
             "gpu_partitioning_status"
             "The state of GPU partitioning on the host"
-        ; field ~qualifier:DynamicRO ~lifecycle:[] ~ty:String
-            ~default_value:(Some (VString "")) "gpu_partitioning_reason"
-            gpu_partitioning_reason_doc
+        ; field ~qualifier:DynamicRO
+            ~lifecycle:[(Published, "26.24.0-next", "")]
+            ~ty:String ~default_value:(Some (VString ""))
+            "gpu_partitioning_reason" gpu_partitioning_reason_doc
         ]
       )
     ()

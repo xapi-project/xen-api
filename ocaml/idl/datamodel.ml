@@ -7619,7 +7619,8 @@ module PGPU = struct
       ~allowed_roles:_R_POOL_OP ()
 
   let scan =
-    call ~name:"scan" ~lifecycle:[]
+    call ~name:"scan"
+      ~lifecycle:[(Published, "26.24.0-next", "")]
       ~doc:
         "Synchronise the host's PGPU records with its GPUs, as the toolstack's \
          start does, even where the start is configured to skip it. Each \
@@ -7700,7 +7701,8 @@ module PGPU = struct
       ~allowed_roles:_R_POOL_OP ()
 
   let set_partition_mode_intent =
-    call ~name:"set_partition_mode_intent" ~lifecycle:[]
+    call ~name:"set_partition_mode_intent"
+      ~lifecycle:[(Published, "26.24.0-next", "")]
       ~doc:
         "Ask for this GPU to be divided into hardware partitions, or to be \
          taken back to undivided, and make its host carry the request out. The \
@@ -7824,14 +7826,16 @@ module PGPU = struct
             "PGPU metadata to determine whether a VGPU can migrate between two \
              PGPUs"
         ; field ~qualifier:DynamicRO ~ty:(Set (Ref _gpu_partition))
-            ~lifecycle:[] "partitions"
-            "The partitions this GPU is currently divided into"
-        ; field ~qualifier:DynamicRO ~ty:partition_mode ~lifecycle:[]
+            ~lifecycle:[(Published, "26.24.0-next", "")]
+            "partitions" "The partitions this GPU is currently divided into"
+        ; field ~qualifier:DynamicRO ~ty:partition_mode
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VEnum "not_in_use")) "partition_mode"
             "Whether and how this GPU is divided into hardware partitions. \
              'disabled' means the GPU could be divided but is not; \
              'not_supported' means it cannot be divided at all"
-        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent ~lifecycle:[]
+        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VEnum "inherited")) "partition_mode_intent"
             "How an administrator asked this GPU to be divided into hardware \
              partitions, set with set_partition_mode_intent. 'inherited' means \
@@ -7851,21 +7855,17 @@ module PGPU = struct
              stored. A request that no longer names itself here has been \
              overtaken by a newer one. Empty after a restart of the pool \
              coordinator"
-        ; field ~qualifier:DynamicRO ~ty:(Set String) ~lifecycle:[]
+        ; field ~qualifier:DynamicRO ~ty:(Set String)
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VSet [])) "supported_partition_profiles"
             "The partition profiles this GPU could be divided into when no \
              partition exists on it"
-        ; field ~qualifier:DynamicRO ~ty:(Set String) ~lifecycle:[]
+        ; field ~qualifier:DynamicRO ~ty:(Set String)
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VSet [])) "remaining_partition_profiles"
             "The partition profiles that still fit in what is left of this \
              GPU, given how it is currently divided. This is a function of the \
              current division, not of the model of GPU"
-        ; field ~qualifier:DynamicRO ~ty:Int ~lifecycle:[]
-            ~default_value:(Some (VInt 0L)) "partition_layout_generation"
-            "A counter bumped every time the division of this GPU changes. A \
-             reader that recorded the value alongside a reference to a \
-             partition can compare the two to detect that its view of the GPU \
-             is stale"
         ; field ~qualifier:DynamicRO ~ty:Bool ~lifecycle:[]
             ~default_value:(Some (VBool false)) "requires_reset"
             "This GPU has stopped serving work and needs to be reset before it \
@@ -7944,7 +7944,8 @@ module GPU_group = struct
       ~allowed_roles:_R_READ_ONLY ()
 
   let set_partition_mode_intent =
-    call ~name:"set_partition_mode_intent" ~lifecycle:[]
+    call ~name:"set_partition_mode_intent"
+      ~lifecycle:[(Published, "26.24.0-next", "")]
       ~doc:
         "Store what an administrator asks of the GPUs of this group whose own \
          request is 'inherited', and make each such GPU's host carry the \
@@ -8046,7 +8047,8 @@ module GPU_group = struct
             ~lifecycle:[(Published, rel_vgpu_productisation, "")]
             "enabled_VGPU_types"
             "vGPU types supported on at least one of the pGPUs in this group"
-        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent ~lifecycle:[]
+        ; field ~qualifier:DynamicRO ~ty:partition_mode_intent
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VEnum "inherited")) "partition_mode_intent"
             "What an administrator asks of the GPUs of this group whose own \
              request is 'inherited', set with set_partition_mode_intent. \
@@ -8180,20 +8182,16 @@ module VGPU = struct
             ~default_value:(Some (VRef null_ref)) "PCI"
             "Device passed trough to VM, either as full device or SR-IOV \
              virtual function"
-        ; field ~qualifier:DynamicRO ~ty:(Ref _gpu_partition) ~lifecycle:[]
+        ; field ~qualifier:DynamicRO ~ty:(Ref _gpu_partition)
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VRef null_ref)) "resident_on_partition"
             "The GPU partition this VGPU is running on"
-        ; field ~qualifier:DynamicRO ~ty:(Ref _gpu_partition) ~lifecycle:[]
+        ; field ~qualifier:DynamicRO ~ty:(Ref _gpu_partition)
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VRef null_ref))
             "scheduled_to_be_resident_on_partition"
             "The GPU partition reserved for this VGPU, which becomes its \
              resident_on_partition once the VM is running"
-        ; field ~qualifier:DynamicRO ~ty:Int ~lifecycle:[]
-            ~default_value:(Some (VInt 0L)) "partition_layout_generation"
-            "The partition_layout_generation of the PGPU as it stood when this \
-             VGPU was bound to a partition. A binding whose generation no \
-             longer matches the PGPU's names a piece of silicon that has since \
-             been replaced"
         ]
       ()
 end
@@ -8335,6 +8333,24 @@ let gpu_partition_state =
       ]
     )
 
+(** What an administrator has asked for the partition. Lists every value from
+    the first release on, like the enums around it. *)
+let gpu_partition_state_intent =
+  Enum
+    ( "gpu_partition_state_intent"
+    , [
+        ("present", "The partition is to stay on the pGPU")
+      ; ( "destroying"
+        , "The partition is to be destroyed: it is destroyed as soon as no VM \
+           uses it"
+        )
+      ; ( "disabled"
+        , "The partition is kept, and no new VGPU is booked on it; a VM that \
+           uses it keeps running"
+        )
+      ]
+    )
+
 (** Who manages a GPU_partition row. Lists every value from the first release
     on, like the enum above. *)
 let gpu_partition_managed_by =
@@ -8357,7 +8373,8 @@ let gpu_partition_managed_by =
 
 module GPU_partition = struct
   let create =
-    call ~name:"create" ~lifecycle:[]
+    call ~name:"create"
+      ~lifecycle:[(Published, "26.24.0-next", "")]
       ~doc:
         "Record a partition of a pGPU that is divided already, then ask the \
          pGPU's host to make it: its row is returned, with the state pending \
@@ -8414,7 +8431,8 @@ module GPU_partition = struct
       ~allowed_roles:_R_POOL_OP ()
 
   let destroy =
-    call ~name:"destroy" ~lifecycle:[]
+    call ~name:"destroy"
+      ~lifecycle:[(Published, "26.24.0-next", "")]
       ~doc:
         "Remove the partition from its pGPU if it is there, then delete its \
          row. Refused while a VM uses the partition; where the host's write \
@@ -8432,53 +8450,124 @@ module GPU_partition = struct
           ]
       ~allowed_roles:_R_POOL_OP ()
 
+  let set_state_intent =
+    call ~name:"set_state_intent"
+      ~lifecycle:[(Published, "26.24.0-next", "")]
+      ~doc:
+        "Ask for the partition to be destroyed, or take the request back, or \
+         disable it. [destroying] destroys the partition at once when no VM \
+         uses it; otherwise the request is stored, the partition accepts no \
+         new VGPU, and the host destroys it once no VM uses it. If the call \
+         fails after the request is stored, or the host is busy, the request \
+         stays stored and the host carries it out. Where the host's write \
+         scope is whole-card it is refused: destroy the partition by setting \
+         the partition mode intent of its pGPU instead. [present] takes a \
+         stored request back, and also ends [disabled]. [disabled] keeps the \
+         partition and refuses new VGPUs on it; it also takes a stored request \
+         back. Both are refused once the partition is being destroyed, and \
+         neither is refused under the whole-card write scope."
+      ~params:
+        [
+          (Ref _gpu_partition, "self", "The partition")
+        ; (gpu_partition_state_intent, "value", "The request")
+        ]
+      ~errs:
+        Api_errors.
+          [
+            not_supported_during_upgrade
+          ; other_operation_in_progress
+          ; gpu_partition_helper_unavailable
+          ; gpu_partition_request_refused
+          ; gpu_partition_operation_incomplete
+          ; gpu_partition_in_use_by_vm
+          ; host_offline
+          ]
+      ~allowed_roles:_R_POOL_OP ()
+
+  let mark_destroying =
+    call ~name:"mark_destroying" ~lifecycle:[]
+      ~doc:
+        "Internal: run on the coordinator by the host of the partition's GPU. \
+         Marks the partition as being destroyed when it still has the expected \
+         state and state intent, and no VM uses it; gives whether it did."
+      ~params:
+        [
+          (Ref _gpu_partition, "self", "The partition")
+        ; (gpu_partition_state, "expected_state", "The state it was read in")
+        ; ( gpu_partition_state_intent
+          , "expected_state_intent"
+          , "The state intent it was read with"
+          )
+        ]
+      ~result:
+        (Bool, "Whether the partition was marked: false when it has changed")
+      ~errs:Api_errors.[gpu_partition_in_use_by_vm]
+      ~hide_from_docs:true ~pool_internal:true ~allowed_roles:_R_LOCAL_ROOT_ONLY
+      ()
+
   let t =
     create_obj ~name:_gpu_partition
       ~descr:"A hardware partition of a physical GPU (pGPU)" ~doccomments:[]
       ~gen_constructor_destructor:false ~gen_events:true ~in_db:true
-      ~lifecycle:[] ~messages:[create; destroy]
+      ~lifecycle:[(Published, "26.24.0-next", "")]
+      ~messages:[create; destroy; set_state_intent; mark_destroying]
       ~messages_default_allowed_roles:_R_POOL_OP ~persist:PersistEverything
       ~in_oss_since:None
       ~contents:
         [
-          uid _gpu_partition ~lifecycle:[]
-        ; field ~qualifier:StaticRO ~ty:(Ref _pgpu) ~lifecycle:[]
+          uid _gpu_partition ~lifecycle:[(Published, "26.24.0-next", "")]
+        ; field ~qualifier:StaticRO ~ty:(Ref _pgpu)
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VRef null_ref)) "PGPU"
             "The pGPU this is a partition of"
-        ; field ~qualifier:StaticRO ~ty:String ~lifecycle:[]
+        ; field ~qualifier:StaticRO ~ty:String
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VString "")) "profile"
             "The partition profile, as published by the device, that this \
              partition was created with"
-        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[]
+        ; field ~qualifier:StaticRO ~ty:Int
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VInt 0L)) "vendor_slot_id"
             "The vendor's own index for this partition, which is what makes it \
              possible to match a partition here against the same one in the \
              vendor's tools. Dividing the pGPU again renumbers its partitions, \
              so this is not a durable name for a partition: use its uuid \
              instead"
-        ; field ~qualifier:DynamicRO ~ty:(Set (Ref _vgpu)) ~lifecycle:[]
+        ; field ~qualifier:DynamicRO ~ty:(Set (Ref _vgpu))
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             "resident_VGPUs" "List of VGPUs running on this partition"
-        ; field ~qualifier:DynamicRO ~ty:(Set (Ref _vgpu)) ~lifecycle:[]
+        ; field ~qualifier:DynamicRO ~ty:(Set (Ref _vgpu))
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             "scheduled_VGPUs"
             "List of VGPUs that have reserved this partition but are not yet \
              running on it"
-        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[]
+        ; field ~qualifier:StaticRO ~ty:Int
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VInt (-1L))) "placement_start"
             "The start of this partition's placement on the pGPU, in the \
              vendor's placement units; -1 if not known"
-        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[]
+        ; field ~qualifier:StaticRO ~ty:Int
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VInt (-1L))) "placement_size"
             "The length of this partition's placement on the pGPU, in the same \
              units; -1 if not known"
-        ; field ~qualifier:DynamicRO ~ty:gpu_partition_state ~lifecycle:[]
+        ; field ~qualifier:DynamicRO ~ty:gpu_partition_state
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VEnum "present")) "state"
             "Whether the pGPU's last read showed this partition, or the \
              partition is being destroyed"
-        ; field ~qualifier:StaticRO ~ty:gpu_partition_managed_by ~lifecycle:[]
+        ; field ~qualifier:DynamicRO ~ty:gpu_partition_state_intent
+            ~lifecycle:[(Published, "26.24.0-next", "")]
+            ~default_value:(Some (VEnum "present")) "state_intent"
+            "Whether the partition is to stay; to stay with no new VGPU booked \
+             on it; or to be destroyed as soon as no VM uses it"
+        ; field ~qualifier:StaticRO ~ty:gpu_partition_managed_by
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VEnum "manual")) "managed_by"
             "Who manages this partition: an administrator, xapi, or another \
              component"
-        ; field ~qualifier:StaticRO ~ty:Int ~lifecycle:[]
+        ; field ~qualifier:StaticRO ~ty:Int
+            ~lifecycle:[(Published, "26.24.0-next", "")]
             ~default_value:(Some (VInt (-1L))) "profile_id"
             "The vendor's id of the partition profile that this partition was \
              created with; -1 if not known"

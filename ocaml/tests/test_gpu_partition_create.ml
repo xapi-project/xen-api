@@ -30,16 +30,7 @@ let refs () = Alcotest.list (Alcotest_comparators.ref ())
 
 (* -- the card and what it reads -------------------------------------- *)
 
-let profile ?(remaining = 1) ~id name starts size : Geometry.profile =
-  {
-    profile_id= id
-  ; name
-  ; name_status= None
-  ; instance_count= 7
-  ; remaining= Value remaining
-  ; placements= List.map (fun start -> {Geometry.start; size}) starts
-  ; signature= Null
-  }
+let profile = H.profile
 
 let one_g = profile ~id:19 "1g" [0; 1; 2; 3; 4; 5; 6] 1
 
@@ -55,16 +46,7 @@ let instance ~profile_name ~start ~size : Geometry.gpu_instance =
   ; compute_instances= []
   }
 
-let with_profiles profiles =
-  H.with_data (fun d ->
-      {
-        d with
-        Probe.geometry=
-          Option.map
-            (fun (g : Geometry.t) -> {g with Geometry.profiles= Value profiles})
-            d.Probe.geometry
-      }
-  )
+let with_profiles = H.with_profiles
 
 (* A card with its MIG mode on, showing [shows] and the catalogue [profiles] *)
 let on_card ?(profiles = [one_g; two_g]) ?(shows = []) () =

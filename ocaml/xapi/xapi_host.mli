@@ -943,6 +943,7 @@ val sync_gpu_partitioning_on :
        )
   -> ?converge:(held:held -> pgpu:API.ref_PGPU -> Xapi_gpu_converge.answer)
   -> ?turn_off:(held:held -> pgpu:API.ref_PGPU -> Xapi_gpu_converge.answer)
+  -> ?finish_destroys:(held:held -> [`Settled | `Retry])
   -> lock:Gpu_lock.t
   -> retry:(unit -> unit)
   -> __context:Context.t
@@ -956,7 +957,10 @@ val sync_gpu_partitioning_on :
     converges. Each pass that asks for a retry, or whose converge raises, is
     counted on the card. A card whose request did so [gpu_drain_attempt_cap]
     evaluations in a row is held: the evaluation no longer converges it and
-    asks for no retry for it *)
+    asks for no retry for it. After the converges, [finish_destroys] (by
+    default {!Xapi_gpu_partition.finish_owed_destroys} on this host) destroys
+    the partitions that are asked to be destroyed, and the evaluation asks for
+    a retry when it answers [`Retry] *)
 
 val converge_cards :
      __context:Context.t

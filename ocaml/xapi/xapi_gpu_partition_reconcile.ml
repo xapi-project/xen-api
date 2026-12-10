@@ -277,7 +277,8 @@ let apply_manual ~new_rows ~__context ~self read =
         ~vendor_slot_id:(Int64.of_int gi.gi_id)
         ~placement_start:(Int64.of_int gi.placement.start)
         ~placement_size:(Int64.of_int gi.placement.size)
-        ~state:`present ~managed_by:`manual ~profile_id:(profile_id_of gi)
+        ~state:`present ~state_intent:`present ~managed_by:`manual
+        ~profile_id:(profile_id_of gi)
     )
     create ;
   let shown_again = List.filter (changes_state `present) shown in

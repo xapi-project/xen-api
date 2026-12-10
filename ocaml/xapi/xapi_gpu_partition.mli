@@ -56,12 +56,7 @@ val apply :
     on the card the VGPU holds at the card level for the reference being set:
     [scheduled_to_be_resident_on] for a reservation, [resident_on] for a
     confirmation. Any other pick is logged and the transition then behaves as
-    if nothing had been chosen.
-
-    Binding a VGPU to a partition it was not already bound to records the
-    card's [partition_layout_generation] on the VGPU. Promoting a reservation
-    to resident is not a new binding, so the recorded generation is kept and a
-    reservation made stale before it was confirmed stays stale. *)
+    if nothing had been chosen. *)
 
 val set_evaluation_waker : (unit -> unit) -> unit
 (** Registers what {!wake_evaluation_if_leaving} and
@@ -81,7 +76,8 @@ val card_owed : __context:Context.t -> API.ref_PGPU -> bool
 
 val wake_evaluation_if_waiting : __context:Context.t -> unit
 (** Runs the registered wake-up when a card of this host waits for a converge,
-    or the host is leaving, so that a card held back because a VM used it is
+    a partition of one of its cards is asked to be destroyed, or the host is
+    leaving, so that a card held back because a VM used it is
     finished at once when that VM goes. Every card of the host that the
     database lists counts, bound to the driver or not, so that a card that
     cannot be changed may cause one needless evaluation. Does nothing
@@ -102,7 +98,15 @@ val apply_nolock :
     site that can be reached from inside it must use this form. Three can:
     [VGPU.atomic_set_resident_on], [Vgpuops.allocate_vgpu_to_gpu] (reached
     from [allocate_vm_to_host], which runs both inside and outside the lock)
-    and [clear_reservations]. *)
+    and [abort_booking] (called by [clear_reservations]). *)
+
+val abort_booking : __context:Context.t -> vgpu:API.ref_VGPU -> unit
+(** Gives back what an aborted start, resume or migrate of the VGPU had booked:
+    applies the [Abort] transition, which clears its scheduled partition, and
+    when that partition was asked to be destroyed and its card is on another
+    host, logs that the card's host finishes it at its next evaluation. Takes
+    no lock, as {!apply_nolock}. Does not wake the evaluation: see
+    {!wake_evaluation_if_waiting}. *)
 
 (** {2 Reading a reference} *)
 
@@ -111,31 +115,22 @@ type binding =
   | Resident  (** [resident_on_partition] *)
   | Scheduled  (** [scheduled_to_be_resident_on_partition] *)
 
-type location = {
-    card: API.ref_PGPU
-  ; host: API.ref_host
-  ; generation: int64  (** the card's partition_layout_generation *)
-}
+type location = {card: API.ref_PGPU; host: API.ref_host}
 
 val locate : __context:Context.t -> API.ref_GPU_partition -> location option
-(** The card, host and layout generation of a partition. [None] once the
-    partition or its card has been destroyed: either can go between two reads,
-    so this does not test validity first and then read. *)
+(** The card and host of a partition. [None] once the partition or its card has
+    been destroyed: either can go between two reads, so this does not test
+    validity first and then read. *)
 
 (** What a VGPU's partition reference means now.
 
-    Re-dividing a card destroys partitions, and a host reboot loses the
-    division altogether. The database does not clear a VGPU's reference when
-    the partition it names is destroyed, so a reference can be non-null and
-    still name nothing. A reference is only honoured when the partition still
-    exists, is on the host being asked about, and the card has not been
-    re-divided since the VGPU was bound to it. *)
+    The database does not clear a VGPU's reference when the partition row it
+    names is destroyed, so a reference can be non-null and still name nothing.
+    A reference is only honoured when the partition still exists and is on the
+    host being asked about. *)
 type resolution =
   | Unbound  (** the reference is null: the VGPU holds no partition *)
-  | Live of API.ref_GPU_partition  (** all three conditions hold *)
-  | Stale_generation
-      (** the partition exists on this host, but its card has been re-divided
-          since the VGPU was bound to it, so it may be different hardware *)
+  | Live of API.ref_GPU_partition  (** both conditions hold *)
   | Wrong_host
       (** the partition exists, but on another host than the one asked about,
           as after a VM is resumed or migrated elsewhere *)
@@ -148,15 +143,10 @@ val resolve_ref :
   -> on_host:API.ref_host
   -> resolution
 (** [resolve_ref ~__context ~self binding ~on_host] is what [self]'s [binding]
-    reference means for a VM on [on_host]. The three failure cases are kept
-    apart because each wants a different response: placing a VM treats all of
-    them as no partition and chooses again, resuming one refuses and says
-    which, and counting capacity does not count them as occupied.
-
-    The VGPU stores one layout generation for both references. While a
-    reservation is held on another card than the resident partition, as during
-    a migration, the generation describes the reservation, so the resident
-    reference's generation check compares against the wrong card. *)
+    reference means for a VM on [on_host]. The two failure cases are kept
+    apart because each wants a different response: placing a VM treats both
+    as no partition and chooses again, resuming one refuses and says which,
+    and counting capacity does not count them as occupied. *)
 
 val string_of_binding : binding -> string
 
@@ -166,8 +156,7 @@ val occupants :
   __context:Context.t -> self:API.ref_GPU_partition -> API.ref_VGPU list
 (** [occupants ~__context ~self] is the VGPUs running on or reserved on the
     partition [self] whose reference to it resolves as {!Live} on its host.
-    A VGPU whose binding is stale does not occupy the partition, so counting
-    it would refuse VMs that fit. Empty if [self] no longer exists. *)
+    Empty if [self] no longer exists. *)
 
 (** {2 Destroying a row} *)
 
@@ -188,23 +177,134 @@ val pgpu_busy : [`PGPU] Ref.t -> exn
     partitioning is busy: OTHER_OPERATION_IN_PROGRESS, naming the GPU and
     {!apply_operation_type}. *)
 
-val mark_destroying :
-  __context:Context.t -> self:API.ref_GPU_partition -> API.gpu_partition_state
-(** [mark_destroying ~__context ~self] sets the state of the row [self] to
-    [destroying], in one step with checking that no VM uses it, under the lock
-    that bookings of partitions are written under: [GPU_PARTITION_IN_USE_BY_VM]
-    otherwise, and the state is not changed. A row that is [destroying] is
-    marked again. Gives the state the row had. *)
+(** What a row said before a mark: its state, and what is asked of it *)
+type before_mark = {
+    state: API.gpu_partition_state
+  ; intent: API.gpu_partition_state_intent
+}
 
-val destroy_marked :
+val mark_destroying :
+     __context:Context.t
+  -> self:API.ref_GPU_partition
+  -> expected_state:API.gpu_partition_state
+  -> expected_state_intent:API.gpu_partition_state_intent
+  -> bool
+(** [mark_destroying ~__context ~self ~expected_state ~expected_state_intent]
+    runs on the coordinator. When the row [self] still has the expected state
+    and state intent, it sets both to [destroying] and gives [true], in one
+    step under the lock that bookings and every change of the intent are written
+    under; [GPU_PARTITION_IN_USE_BY_VM] when a VM uses the partition, and then
+    nothing is changed. It gives [false], and changes nothing, when the row is
+    gone or says something else: another writer came first. A row that is
+    [destroying] is marked again. *)
+
+(** How the card's host marks a row: [mark ~__context ~self before] asks for
+    {!mark_destroying} with what the host read. *)
+type mark =
+  __context:Context.t -> self:API.ref_GPU_partition -> before_mark -> bool
+
+val mark_on_coordinator : mark
+(** The mark of the card's host: calls {!mark_destroying} directly on the
+    coordinator, and by the message of that name on a member. *)
+
+val give_back :
+     ?between:(unit -> unit)
+  -> __context:Context.t
+  -> self:API.ref_GPU_partition
+  -> before_mark
+  -> unit
+(** Gives back what a mark changed when it turned [present] or [pending] into
+    [destroying]: the intent first and the state last, so that the row is
+    [destroying], which every writer on the coordinator refuses, until the last
+    write. [between] runs between the two writes. *)
+
+val assert_not_destroying :
+  __context:Context.t -> self:API.ref_GPU_partition -> unit
+(** Refuses with the reason [destroy_in_progress] when the row is
+    [destroying]. It takes no lock: it is the check that the cancel and the
+    setter make under theirs. *)
+
+val forward_unless_gone :
   __context:Context.t -> self:API.ref_GPU_partition -> (unit -> unit) -> unit
-(** [destroy_marked ~__context ~self forward] marks the row as
-    {!mark_destroying} does, then runs [forward], which sends {!destroy} to the
-    GPU's host: the coordinator does this. A refusal by [forward] that leaves
-    the card as it was gives the mark back, so the row is [present] again, but
-    only when this call found it [present]: a row that was [destroying] stays
-    so. The refusal is raised again. A refusal for a destroy that is partly
-    done, or whose outcome is not known, leaves the row [destroying]. *)
+(** [forward_unless_gone ~__context ~self forward] runs [forward], which sends
+    a call about the row to the GPU's host. When [forward] raises and the row
+    is gone, the host's evaluation or another call destroyed it, and the call
+    has succeeded: it returns. Any other exception is raised again. *)
+
+val set_state_intent :
+     __context:Context.t
+  -> self:API.ref_GPU_partition
+  -> value:API.gpu_partition_state_intent
+  -> forward:(unit -> unit)
+  -> unit
+(** [set_state_intent ~__context ~self ~value ~forward] is the request that the
+    partition is, or is not, destroyed, as the coordinator takes it.
+    - [`present]: takes a stored request back; refused with
+      [destroy_in_progress] once the row is [destroying];
+    - [`disabled]: keeps the row and refuses new bookings on it, and takes a
+      stored request back, so the host's evaluation never destroys it; refused
+      with [destroy_in_progress] once the row is [destroying]; allowed under the
+      whole-card write scope; never forwarded;
+    - [`destroying]: refused with [destroy_in_progress] once the row is
+      [destroying], as the cancel is, so that a request is never reported made
+      while a call that is under way may give its mark back; refused with
+      [whole_card_write_scope] under the whole-card
+      write scope. The request is stored, and refuses new bookings. While a
+      VGPU uses the partition that is all. Otherwise [forward] sends the
+      request to the GPU's host (see {!destroy_on_request}), after the lock
+      that bookings are written under is released. The request stays after a
+      refusal and is asked again by the host's next evaluation, or by
+      [xe pgpu-scan];
+      setting [state-intent=present] takes it back. *)
+
+val destroy_on_request :
+     __context:Context.t
+  -> self:API.ref_GPU_partition
+  -> read:
+       (   held:'held
+        -> __context:Context.t
+        -> card:API.ref_PGPU
+        -> ( ( 'c
+             , Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+             )
+             Gpu_partition_helper.observation
+           , string
+           )
+           result
+       )
+  -> write:
+       (   held:'held
+        -> __context:Context.t
+        -> card:API.ref_PGPU
+        -> profile_id:int
+        -> start:int
+        -> Gpu_partition_probe.destroy_outcome
+       )
+  -> hold:'held hold
+  -> card_occupied:(__context:Context.t -> card:API.ref_PGPU -> bool)
+  -> mark:mark
+  -> unit
+(** [destroy_on_request] runs on the GPU's host and carries out a stored
+    request to destroy the row. Inside [hold] it takes the row, as the host's
+    evaluation does: only if the row is still asked to be destroyed and no VM
+    keeps it; then it destroys it as {!destroy} does. A row that is not taken
+    is left as it is, and so is the request when [hold] is busy past its
+    bound: the evaluation finishes it. A refusal that leaves the card as it was
+    gives the mark back and is raised; the request stays stored. A row whose
+    card is gone is deleted, under the global lock, only if it is still asked to
+    be destroyed, read again there; the master's database sweep clears the VGPU
+    references to the rows of a gone card before it deletes them. Refused with
+    [not_supported_during_upgrade] during an upgrade and with
+    [gpu_partition_helper_unavailable] when GPU partitioning is not active on
+    the host, before anything is read. *)
+
+val cancel_destroy : __context:Context.t -> self:API.ref_GPU_partition -> unit
+(** The [`present] arm of {!set_state_intent}: takes a stored request back. *)
+
+val disable : __context:Context.t -> self:API.ref_GPU_partition -> unit
+(** The [`disabled] arm of {!set_state_intent}: keeps the row, refuses new
+    bookings on it and takes a stored request back; refused with
+    [destroy_in_progress] once the row is [destroying]. *)
 
 (** Why the helper's command that removes a partition did not remove it *)
 type stopped =
@@ -258,13 +358,15 @@ val destroy :
        )
   -> hold:'held hold
   -> card_occupied:(__context:Context.t -> card:API.ref_PGPU -> bool)
+  -> mark:mark
   -> unit
 (** [destroy ~__context ~self ~read ~write ~hold ~card_occupied] removes the
     partition of the row [self] from its GPU if it is there, and deletes the
     row. [read] observes the GPU, and runs inside [hold], with the witness that
     [hold] gives; an [Error] says why it could not. [write] removes the GPU
     instance of a profile id that starts at a placement, and runs inside [hold]
-    too.
+    too. Every read that answers stores the GPU's supported and remaining
+    partition profiles, also when the call is then refused.
     Raises [NOT_SUPPORTED_DURING_UPGRADE]
     while the pool is being updated or upgraded. If the GPU is gone from the
     database, the row is deleted and nothing is read. Otherwise, while the
@@ -279,9 +381,9 @@ val destroy :
       is divided, or holds its partitions without VFs), and the write scope is
       [Whole_card] and [card_occupied] says a VM runs on the GPU:
       [GPU_PARTITION_REQUEST_REFUSED] with the reason [vgpu_resident]; the row
-      stays, and nothing is written. This is checked under the host's GPU
-      partitioning lock, which a VM start does not take: a VM that starts
-      during the write is not refused;
+      stays, and nothing is written to the GPU. This is checked under the
+      host's GPU partitioning lock, which a VM start does not take: a VM that
+      starts during the write is not refused;
     - it shows the partition, and the observation allows removing it, and
       the write scope is [Targeted] or no VM runs on the GPU: [write] runs. If
       it reports the partition removed or already gone, the row is deleted,
@@ -304,7 +406,12 @@ val destroy :
       partition and its observation contradicts itself or cannot tell whether
       it has partitions: [GPU_PARTITION_HELPER_UNAVAILABLE] with the reason
       [card_not_read], or the reason the read gives;
-    - the hold stays busy: [OTHER_OPERATION_IN_PROGRESS].
+    - the hold stays busy: [OTHER_OPERATION_IN_PROGRESS], and nothing is
+      written.
+
+    Inside [hold], first, the row is marked [destroying] (see
+    {!mark_destroying}); a refusal that leaves the card as it was gives the
+    mark back, still inside [hold], before it is raised.
 
     A call again on a [destroying] row finishes the work. A VGPU's partition
     reference to the deleted row is not cleared here: it dangles until the
@@ -343,6 +450,14 @@ module Create_reason : sig
   val in_use_on_card : string
 
   val partition_not_present : string
+
+  val whole_card_write_scope : string
+
+  val destroy_requested : string
+
+  val destroy_in_progress : string
+
+  val partition_disabled : string
 end
 
 val assert_card_enabled :
@@ -451,11 +566,49 @@ val create :
 val clear_destroyed_refs : __context:Context.t -> unit
 (** [clear_destroyed_refs ~__context] sets to null every VGPU reference that
     {!resolve_ref} would call {!Destroyed}, and nothing else. It destroys no
-    VGPU: the VGPU belongs to its VM, and the partition it ran on is gone
-    because the card was re-divided or the host rebooted, not because the VM
-    went away. References that are {!Stale_generation} or {!Wrong_host} are
-    left alone, since resuming a VM must still be able to refuse on them and
-    say why.
+    VGPU: the VGPU belongs to its VM, and the partition it ran on is gone,
+    for example with its card, not because the VM went away. References that
+    are {!Wrong_host} are left alone, since resuming a VM must still be able to
+    refuse on them and say why.
 
     Run by the database garbage collector, which holds the database lock, so
     this takes no other lock. *)
+
+(** {2 Finishing requested destroys} *)
+
+val finish_owed_destroys :
+     held:'held
+  -> __context:Context.t
+  -> host:API.ref_host
+  -> read:
+       (   held:'held
+        -> __context:Context.t
+        -> card:API.ref_PGPU
+        -> ( ( 'c
+             , Gpumon_interface.Partition_helper.V1_0.Geometry.gpu_instance
+             )
+             Gpu_partition_helper.observation
+           , string
+           )
+           result
+       )
+  -> write:
+       (   held:'held
+        -> __context:Context.t
+        -> card:API.ref_PGPU
+        -> profile_id:int
+        -> start:int
+        -> Gpu_partition_probe.destroy_outcome
+       )
+  -> card_occupied:(__context:Context.t -> card:API.ref_PGPU -> bool)
+  -> mark:mark
+  -> [`Settled | `Retry]
+(** Under the host's hold, destroys every partition of the host's cards that is
+    asked to be destroyed and that no VM keeps: no VGPU uses it, and under the
+    whole-card write scope no VM runs on its card. A destroy that the card or
+    the helper refuses is logged, and the answer is [`Retry]; the row stays as
+    the destroy left it, except that a refusal that leaves the card as it was
+    gives the mark back. Each row is read again and marked by the coordinator
+    first, as a compare-and-set, so that bookings and the cancel of the request
+    refuse it while it is destroyed; a row that is gone, no longer asked, or
+    kept by a VM is left. [`Settled] otherwise. *)

@@ -133,6 +133,8 @@ let prototyped_of_field = function
       Some "26.24.0-next"
   | "GPU_partition", "state" ->
       Some "26.24.0-next"
+  | "GPU_partition", "state_intent" ->
+      Some "26.24.0-next"
   | "GPU_partition", "placement_size" ->
       Some "26.24.0-next"
   | "GPU_partition", "placement_start" ->
@@ -155,8 +157,6 @@ let prototyped_of_field = function
       Some "26.24.0-next"
   | "VGPU_type", "partition_slices" ->
       Some "26.24.0-next"
-  | "VGPU", "partition_layout_generation" ->
-      Some "26.18.0-next"
   | "VGPU", "scheduled_to_be_resident_on_partition" ->
       Some "26.18.0-next"
   | "VGPU", "resident_on_partition" ->
@@ -164,8 +164,6 @@ let prototyped_of_field = function
   | "GPU_group", "is_default_for_model" ->
       Some "26.24.0-next"
   | "PGPU", "requires_reset" ->
-      Some "26.18.0-next"
-  | "PGPU", "partition_layout_generation" ->
       Some "26.18.0-next"
   | "PGPU", "remaining_partition_profiles" ->
       Some "26.18.0-next"
@@ -320,6 +318,10 @@ let prototyped_of_message = function
   | "GPU_partition", "destroy" ->
       Some "26.24.0-next"
   | "GPU_partition", "create" ->
+      Some "26.24.0-next"
+  | "GPU_partition", "mark_destroying" ->
+      Some "26.24.0-next"
+  | "GPU_partition", "set_state_intent" ->
       Some "26.24.0-next"
   | "Rate_limit", "set_fill_rate" ->
       Some "26.17.0"

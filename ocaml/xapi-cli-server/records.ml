@@ -4858,6 +4858,16 @@ let gpu_partition_record rpc session_id gpu_partition =
               (x ()).API.gPU_partition_state
           )
           ()
+      ; make_field ~name:"state-intent"
+          ~get:(fun () ->
+            Record_util.gpu_partition_state_intent_to_string
+              (x ()).API.gPU_partition_state_intent
+          )
+          ~set:(fun v ->
+            Client.GPU_partition.set_state_intent ~rpc ~session_id ~self:!_ref
+              ~value:(Record_util.gpu_partition_state_intent_of_string v)
+          )
+          ()
       ; make_field ~name:"managed-by"
           ~get:(fun () ->
             Record_util.gpu_partition_managed_by_to_string

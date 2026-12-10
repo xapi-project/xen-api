@@ -43,9 +43,10 @@ val copy :
 
     [preserve_compatibility_metadata] defaults to [true], which is right for a
     snapshot or checkpoint: the copy stands for the same running vGPU on the
-    same card. A clone or copy must pass [false] — the new VM has never been
-    resident on any pGPU, so the metadata would describe hardware it has never
-    touched. *)
+    same card. It is right too for a clone or copy of a suspended VM, which
+    resumes from the source's memory image. A clone or copy of a halted VM
+    must pass [false] — the new VM has never been resident on any pGPU, so
+    the metadata would describe hardware it has never touched. *)
 
 (* Determine whether a VGPU requires passthrough of an entire PGPU, or
  * will be only require part of the PGPU. *)
