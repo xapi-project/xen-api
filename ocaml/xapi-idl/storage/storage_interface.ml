@@ -564,6 +564,23 @@ module StorageAPI (R : RPC) = struct
         ]
         (dbg_p @-> dp_p @-> allow_leak_p @-> returning unit_p err)
 
+    let destroy_stale =
+      let allow_leak_p = Param.mk ~name:"allow_leak" Types.bool in
+      declare "DP.destroy_stale"
+        [
+          "[DP.destroy_stale dbg id sr vdi vm allow_leak]: frees any resources \
+           associated with [id] and destroys it only if it's stale (attached \
+           but not activated)"
+        ]
+        (dbg_p
+        @-> dp_p
+        @-> sr_p
+        @-> vdi_p
+        @-> vm_p
+        @-> allow_leak_p
+        @-> returning unit_p err
+        )
+
     let destroy2 =
       let allow_leak_p = Param.mk ~name:"allow_leak" Types.bool in
       declare "DP.destroy2"
@@ -1441,6 +1458,16 @@ module type Server_impl = sig
 
     val destroy : context -> dbg:debug_info -> dp:dp -> allow_leak:bool -> unit
 
+    val destroy_stale :
+         context
+      -> dbg:debug_info
+      -> dp:dp
+      -> sr:sr
+      -> vdi:vdi
+      -> vm:vm
+      -> allow_leak:bool
+      -> unit
+
     val destroy2 :
          context
       -> dbg:debug_info
@@ -1767,6 +1794,9 @@ module Server (Impl : Server_impl) () = struct
     ) ;
     S.DP.destroy2 (fun dbg dp sr vdi vm allow_leak ->
         Impl.DP.destroy2 () ~dbg ~dp ~sr ~vdi ~vm ~allow_leak
+    ) ;
+    S.DP.destroy_stale (fun dbg dp sr vdi vm allow_leak ->
+        Impl.DP.destroy_stale () ~dbg ~dp ~sr ~vdi ~vm ~allow_leak
     ) ;
     S.DP.attach_info (fun dbg sr vdi dp vm ->
         Impl.DP.attach_info () ~dbg ~sr ~vdi ~dp ~vm
