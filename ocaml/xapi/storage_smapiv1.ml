@@ -1273,7 +1273,12 @@ module SMAPIv1 : Server_impl = struct
           ()
       )
 
-    let import_activate _context ~dbg:_ ~dp:_ ~sr:_ ~vdi:_ ~vm:_ = assert false
+    (* Only reached for a VDI that no tapdisk serves; see the wrapper. *)
+    let import_activate _context ~dbg ~dp:_ ~sr ~vdi ~vm:_ =
+      call_mirror_function ~f_name:"DATA.import_activate" ~dbg ~sr ~vdi
+        (fun ~dbg device_config _type sr self ->
+          Sm.vdi_import_activate ~dbg device_config _type sr self
+      )
 
     let get_nbd_server _context ~dbg:_ ~dp:_ ~sr:_ ~vdi:_ ~vm:_ = assert false
 

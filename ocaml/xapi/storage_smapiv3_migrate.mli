@@ -12,6 +12,12 @@
  * GNU Lesser General Public License for more details.
  *)
 
+(** The backend mirror: the backend that serves a VDI copies it to the
+    destination over NBD, and xapi starts, polls and stops the copy. VDIs on
+    SMAPIv3 SRs migrate this way, and so do VDIs on SMAPIv1 SRs whose backend
+    says it mirrors them ({!Storage_migrate_helper.mirror_kind_of_vdi});
+    the others take the tapdisk mirror of {!Storage_smapiv1_migrate}. *)
+
 module type SMAPIv2_MIRROR = Storage_interface.MIRROR
 
 module Copy : sig
@@ -39,6 +45,7 @@ val assert_migratable :
   -> active_vdis:[`VDI] API.Ref.t list
   -> snapshot_vdis:[`VDI] API.Ref.t list
   -> unit
-(** Rejects snapshot layouts the destination cannot reconstruct: VDI-level
-    snapshots that no VM snapshot accounts for, and snapshot VDIs whose active
-    disk has been deleted or is not part of the migration. *)
+(** Rejects snapshot layouts the backend mirror cannot reconstruct on the
+    destination: VDI-level snapshots that no VM snapshot accounts for, and
+    snapshot VDIs whose active disk has been deleted or is not part of the
+    migration. VDIs that take the tapdisk mirror are not checked. *)

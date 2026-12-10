@@ -159,6 +159,16 @@ let detach_snapshot_vdi ~dbg ~dp ~sr ~snapshot_vdi ~copy_vm =
     ~finally:(fun () -> Local.VDI.detach dbg dp sr snapshot_vdi copy_vm)
     (fun () -> Local.VDI.deactivate dbg dp sr snapshot_vdi copy_vm)
 
+(* Run [f] on a VDI just created on the destination, which the caller owns
+   only once it is returned: destroy it if [f] fails. *)
+let destroy_on_failure (module Remote : SMAPIv2) ~dbg ~dest_sr vdi f =
+  try f ()
+  with e ->
+    D.error "%s: destroying destination VDI %s, which could not be prepared: %s"
+      __FUNCTION__ (s_of_vdi vdi) (Printexc.to_string e) ;
+    D.log_and_ignore_exn (fun () -> Remote.VDI.destroy dbg dest_sr vdi) ;
+    raise e
+
 let create_destination_snapshot ~dbg ~dest_sr ~dest_url ~verify_dest
     ~dest_vdi_info ~src_content_id =
   let (module Remote) =
@@ -172,7 +182,12 @@ let create_destination_snapshot ~dbg ~dest_sr ~dest_url ~verify_dest
   D.debug "%s propagating src content_id %s onto dest snapshot %s" __FUNCTION__
     src_content_id
     (s_of_vdi dest_snapshot.vdi) ;
-  Remote.VDI.set_content_id dbg dest_sr dest_snapshot.vdi src_content_id ;
+  destroy_on_failure
+    (module Remote)
+    ~dbg ~dest_sr dest_snapshot.vdi
+    (fun () ->
+      Remote.VDI.set_content_id dbg dest_sr dest_snapshot.vdi src_content_id
+    ) ;
   {dest_snapshot with content_id= src_content_id}
 
 let mirror_snapshot_into_existing_dest ~dbg ~task ~sr ~snapshot_vdi_uuid
@@ -285,6 +300,7 @@ let create_destination_vdi (module Remote : SMAPIv2) ~dbg ~dest_sr ~vdi_info
       in
       D.debug "%s cloned VDI %s from base %s" __FUNCTION__ (s_of_vdi clone.vdi)
         (s_of_vdi base) ;
+      destroy_on_failure (module Remote) ~dbg ~dest_sr clone.vdi @@ fun () ->
       (* A clone inherits the base's identity, not [vdi_info]'s. *)
       Remote.VDI.set_name_label dbg dest_sr clone.vdi vdi_info.name_label ;
       Remote.VDI.set_name_description dbg dest_sr clone.vdi
@@ -403,12 +419,46 @@ end
 
 let assert_migratable ~__context ~vm_uuid ~active_vdis ~snapshot_vdis =
   let uuid self = Db.VDI.get_uuid ~__context ~self in
-  let is_v3_vdi vdi =
-    Storage_mux_reg.smapi_version_of_sr
-      (Storage_interface.Sr.of_string
-         (Db.SR.get_uuid ~__context ~self:(Db.VDI.get_SR ~__context ~self:vdi))
+  let origin_of s = Db.VDI.get_snapshot_of ~__context ~self:s in
+  (* The checks guard the backend mirror, which rebuilds each snapshot on
+     the destination copy of its parent; the tapdisk mirror finds its own
+     base and needs none of them. *)
+  let mirrored_by_backend self =
+    let sr =
+      Storage_interface.Sr.of_string
+        (Db.SR.get_uuid ~__context ~self:(Db.VDI.get_SR ~__context ~self))
+    in
+    let vdi =
+      Storage_interface.Vdi.of_string (Db.VDI.get_location ~__context ~self)
+    in
+    try
+      Storage_utils.transform_storage_exn (fun () ->
+          mirror_kind_of_vdi ~dbg:(Context.string_of_task __context) ~sr ~vdi
       )
-    = SMAPIv3
+      = State.Backend_mirror
+    with e ->
+      D.error "%s: cannot tell how VDI %s of VM %s is migrated: %s" __FUNCTION__
+        (uuid self) vm_uuid (Printexc.to_string e) ;
+      raise e
+  in
+  (* Every VDI of a snapshot tree takes the same mirror, so the backend is
+     asked about each active disk once, and a snapshot of one of them on the
+     same SR takes its answer. *)
+  let active_vdis = List.sort_uniq compare active_vdis in
+  let backend_active = List.filter mirrored_by_backend active_vdis in
+  let backend_snapshots =
+    List.sort_uniq compare snapshot_vdis
+    |> List.filter (fun s ->
+        let origin = origin_of s in
+        if
+          List.mem origin active_vdis
+          && Db.VDI.get_SR ~__context ~self:s
+             = Db.VDI.get_SR ~__context ~self:origin
+        then
+          List.mem origin backend_active
+        else
+          mirrored_by_backend s
+    )
   in
   let abort what items render =
     raise
@@ -423,8 +473,9 @@ let assert_migratable ~__context ~vm_uuid ~active_vdis ~snapshot_vdis =
   in
   (* A VDI-level snapshot can be taken of a snapshot as well as of an active
      disk, so the whole snapshot tree below the VM's disks has to be walked. A
-     snapshot lives on its origin's SR, so the SMAPI version is settled at the
-     roots, and the snapshots the VM owns are roots in their own right. *)
+     snapshot lives on its origin's SR and takes the same mirror, so the
+     mirror is settled at the roots, and the snapshots the VM owns are roots
+     in their own right. *)
   let rec hidden_below origin =
     Db.VDI.get_snapshots ~__context ~self:origin
     |> List.concat_map (fun s ->
@@ -435,25 +486,21 @@ let assert_migratable ~__context ~vm_uuid ~active_vdis ~snapshot_vdis =
     )
   in
   let hidden =
-    active_vdis @ snapshot_vdis
-    |> List.sort_uniq compare
-    |> List.filter is_v3_vdi
-    |> List.concat_map hidden_below
+    List.concat_map hidden_below (backend_active @ backend_snapshots)
   in
   if hidden <> [] then
     abort
-      "it has VDI-level snapshots on SMAPIv3 SRs that are not part of any VM \
-       snapshot and must be deleted before migrating:"
+      "it has VDI-level snapshots migrated by their storage backend that are \
+       not part of any VM snapshot and must be deleted before migrating:"
       hidden (fun (s, origin) ->
         Printf.sprintf "%s (snapshot of %s)" (uuid s) (uuid origin)
     ) ;
   (* The destination rebuilds a snapshot on top of its active disk, so that disk
      must still exist and must be migrating with it. *)
-  let origin_of s = Db.VDI.get_snapshot_of ~__context ~self:s in
   let orphans =
-    snapshot_vdis
-    |> List.filter (fun s -> not (List.mem (origin_of s) active_vdis))
-    |> List.filter is_v3_vdi
+    List.filter
+      (fun s -> not (List.mem (origin_of s) active_vdis))
+      backend_snapshots
   in
   let deleted, detached =
     List.partition
@@ -462,13 +509,13 @@ let assert_migratable ~__context ~vm_uuid ~active_vdis ~snapshot_vdis =
   in
   if deleted <> [] then
     abort
-      "it has snapshot VDIs on SMAPIv3 SRs whose active disk has been deleted; \
-       delete these snapshots before migrating:"
+      "it has snapshot VDIs migrated by their storage backend whose active \
+       disk has been deleted; delete these snapshots before migrating:"
       deleted uuid ;
   if detached <> [] then
     abort
-      "it has snapshot VDIs on SMAPIv3 SRs whose active disk is not part of \
-       this migration:"
+      "it has snapshot VDIs migrated by their storage backend whose active \
+       disk is not part of this migration:"
       detached (fun s ->
         Printf.sprintf "%s (active disk %s)" (uuid s) (uuid (origin_of s))
     )
@@ -500,7 +547,7 @@ module MIRROR : SMAPIv2_MIRROR = struct
         raise
           (Storage_error
              (Migration_preparation_failure
-                "Incorrect remote mirror format for SMAPIv3"
+                "Incorrect remote mirror format for the backend mirror"
              )
           )
     | Mirror.SMAPIv3_mirror {nbd_export; mirror_datapath; mirror_vdi} -> (
@@ -531,6 +578,7 @@ module MIRROR : SMAPIv2_MIRROR = struct
               ; vdi
               ; live_vm
               ; mirror_key= Some mk
+              ; mirror_kind= Some State.Backend_mirror
               }
           in
           State.add mirror_id (State.Send_op alm) ;
@@ -586,10 +634,10 @@ module MIRROR : SMAPIv2_MIRROR = struct
       D.debug "%s activating dp %s sr: %s vdi: %s vm: %s" __FUNCTION__ leaf_dp
         (s_of_sr sr) (s_of_vdi leaf.vdi) (s_of_vm vm) ;
       Remote.VDI.activate3 dbg leaf_dp sr leaf.vdi vm ;
-      let qcow2_res =
+      let received =
         {Mirror.mirror_vdi= leaf; mirror_datapath= leaf_dp; nbd_export}
       in
-      let remote_mirror = Mirror.SMAPIv3_mirror qcow2_res in
+      let remote_mirror = Mirror.SMAPIv3_mirror received in
       D.debug
         "%s updating receiving state locally to id: %s vm: %s vdi_info: %s"
         __FUNCTION__ mirror_id (s_of_vm vm)
@@ -600,20 +648,21 @@ module MIRROR : SMAPIv2_MIRROR = struct
             Receive_state.
               {
                 sr
-              ; leaf_vdi= qcow2_res.mirror_vdi.vdi
-              ; leaf_dp= qcow2_res.mirror_datapath
+              ; leaf_vdi= received.mirror_vdi.vdi
+              ; leaf_dp= received.mirror_datapath
               ; remote_vdi= vdi_info.vdi
               ; mirror_vm= vm
               ; dummy_vdi=
                   Vdi.of_string "dummy"
-                  (* No dummy_vdi is needed when migrating from SMAPIv3 SRs, having a
-                     "dummy" VDI here is fine as cleanup code for SMAPIv3 will not
-                     access dummy_vdi, and all the clean up functions will ignore
-                     exceptions when trying to clean up the dummy VDIs even if they
-                     do access dummy_vdi. The same applies to parent_vdi *)
+                  (* The backend mirror needs no dummy_vdi; having a "dummy" VDI
+                     here is fine as its cleanup code does not access dummy_vdi,
+                     and all the clean up functions will ignore exceptions when
+                     trying to clean up the dummy VDIs even if they do access
+                     dummy_vdi. The same applies to parent_vdi *)
               ; parent_vdi= Vdi.of_string "dummy"
               ; url
               ; verify_dest
+              ; mirror_kind= Some State.Backend_mirror
               }
         ) ;
       remote_mirror

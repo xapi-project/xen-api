@@ -44,6 +44,7 @@ let sample_send_state =
     ; live_vm= Storage_interface.Vm.of_string "0"
     ; mirror_key= None
     ; vdi= Storage_interface.Vdi.of_string ""
+    ; mirror_kind= Some Storage_migrate_helper.State.Tapdisk_mirror
     }
 
 let sample_receive_state =
@@ -59,6 +60,7 @@ let sample_receive_state =
     ; mirror_vm= Vm.of_string "mirror_vm"
     ; url= ""
     ; verify_dest= false
+    ; mirror_kind= Some Storage_migrate_helper.State.Backend_mirror
     }
 
 let sample_copy_state =
@@ -132,7 +134,86 @@ let test_clear () =
     (Alcotest_comparators.only_compare ())
     "State was not empty after clearing" state ([], [], [])
 
-let test = [("clear", `Quick, test_clear)]
+(* State persisted by a xapi that did not record the mirror kind, or by one
+   that recorded a field this one does not know. *)
+let without field = function
+  | Rpc.Dict fields ->
+      Rpc.Dict (List.filter (fun (k, _) -> k <> field) fields)
+  | rpc ->
+      Alcotest.failf "expected a record, got %s" (Rpc.to_string rpc)
+
+let with_field field value = function
+  | Rpc.Dict fields ->
+      Rpc.Dict ((field, value) :: fields)
+  | rpc ->
+      Alcotest.failf "expected a record, got %s" (Rpc.to_string rpc)
+
+let mirror_kind =
+  Alcotest.(
+    option
+      (of_pp (fun ppf k ->
+           Fmt.string ppf (Storage_migrate_helper.State.string_of_mirror_kind k)
+       )
+      )
+  )
+
+let test_mirror_kind_upgrade () =
+  let open Storage_migrate_helper.State in
+  let send =
+    Send_state.(rpc_of_t sample_send_state |> without "mirror_kind" |> t_of_rpc)
+  in
+  Alcotest.check mirror_kind "send state without a mirror kind" None
+    send.Send_state.mirror_kind ;
+  let receive =
+    Receive_state.(
+      rpc_of_t sample_receive_state |> without "mirror_kind" |> t_of_rpc
+    )
+  in
+  Alcotest.check mirror_kind "receive state without a mirror kind" None
+    receive.Receive_state.mirror_kind
+
+let test_mirror_kind_round_trip () =
+  let open Storage_migrate_helper.State in
+  List.iter
+    (fun kind ->
+      let send =
+        Send_state.(
+          rpc_of_t {sample_send_state with mirror_kind= kind} |> t_of_rpc
+        )
+      in
+      Alcotest.check mirror_kind "send state" kind send.Send_state.mirror_kind ;
+      let receive =
+        Receive_state.(
+          rpc_of_t {sample_receive_state with mirror_kind= kind} |> t_of_rpc
+        )
+      in
+      Alcotest.check mirror_kind "receive state" kind
+        receive.Receive_state.mirror_kind
+    )
+    [None; Some Tapdisk_mirror; Some Backend_mirror]
+
+let test_unknown_field () =
+  let open Storage_migrate_helper.State in
+  let send =
+    Send_state.(
+      rpc_of_t sample_send_state
+      |> with_field "future_field" (Rpc.String "x")
+      |> t_of_rpc
+    )
+  in
+  Alcotest.check mirror_kind "send state with an unknown field"
+    sample_send_state.Send_state.mirror_kind send.Send_state.mirror_kind
+
+let test =
+  [
+    ("clear", `Quick, test_clear)
+  ; ( "mirror kind missing from persisted state"
+    , `Quick
+    , test_mirror_kind_upgrade
+    )
+  ; ("mirror kind round trip", `Quick, test_mirror_kind_round_trip)
+  ; ("unknown field in persisted state", `Quick, test_unknown_field)
+  ]
 
 let tests =
   Storage_migrate_helper.State.persist_root := Test_common.working_area ;
