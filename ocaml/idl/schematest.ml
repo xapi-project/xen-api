@@ -3,7 +3,7 @@ let hash x = Digest.string x |> Digest.to_hex
 (* BEWARE: if this changes, check that schema has been bumped accordingly in
    ocaml/idl/datamodel_common.ml, usually schema_minor_vsn *)
 
-let last_known_schema_hash = "f056d58cd372bfa9b8808f21a5b11845"
+let last_known_schema_hash = "5d5f7bb69e4e4d36f21e475473a24ede"
 
 let current_schema_hash : string =
   let open Datamodel_types in
