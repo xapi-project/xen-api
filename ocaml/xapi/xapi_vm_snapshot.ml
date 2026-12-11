@@ -268,13 +268,13 @@ let vdis_to_repoint ~__context ~vm ~snapshot_disk ~previous ~replaced_disks =
       ~expr:(Eq (Field "snapshot_of", Literal (Ref.string_of previous)))
   in
   let others =
-    if VDISet.mem previous replaced_disks then
+    if previous = Ref.null then
+      []
+    else if VDISet.mem previous replaced_disks then
       pointing_at_previous ()
       |> List.filter (fun vdi ->
           List.for_all (fun of_vm -> of_vm = vm) (snapshot_owners vdi)
       )
-    else if previous = Ref.null then
-      []
     else
       pointing_at_previous ()
       |> List.filter (fun vdi -> List.mem vm (snapshot_owners vdi))
@@ -382,7 +382,20 @@ let revert_vbds ~__context ~rpc ~session_id ~snapshot ~vm =
    *)
   let snap_VBDs_to_be_cloned =
     let ( --- ) = VBDSet.diff in
-    snap_VBDs_disk --- snap_VBDs_reverted
+    snap_VBDs_disk --- snap_VBDs_reverted |> VBDSet.elements
+  in
+  (* Collect the VDIs to repoint at each clone before destroying any disk: an
+     SR.scan that runs after the destroy resets the snapshot_of of the
+     snapshot disks that pointed at a destroyed disk to null. *)
+  let to_repoint =
+    List.map
+      (fun vbd ->
+        let snapshot_disk = Db.VBD.get_VDI ~__context ~self:vbd in
+        vdis_to_repoint ~__context ~vm ~snapshot_disk
+          ~previous:(get_snapshot_of snapshot_disk)
+          ~replaced_disks:vm_disks_to_be_destroyed
+      )
+      snap_VBDs_to_be_cloned
   in
   if
     VBDSet.cardinal vm_vbds_to_be_destroyed <> 0
@@ -397,27 +410,18 @@ let revert_vbds ~__context ~rpc ~session_id ~snapshot ~vm =
     (safe_destroy_vdi ~__context ~rpc ~session_id)
     vm_disks_to_be_destroyed ;
   TaskHelper.set_progress ~__context 0.2 ;
-  if VBDSet.cardinal snap_VBDs_to_be_cloned <> 0 then
+  if snap_VBDs_to_be_cloned <> [] then
     debug "%s: Cloning the snapshotted disks" __FUNCTION__ ;
 
   let driver_params = Xapi_vm_clone.make_driver_params () in
   let cloned_disks =
     (* the list of cloned VDIs maintains the order of the VBDs given, use this
        to correlate the VDI with the original VDI before the clone *)
-    let snap_VBDs_to_be_cloned = VBDSet.elements snap_VBDs_to_be_cloned in
-    let snap_disks_previous_snapshot_of =
-      snap_VBDs_to_be_cloned
-      |> List.map (fun vbd ->
-          let vdi = Db.VBD.get_VDI ~__context ~self:vbd in
-          Db.VDI.get_snapshot_of ~__context ~self:vdi
-      )
-    in
-
     let cloned =
       Xapi_vm_clone.safe_clone_disks rpc session_id Xapi_vm_clone.Disk_op_clone
         ~__context snap_VBDs_to_be_cloned driver_params
     in
-    List.combine cloned snap_disks_previous_snapshot_of
+    List.combine cloned to_repoint
   in
   let destroy_vdis_on_error =
     List.filter_map
@@ -440,13 +444,13 @@ let revert_vbds ~__context ~rpc ~session_id ~snapshot ~vm =
     debug "%s: Updating the snapshot_of fields for relevant VDIs" __FUNCTION__ ;
 
   List.iter
-    (fun ((snap_vbd, cloned_disk, _), previous) ->
-      let snapshot_disk = Db.VBD.get_VDI ~__context ~self:snap_vbd in
-      vdis_to_repoint ~__context ~vm ~snapshot_disk ~previous
-        ~replaced_disks:vm_disks_to_be_destroyed
-      |> List.iter (fun self ->
-          Db.VDI.set_snapshot_of ~__context ~self ~value:cloned_disk
-      )
+    (fun ((_, cloned_disk, _), vdis) ->
+      List.iter
+        (fun self ->
+          if Db.is_valid_ref __context self then
+            Db.VDI.set_snapshot_of ~__context ~self ~value:cloned_disk
+        )
+        vdis
     )
     cloned_disks ;
   debug "Cloning the suspend VDI if needed" ;
