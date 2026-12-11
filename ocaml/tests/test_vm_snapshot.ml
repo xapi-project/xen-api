@@ -96,9 +96,65 @@ let test_shared_with_other_vm () =
     "other VM's snapshot untouched" false
     (List.mem other_snap_disk result)
 
+(* A snapshot whose VM was destroyed and whose snapshot_of is null names no
+   VM, so reverting it must re-point only the snapshot itself, not every VM
+   whose snapshot_of is null. The test RPC answers VM.create with a new VM. *)
+let test_vm_null_snapshot_of () =
+  let __context = T.make_test_database () in
+  let rpc (call : Rpc.call) =
+    match call.Rpc.name with
+    | "VM.create" | "VM.create_from_record" ->
+        let vm = T.make_vm ~__context ~name_label:"re-created" () in
+        Rpc.
+          {
+            success= true
+          ; contents= API.rpc_of_ref_VM vm
+          ; is_notification= false
+          }
+    | name ->
+        failwith ("unexpected RPC " ^ name)
+  in
+  Context.set_test_rpc __context rpc ;
+  let other_vm = T.make_vm ~__context ~name_label:"other VM" () in
+  let other_snapshot = T.make_vm ~__context ~name_label:"other snapshot" () in
+  Db.VM.set_is_a_snapshot ~__context ~self:other_snapshot ~value:true ;
+  let vm = T.make_vm ~__context () in
+  let snapshot = T.make_vm ~__context ~name_label:"snapshot" () in
+  Db.VM.set_is_a_snapshot ~__context ~self:snapshot ~value:true ;
+  Db.VM.set_snapshot_metadata ~__context ~self:snapshot
+    ~value:(Helpers.vm_to_string __context vm) ;
+  Db.VM.destroy ~__context ~self:vm ;
+  Db.VM.set_snapshot_of ~__context ~self:snapshot ~value:Ref.null ;
+  let others =
+    List.filter (fun self -> self <> snapshot) (Db.VM.get_all ~__context)
+  in
+  ignore (S.create_vm_from_snapshot ~__context ~snapshot) ;
+  let new_vm = Db.VM.get_snapshot_of ~__context ~self:snapshot in
+  Alcotest.(check bool)
+    "the snapshot names the re-created VM" true
+    (Db.is_valid_ref __context new_vm
+    && new_vm <> snapshot
+    && not (List.mem new_vm others)
+    ) ;
+  Alcotest.(check bool)
+    "the test has a control domain, a VM and another snapshot" true
+    (List.exists
+       (fun self -> Db.VM.get_is_control_domain ~__context ~self)
+       others
+    && List.mem other_vm others
+    && List.mem other_snapshot others
+    ) ;
+  Alcotest.(check bool)
+    "every other VM still has a null snapshot_of" true
+    (List.for_all
+       (fun self -> Db.VM.get_snapshot_of ~__context ~self = Ref.null)
+       (new_vm :: others)
+    )
+
 let test =
   [
     ("Revert repoints own snapshots", `Quick, test_own_disk)
   ; ("Revert with null snapshot_of", `Quick, test_null_snapshot_of)
   ; ("Revert with snapshot_of shared", `Quick, test_shared_with_other_vm)
+  ; ("Revert VM with null snapshot_of", `Quick, test_vm_null_snapshot_of)
   ]

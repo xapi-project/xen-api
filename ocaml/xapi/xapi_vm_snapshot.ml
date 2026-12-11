@@ -731,13 +731,18 @@ let revert ~__context ~snapshot ~vm =
 let create_vm_from_snapshot ~__context ~snapshot =
   let old_vm = Db.VM.get_snapshot_of ~__context ~self:snapshot in
   try
+    (* The snapshots of the destroyed VM. A null snapshot_of names no VM:
+       selecting by it would select every VM whose snapshot_of is null. *)
     let snapshots =
-      let expr =
-        Xapi_database.Db_filter_types.(
-          Eq (Field "snapshot_of", Literal (Ref.string_of old_vm))
-        )
-      in
-      Db.VM.get_records_where ~__context ~expr
+      if old_vm = Ref.null then
+        [snapshot]
+      else
+        let expr =
+          Xapi_database.Db_filter_types.(
+            Eq (Field "snapshot_of", Literal (Ref.string_of old_vm))
+          )
+        in
+        Db.VM.get_refs_where ~__context ~expr
     in
     let snap_metadata = Db.VM.get_snapshot_metadata ~__context ~self:snapshot in
     let snap_metadata = Helpers.vm_string_to_assoc snap_metadata in
@@ -762,7 +767,7 @@ let create_vm_from_snapshot ~__context ~snapshot =
           copy_vm_fields ~__context ~metadata:snap_metadata ~dst:new_vm
             ~do_not_copy ~overrides ;
           List.iter
-            (fun (snap, _) ->
+            (fun snap ->
               Db.VM.set_snapshot_of ~__context ~self:snap ~value:new_vm
             )
             snapshots ;
