@@ -116,7 +116,7 @@ end = struct
           Task (task, fun x -> next x >>= k)
   end
 
-  let eval ~__context = function
+  let eval ~__context ~rpc ~session_id = function
     | Completed _ as t ->
         t
     | Task (task, next) as t -> (
@@ -124,7 +124,9 @@ end = struct
       | None ->
           t
       | Some result ->
-          log_and_ignore_exn (fun () -> Xapi_task.destroy ~__context ~self:task) ;
+          log_and_ignore_exn (fun () ->
+              Client.Client.Task.destroy ~rpc ~session_id ~self:task
+          ) ;
           next result
     )
 
@@ -151,7 +153,9 @@ end = struct
           debug "Waited for %d tasks, evaluating next actions"
             (List.length tasks) ;
           pending
-          |> List.rev_map (fun (k, v) -> (k, wrap (fun () -> eval ~__context v)))
+          |> List.rev_map (fun (k, v) ->
+              (k, wrap (fun () -> eval ~__context ~rpc ~session_id v))
+          )
           |> loop completed
     in
     debug "Starting to process %d parallel actions" (List.length lst) ;
