@@ -46,3 +46,28 @@ val allocate_vgpu_to_gpu :
 
 val vgpu_of_ref : __context:Context.t -> API.ref_VGPU -> vgpu_t
 (** Get a vgpu record from vgpu ref *)
+
+val assign_virtual_function :
+     __context:Context.t
+  -> API.ref_host
+  -> API.ref_VM
+  -> vgpu_t
+  -> API.ref_PCI
+  -> unit
+(** Assign an SR-IOV virtual function of the host to the vGPU. If the VM is
+    running, this is a migration and the VF is only reserved in
+    VGPU.scheduled_to_be_assigned_to, while VGPU.attached_PCI keeps naming the
+    VF the VM holds; the legacy VGPU.PCI is also pointed at the reserved VF if
+    the source or the destination host runs another version than the
+    coordinator. Otherwise VGPU.attached_PCI and VGPU.PCI are set to the VF. *)
+
+val take_legacy_pcis : __context:Context.t -> vm:API.ref_VM -> unit
+(** After an intra-pool migration of [vm] completed, set VGPU.attached_PCI
+    from the legacy VGPU.PCI where VGPU.PCI names a VF on the host the VM now
+    runs on. A destination on another version than the coordinator sets only
+    VGPU.PCI. *)
+
+val restore_legacy_pcis : __context:Context.t -> vm:API.ref_VM -> unit
+(** After an intra-pool migration of [vm] failed with the VM still on its
+    source, point the legacy VGPU.PCI back at VGPU.attached_PCI where the VM
+    still holds that VF. *)
