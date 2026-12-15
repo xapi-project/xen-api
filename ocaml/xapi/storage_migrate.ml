@@ -437,23 +437,34 @@ let post_deactivate_hook ~sr ~vdi ~dp:_ =
         | _ ->
             false
       in
-      if final_failed then (
-        (* The destination VDI is destroyed, so the destination cannot
-           attach it and the migration fails instead of completing onto a
-           partial copy. *)
-        error "%s: mirror %s failed; cancelling it on the destination"
-          __FUNCTION__ id ;
+      (* The destination VDI is destroyed, so the destination cannot attach
+         it and the migration fails instead of completing onto a partial
+         copy. *)
+      let cancel_on_dest why =
+        error "%s: mirror %s %s; cancelling it on the destination" __FUNCTION__
+          id why ;
         log_and_ignore_exn (fun () ->
             MigrateRemote.receive_cancel2 ~dbg:"Mirror-cleanup" ~mirror_id:id
               ~sr ~url:r.url ~verify_dest
         )
-      ) else (
-        debug "Calling receive_finalize3" ;
-        log_and_ignore_exn (fun () ->
+      in
+      ( match final_failed with
+      | true ->
+          cancel_on_dest "failed"
+      | false -> (
+          debug "Calling receive_finalize3" ;
+          (* A destination VDI that is not finalised, e.g. not composed onto
+             the copy of its base, misses the data copied before the mirror
+             started. *)
+          match
             MigrateRemote.receive_finalize3 ~dbg:"Mirror-cleanup" ~mirror_id:id
               ~sr ~url:r.url ~verify_dest
-        ) ;
-        debug "Finished calling receive_finalize3"
+          with
+          | () ->
+              debug "Finished calling receive_finalize3"
+          | exception e ->
+              cancel_on_dest ("could not be finalised: " ^ Printexc.to_string e)
+        )
       ) ;
       State.remove_local_mirror id ;
       debug "Removed active local mirror: %s" id
