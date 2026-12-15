@@ -436,23 +436,37 @@ let post_deactivate_hook ~sr ~vdi ~dp:_ =
         | _ ->
             false
       in
-      if final_failed then (
-        (* The destination VDI is destroyed, so the destination cannot
-           attach it and the migration fails instead of completing onto a
-           partial copy. *)
-        error "%s: mirror %s failed; cancelling it on the destination"
-          __FUNCTION__ id ;
-        log_and_ignore_exn (fun () ->
-            MigrateRemote.receive_cancel2 ~dbg:"Mirror-cleanup" ~mirror_id:id
-              ~sr ~url:r.url ~verify_dest
-        )
-      ) else (
-        debug "Calling receive_finalize3" ;
-        log_and_ignore_exn (fun () ->
+      (* A destination VDI that is not finalised, e.g. not composed onto the
+         copy of its base, misses the data copied before the mirror
+         started. *)
+      let result =
+        if final_failed then
+          Error "failed"
+        else (
+          debug "Calling receive_finalize3" ;
+          match
             MigrateRemote.receive_finalize3 ~dbg:"Mirror-cleanup" ~mirror_id:id
               ~sr ~url:r.url ~verify_dest
-        ) ;
-        debug "Finished calling receive_finalize3"
+          with
+          | () ->
+              Ok ()
+          | exception e ->
+              Error ("could not be finalised: " ^ Printexc.to_string e)
+        )
+      in
+      ( match result with
+      | Ok () ->
+          debug "Finished calling receive_finalize3"
+      | Error why ->
+          (* The destination VDI is destroyed, so the destination cannot
+             attach it and the migration fails instead of completing onto a
+             partial copy. *)
+          error "%s: mirror %s %s; cancelling it on the destination"
+            __FUNCTION__ id why ;
+          log_and_ignore_exn (fun () ->
+              MigrateRemote.receive_cancel2 ~dbg:"Mirror-cleanup" ~mirror_id:id
+                ~sr ~url:r.url ~verify_dest
+          )
       ) ;
       State.remove_local_mirror id ;
       debug "Removed active local mirror: %s" id
