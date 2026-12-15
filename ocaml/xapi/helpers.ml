@@ -1888,21 +1888,50 @@ end = struct
         (fun x -> Printf.sprintf "task/%s" (Ref.string_of x))
         (our_task :: tasks)
     in
-    let maybe_cancel_children () =
-      let tasks_str =
-        Fmt.(str "%a" Dump.(list string)) (List.map Ref.short_string_of tasks)
-      in
+    let tasks_str () =
+      Fmt.(str "%a" Dump.(list string)) (List.map Ref.short_string_of tasks)
+    in
+    (* Cancel the tasks we are waiting on, but not our own task, through
+       Task.cancel: it runs on the host that runs each task, which is the
+       only one that can cancel its xenopsd or storage task. Returns false
+       if a cancel could not be delivered. *)
+    let cancel_children () =
+      D.info "wait_for_: cancelling tasks [%s]" (tasks_str ()) ;
+      List.map
+        (fun self ->
+          try
+            call_api_functions ~__context (fun rpc session_id ->
+                Client.Client.Task.cancel ~rpc ~session_id ~task:self
+            ) ;
+            true
+          with e ->
+            D.warn "wait_for_: could not cancel task %s: %s"
+              (Ref.short_string_of self) (Printexc.to_string e) ;
+            false
+        )
+        tasks
+      |> List.for_all Fun.id
+    in
+    let stop_waiting () =
       if propagate_cancel then (
-        (* cancel the tasks we are waiting on, but not our own task *)
-        D.info "wait_for_: cancelling tasks [%s]" tasks_str ;
+        D.info "wait_for_: marking tasks [%s] cancelled" (tasks_str ()) ;
         List.iter (fun self -> TaskHelper.cancel_this ~__context ~self) tasks
       ) else
-        D.warn "wait_for_: not cancelling tasks [%s]" tasks_str
+        D.warn "wait_for_: not cancelling tasks [%s]" (tasks_str ()) ;
+      TaskHelper.raise_cancelled ~__context
     in
-    let rec process token =
-      let () =
-        try TaskHelper.exn_if_cancelling ~__context
-        with e -> maybe_cancel_children () ; raise e
+    (* Once the children have been asked to cancel, keep waiting until they
+       have ended: a child can refuse a cancel that comes too late and still
+       succeed, and the caller must see that, not a cancelled task whose
+       work goes on. *)
+    let rec process ~cancel_sent token =
+      let cancel_sent =
+        if cancel_sent || not (TaskHelper.is_cancelling ~__context) then
+          cancel_sent
+        else if propagate_cancel && cancel_children () then
+          true
+        else
+          stop_waiting ()
       in
       let statuses =
         List.filter_map
@@ -1923,11 +1952,11 @@ end = struct
         let from = Event_types.event_from_of_rpc from in
         cb () ;
         (* be careful not to include logic in `cb` that could modify tasks we are waiting on indefinitely *)
-        process from.Event_types.token
+        process ~cancel_sent from.Event_types.token
       ) else
         ()
     in
-    process ""
+    process ~cancel_sent:false ""
 
   let wait_for = wait_for_ ~propagate_cancel:false Stdlib.Fun.id
 
