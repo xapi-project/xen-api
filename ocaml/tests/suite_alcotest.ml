@@ -8,6 +8,8 @@ let () =
        ("Test_sdn_controller", Test_sdn_controller.test)
      ; ("Test_pci_helpers", Test_pci_helpers.test)
      ; ("Test_vdi_allowed_operations", Test_vdi_allowed_operations.test)
+     ; ("Test_vm_snapshot", Test_vm_snapshot.test)
+     ; ("Test_vm_revert", Test_vm_revert.test)
      ; ("Test_vm_migrate", Test_vm_migrate.test)
      ; ("Test_no_migrate", Test_no_migrate.test)
      ; ("Test_vm_check_operation_error", Test_vm_check_operation_error.test)
@@ -47,6 +49,7 @@ let () =
      ; ("Test_certificates", Test_certificates.test)
      ; ("Test_caller_limit", Test_caller_limit.test)
      ; ("Test_message", Test_message.test)
+     ; ("Test_stream_vdi", Test_stream_vdi.test)
      ]
     @ Test_guest_agent.tests
     @ Test_nm.tests
@@ -78,4 +81,5 @@ let () =
     @ Test_vm_protected_fields.tests
     @ Test_network_protected_keys.tests
     @ Test_task_ownership.tests
+    @ Test_vm_message.tests
     )

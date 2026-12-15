@@ -3420,6 +3420,64 @@ module Backend = struct
                 ["-serial"; x]
           )
         in
+        let check_serial v =
+          let nonempty_only f s = s <> "" && String.for_all f s in
+          let is_digit c = c >= '0' && c <= '9' in
+          let is_port p =
+            nonempty_only is_digit p
+            && String.length p <= 5
+            &&
+            let n = int_of_string p in
+            n >= 1 && n <= 65535
+          in
+          let is_ipv4 h =
+            match String.split_on_char '.' h with
+            | [_; _; _; _] as bytes ->
+                List.for_all
+                  (fun b ->
+                    nonempty_only is_digit b
+                    && String.length b <= 3
+                    && int_of_string b <= 255
+                  )
+                  bytes
+            | _ ->
+                false
+          in
+          let serial_options = ["server"; "nowait"; "nodelay"] in
+          let valid =
+            match String.split_on_char ',' v with
+            | ["pty"] | ["none"] ->
+                true
+            | address :: options -> (
+                List.for_all (fun o -> List.mem o serial_options) options
+                && List.length (List.sort_uniq compare options)
+                   = List.length options
+                &&
+                match String.split_on_char ':' address with
+                | [("tcp" | "telnet"); host; port] ->
+                    (host = "" || host = "localhost" || is_ipv4 host)
+                    && is_port port
+                | _ ->
+                    false
+              )
+            | [] ->
+                false
+          in
+          if not valid then
+            raise
+              Xenops_interface.(
+                Xenopsd_error
+                  (Internal_error
+                     (Printf.sprintf
+                        "platform:hvm_serial must be pty, none, or \
+                         tcp:<host>:<port> or telnet:<host>:<port> with the \
+                         options server, nowait, nodelay (value %S)"
+                        v
+                     )
+                  )
+              )
+        in
+        Option.iter check_serial info.Dm_Common.serial ;
         let nic_type =
           try xs.Xs.read (sprintf "/local/domain/%d/platform/nic_type" domid)
           with _ -> Config.NIC.default

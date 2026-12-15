@@ -34,6 +34,7 @@
     uuid
     unix
     xapi-backtrace
+    xapi-client
     xapi-consts
     xapi-datamodel
     xapi-idl
@@ -55,6 +56,7 @@
     xapi_internal
     xml-light2
     xmlm
+    yojson
   )
   (deps
     (source_tree test_data)
