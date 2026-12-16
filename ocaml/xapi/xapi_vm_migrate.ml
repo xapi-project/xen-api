@@ -1527,8 +1527,8 @@ let migrate_send' ~__context ~vm ~dest ~live:_ ~vdi_map ~vdi_format_map ~vif_map
   let queue_name = queue_of_vm ~__context ~self:vm in
   let module XenopsAPI = (val make_client queue_name : XENOPS) in
   let remote_vdis = ref [] in
-  let ha_always_run_reset =
-    (not is_intra_pool) && Db.VM.get_ha_always_run ~__context ~self:vm
+  let ha_protection_reset =
+    (not is_intra_pool) && Helpers.is_xha_protected ~__context ~self:vm
   in
   let cd_vbds = find_cds_to_eject __context vdi_map vbds in
   eject_cds __context cd_vbds ;
@@ -1634,9 +1634,10 @@ let migrate_send' ~__context ~vm ~dest ~live:_ ~vdi_map ~vdi_format_map ~vif_map
         if is_intra_pool then
           vm
         else
-          (* Make sure HA replaning cycle won't occur right during the import process or immediately after *)
+          (* Make sure HA replanning cycle won't occur right during the import
+             process or immediately after. *)
           let () =
-            if ha_always_run_reset then
+            if ha_protection_reset then
               XenAPI.Pool.ha_prevent_restarts_for ~rpc:remote.rpc
                 ~session_id:remote.session
                 ~seconds:(Int64.of_float !Xapi_globs.ha_monitor_interval)
@@ -1678,9 +1679,12 @@ let migrate_send' ~__context ~vm ~dest ~live:_ ~vdi_map ~vdi_format_map ~vif_map
           in
           let vm = List.hd vms in
           let () =
-            if ha_always_run_reset then
-              XenAPI.VM.set_ha_always_run ~rpc:remote.rpc
-                ~session_id:remote.session ~self:vm ~value:false
+            (* The imported VM is Halted on the destination and, if protected,
+               its HA would try to start it. Drop the protection until the
+               migration is done. *)
+            if ha_protection_reset then
+              XenAPI.VM.set_ha_restart_priority ~rpc:remote.rpc
+                ~session_id:remote.session ~self:vm ~value:""
           in
           (* Reserve resources for the new VM on the destination pool's host *)
           let () =
@@ -1826,10 +1830,10 @@ let migrate_send' ~__context ~vm ~dest ~live:_ ~vdi_map ~vdi_format_map ~vif_map
         ~host_uuid:(Ref.string_of remote.dest_host)
         () ;
     if (not is_intra_pool) && not copy then (
-      (* Replicate HA runtime flag if necessary *)
-      if ha_always_run_reset then
-        XenAPI.VM.set_ha_always_run ~rpc:remote.rpc ~session_id:remote.session
-          ~self:new_vm ~value:true ;
+      (* Restore HA protection dropped after the metadata import if necessary *)
+      if ha_protection_reset then
+        XenAPI.VM.set_ha_restart_priority ~rpc:remote.rpc
+          ~session_id:remote.session ~self:new_vm ~value:Constants.ha_restart ;
 
       (* Send non-database metadata *)
 
