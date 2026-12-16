@@ -52,21 +52,28 @@ let vdi_create_destroy rpc session_id sr_info () =
     sizes_to_try
 
 (** For an SR which may be shared, return one plugged in PBD *)
-let choose_active_pbd rpc session_id sr =
-  let pbds = Client.Client.SR.get_PBDs ~rpc ~session_id ~self:sr in
+let choose_active_pbd ?host rpc session_id sr =
   match
-    List.filter
-      (fun pbd ->
-        Client.Client.PBD.get_currently_attached ~rpc ~session_id ~self:pbd
-      )
-      pbds
+    let sr_check = Printf.sprintf {|field "SR" = "%s"|} (Ref.string_of sr) in
+    let attached_check = {|field "currently_attached" = "true"|} in
+    let expr =
+      match host with
+      | None ->
+          Printf.sprintf {|%s and %s|} sr_check attached_check
+      | Some host ->
+          let host_check =
+            Printf.sprintf {|field "host" = "%s"|} (Ref.string_of host)
+          in
+          Printf.sprintf {|%s and %s and %s|} sr_check attached_check host_check
+    in
+    Client.Client.PBD.get_all_records_where ~rpc ~session_id ~expr
   with
   | [] ->
       failwith
         (Printf.sprintf "SR %s has no attached PBDs"
            (Client.Client.SR.get_uuid ~rpc ~session_id ~self:sr)
         )
-  | x :: _ ->
+  | (x, _) :: _ ->
       x
 
 (** If VDI_GENERATE_CONFIG is present then try it out *)
@@ -250,26 +257,24 @@ let vdi_snapshot_in_pool rpc session_id sr_info () =
 
     Checking the disk size is correct when a disk is plugged in *)
 let vdi_create_destroy_plug_checksize rpc session_id sr_info () =
-  let exception Not_this_host in
   (* Query /sys to find the actual size of the plugged in device *)
   let size_of_dom0_vbd rpc session_id vbd =
     let device = Client.Client.VBD.get_device ~rpc ~session_id ~self:vbd in
     let path = Printf.sprintf "/sys/block/%s/size" device in
-    try
-      let ic = open_in path in
-      let result =
-        Xapi_stdext_pervasives.Pervasiveext.finally
-          (fun () -> input_line ic)
-          (fun () -> close_in ic)
-      in
-      Int64.mul (Int64.of_string (Astring.String.trim result)) 512L
-      (* sectors of 512 bytes *)
-    with Sys_error _ ->
-      (* Assume this means that the device didn't exist on this host -- must be pooling *)
-      raise Not_this_host
+    let ic = open_in path in
+    let result =
+      Xapi_stdext_pervasives.Pervasiveext.finally
+        (fun () -> input_line ic)
+        (fun () -> close_in ic)
+    in
+    Int64.mul (Int64.of_string (Astring.String.trim result)) 512L
+    (* sectors of 512 bytes *)
   in
   let sr = sr_info.Qt.sr in
-  let pbd = choose_active_pbd rpc session_id sr in
+  let localhost =
+    Client.Client.Host.get_by_uuid ~rpc ~session_id ~uuid:Qt.localhost_uuid
+  in
+  let pbd = choose_active_pbd rpc session_id sr ~host:localhost in
   let host = Client.Client.PBD.get_host ~rpc ~session_id ~self:pbd in
   print_endline
     (Printf.sprintf "Will plug into host %s"
@@ -284,17 +289,14 @@ let vdi_create_destroy_plug_checksize rpc session_id sr_info () =
     Client.Client.VBD.plug ~rpc ~session_id ~self:vbd ;
     Xapi_stdext_pervasives.Pervasiveext.finally
       (fun () ->
-        try
-          let size_dom0 = size_of_dom0_vbd rpc session_id vbd in
-          print_endline
-            (Printf.sprintf "XenAPI reports size: %Ld; dom0 reports size: %Ld"
-               size_should_be size_dom0
-            ) ;
-          if size_should_be <> size_dom0 then
-            Alcotest.fail
-              (Printf.sprintf "Size should have been: %Ld" size_should_be)
-        with Not_this_host ->
-          print_endline "Skipping size check: disk is plugged into another host"
+        let size_dom0 = size_of_dom0_vbd rpc session_id vbd in
+        print_endline
+          (Printf.sprintf "XenAPI reports size: %Ld; dom0 reports size: %Ld"
+             size_should_be size_dom0
+          ) ;
+        if size_should_be <> size_dom0 then
+          Alcotest.fail
+            (Printf.sprintf "Size should have been: %Ld" size_should_be)
       )
       (fun () ->
         Client.Client.VBD.unplug ~rpc ~session_id ~self:vbd ;
