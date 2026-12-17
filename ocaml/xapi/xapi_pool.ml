@@ -61,6 +61,22 @@ let get_master ~rpc ~session_id =
   let pool = get_pool ~rpc ~session_id in
   Client.Pool.get_master ~rpc ~session_id ~self:pool
 
+(* The bridges of the physical PIFs under an untagged pool PIF: the PIF itself,
+   or the slaves when it is a bond master *)
+let get_pool_physical_bridges ~rpc ~session_id pif =
+  ( match Client.PIF.get_bond_master_of ~rpc ~session_id ~self:pif with
+    | [] ->
+        [pif]
+    | bonds ->
+        List.concat_map
+          (fun self -> Client.Bond.get_slaves ~rpc ~session_id ~self)
+          bonds
+    )
+  |> List.map (fun self ->
+      let network = Client.PIF.get_network ~rpc ~session_id ~self in
+      Client.Network.get_bridge ~rpc ~session_id ~self:network
+  )
+
 (* Pre-join asserts *)
 let pre_join_checks ~__context ~rpc ~session_id ~force =
   (* I cannot join a Pool unless my management interface exists in the db, otherwise
@@ -135,24 +151,7 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
               )
         | _ -> (
             let clustering_bridges_in_pool =
-              ( match
-                  Client.PIF.get_bond_master_of ~rpc ~session_id ~self:pif
-                with
-                | [] ->
-                    [pif]
-                | bonds ->
-                    List.concat_map
-                      (fun bond ->
-                        Client.Bond.get_slaves ~rpc ~session_id ~self:bond
-                      )
-                      bonds
-                )
-              |> List.map (fun self ->
-                  Client.PIF.get_network ~rpc ~session_id ~self
-              )
-              |> List.map (fun self ->
-                  Client.Network.get_bridge ~rpc ~session_id ~self
-              )
+              get_pool_physical_bridges ~rpc ~session_id pif
             in
             match
               Db.Host.get_PIFs ~__context
