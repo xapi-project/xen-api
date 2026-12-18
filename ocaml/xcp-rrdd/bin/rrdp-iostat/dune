@@ -16,6 +16,7 @@
     rrdd-plugin.base
     rrdd_plugin_xenctrl
     rrdd_plugins_libs
+    rrdp_iostat_tracker
     str
     stringext
     threads.posix

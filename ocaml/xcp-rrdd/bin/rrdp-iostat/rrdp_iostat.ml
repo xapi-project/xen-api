@@ -252,8 +252,13 @@ module Stat = struct
       devs
 end
 
+module Tapdisk_tracker = Rrdp_iostat_tracker.Tapdisk_tracker
+
 (* List of tapdisk pids seen on previous run of tap-ctl list *)
-let previous_map : (int * (int * (string * string))) list ref = ref []
+let previous_map : Tapdisk_tracker.tapdisk list ref = ref []
+
+(* Map rebuilds tried for each tapdisk pid whose VDI is not in the map *)
+let rebuild_attempts : (int * int) list ref = ref []
 
 let phypath_to_sr_vdi : (string, string * string) Hashtbl.t = Hashtbl.create 20
 
@@ -366,70 +371,37 @@ let exec_tap_ctl_list () : ((string * string) * int) list =
       (fun (_, (minor, sr_and_vdi)) -> (sr_and_vdi, minor))
       pid_and_minor_to_sr_and_vdi
   in
-  (let reason_for_updating_vdi_to_vm_map =
-     let pid_vdis_to_string pids =
-       pids
-       |> List.map (fun (pid, (_, (_, vdi))) -> Printf.sprintf "%d (%s)" pid vdi)
-       |> String.concat "; "
-     in
-     let unmapped_vdi_pids =
-       List.filter
-         (fun (_, (_, (_, vdi))) -> not (List.mem_assoc vdi !vdi_to_vm_map))
-         pid_and_minor_to_sr_and_vdi
-     in
-     let newly_discovered =
-       List.filter
-         (fun (_, (_, (_, new_vdi))) ->
-           List.for_all
-             (fun (_, (_, (_, prev_vdi))) -> new_vdi <> prev_vdi)
-             !previous_map
-         )
-         unmapped_vdi_pids
-     in
-
-     (* note that newly_discovered is a subset of unmapped_vdi_pids *)
-     if newly_discovered <> [] then
-       Some
-         (Printf.sprintf "discovered new VDI(s): [%s]"
-            (pid_vdis_to_string newly_discovered)
-         )
-     else if unmapped_vdi_pids <> [] then
-       match !vdi_to_vm_map_last_updated_counter with
-       | None ->
-           Some "performing map initialization"
-       | Some c ->
-           let span_since_last_update = Mtime_clock.count c in
-           let five_minutes = Mtime.Span.(5 * min) in
-           if Mtime.Span.compare span_since_last_update five_minutes > 0 then
-             Some "map was last updated over 5 minutes ago"
-           else
-             None
-     else
-       None
-   in
-
-   let disappeared_pids =
-     Listext.List.set_difference !previous_map pid_and_minor_to_sr_and_vdi
-   in
-   List.iter
-     (fun (pid, (_, (_, vdi))) ->
-       try
-         D.info
-           "tapdisk process %d has disappeared; removing entries for %s in \
-            VDI-to-VM map"
-           pid vdi ;
-         remove_vdi_from_map vdi
-       with Not_found -> D.debug "no knowledge about pid %d; ignoring" pid
-     )
-     disappeared_pids ;
-
-   match reason_for_updating_vdi_to_vm_map with
-   | None ->
-       ()
-   | Some reason ->
-       D.debug "Updating VDI-to-VM map because %s" reason ;
-       update_vdi_to_vm_map ()
-  ) ;
+  let map_stale =
+    match !vdi_to_vm_map_last_updated_counter with
+    | None ->
+        false
+    | Some c ->
+        Mtime.Span.compare (Mtime_clock.count c) Mtime.Span.(5 * min) > 0
+  in
+  let {Tapdisk_tracker.disappeared; rebuild; attempts} =
+    Tapdisk_tracker.decide ~previous:!previous_map
+      ~current:pid_and_minor_to_sr_and_vdi
+      ~mapped_vdis:(List.map fst !vdi_to_vm_map)
+      ~attempts:!rebuild_attempts
+      ~map_initialised:(Option.is_some !vdi_to_vm_map_last_updated_counter)
+      ~map_stale
+  in
+  List.iter
+    (fun (pid, (_, (_, vdi))) ->
+      D.info
+        "tapdisk process %d has disappeared; removing entries for %s in \
+         VDI-to-VM map"
+        pid vdi ;
+      remove_vdi_from_map vdi
+    )
+    disappeared ;
+  rebuild_attempts := attempts ;
+  Option.iter
+    (fun reason ->
+      D.debug "Updating VDI-to-VM map because %s" reason ;
+      update_vdi_to_vm_map ()
+    )
+    rebuild ;
   previous_map := pid_and_minor_to_sr_and_vdi ;
   sr_and_vdi_to_minor
 

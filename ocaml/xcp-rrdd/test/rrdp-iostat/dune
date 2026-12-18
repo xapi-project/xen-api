@@ -1,0 +1,9 @@
+(test
+  (name test_tapdisk_tracker)
+  (modes exe)
+  (package xapi)
+  (libraries
+    alcotest
+    rrdp_iostat_tracker
+  )
+)
