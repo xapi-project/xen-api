@@ -425,11 +425,18 @@ let nvidia_sriov_pcis ~__context vgpus =
       Db.VGPU.get_type ~__context ~self:vgpu |> fun typ ->
       Db.VGPU_type.get_implementation ~__context ~self:typ |> function
       | `nvidia_sriov ->
-          let pci = Db.VGPU.get_PCI ~__context ~self:vgpu in
-          Some pci
+          (* During a migration through a host on another version than the
+             coordinator, the legacy VGPU.PCI names the VF reserved on the
+             destination; both VFs belong to the vGPU. *)
+          Some
+            [
+              Db.VGPU.get_attached_PCI ~__context ~self:vgpu
+            ; Db.VGPU.get_PCI ~__context ~self:vgpu
+            ]
       | _ ->
           None
   )
+  |> List.concat
 
 (** Take an internal VM record and a proposed operation. Return None iff the operation
     would be acceptable; otherwise Some (Api_errors.<something>, [list of strings])
@@ -931,6 +938,9 @@ let force_state_reset_keep_current_operations ~__context ~self ~value:state =
         Db.VGPU.set_resident_on ~__context ~self:vgpu ~value:Ref.null ;
         Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self:vgpu
           ~value:Ref.null ;
+        Db.VGPU.set_scheduled_to_be_assigned_to ~__context ~self:vgpu
+          ~value:Ref.null ;
+        Db.VGPU.set_attached_PCI ~__context ~self:vgpu ~value:Ref.null ;
         Db.VGPU.set_PCI ~__context ~self:vgpu ~value:Ref.null
     ) ;
     Db.VM.get_attached_PCIs ~__context ~self
