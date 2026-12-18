@@ -426,18 +426,23 @@ let nvidia_vf_setup ~__context ~pf ~enable =
         pci (Printexc.to_string e) ;
       Helpers.internal_error "Can't rebind PCI %s driver" pci
   in
+  (* [bind_to_nvidia pci] returns whether it had to (re)bind the driver *)
   let bind_to_nvidia pci =
     match Xapi_pci_helpers.get_driver_name pci with
     | Some "nvidia" ->
-        debug "PCI %s already bound to NVidia driver" pci
+        debug "PCI %s already bound to NVidia driver" pci ;
+        false
     | Some driver ->
         debug "PCI %s bound to %s, rebinding to NVidia" pci driver ;
         write_to (unbind_path pci) pci ;
-        write_to bind_path pci
+        write_to bind_path pci ;
+        true
     | None ->
         debug "PCI %s not bound, binding to NVidia" pci ;
-        write_to bind_path pci
+        write_to bind_path pci ;
+        true
   in
+  (* [activate_vfs pci] returns whether it ran the script to create VFs *)
   let activate_vfs pci =
     match num_vfs pci with
     | None ->
@@ -454,20 +459,38 @@ let nvidia_vf_setup ~__context ~pf ~enable =
         let out, _ =
           Forkhelpers.execute_command_get_output script [enable'; pci]
         in
-        debug "Activating NVidia vGPUs %s yielded: '%s'" pci (String.escaped out)
+        debug "Activating NVidia vGPUs %s yielded: '%s'" pci (String.escaped out) ;
+        true
     | Some n when n > 0 ->
-        debug "PCI %s already has %n VFs - not calling %s" pci n script
+        debug "PCI %s already has %n VFs - not calling %s" pci n script ;
+        false
     | _ ->
         error "nvdia_vf_setup %s does not exist" script ;
         Helpers.internal_error "Can't locate %s" script
   in
-  (* Update the gpus even if the VFs were present already, in case they were
-   * already created before xapi was (re)started. *)
   with_lock nvidia_vf_setup_mutex @@ fun () ->
   debug "nvidia_vf_setup_mutex - enter" ;
   dequarantine pci ;
   (* this is always safe to do *)
-  bind_to_nvidia pci ;
-  activate_vfs pci ;
-  debug "nvidia_vf_setup_mutex - exit" ;
-  Xapi_pci.update_pcis ~__context
+  let rebound = bind_to_nvidia pci in
+  let created = activate_vfs pci in
+  (* Update the PCI records when this call changed the device, or when the
+     VFs present differ from the VF records in the database, for example
+     because they were created before xapi was (re)started. Otherwise the
+     records are already up to date. *)
+  let vfs_present = Option.value ~default:0 (num_vfs pci) in
+  let vfs_recorded =
+    List.length (Db.PCI.get_virtual_functions ~__context ~self:pf)
+  in
+  if rebound || created || vfs_present <> vfs_recorded then (
+    debug
+      "nvidia_vf_setup: updating PCI records for %s (rebound=%b vfs_created=%b \
+       vfs_present=%d vfs_recorded=%d)"
+      pci rebound created vfs_present vfs_recorded ;
+    Xapi_pci.update_pcis ~__context
+  ) else
+    debug
+      "nvidia_vf_setup: PCI records for %s are up to date (%d VFs present and \
+       recorded) - not updating them"
+      pci vfs_present ;
+  debug "nvidia_vf_setup_mutex - exit"
