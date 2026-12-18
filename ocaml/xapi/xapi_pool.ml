@@ -62,6 +62,11 @@ let get_master ~rpc ~session_id =
   let pool = get_pool ~rpc ~session_id in
   Client.Pool.get_master ~rpc ~session_id ~self:pool
 
+let get_management_bridge ~rpc ~session_id ~host =
+  let pif = Client.Host.get_management_interface ~rpc ~session_id ~host in
+  let network = Client.PIF.get_network ~rpc ~session_id ~self:pif in
+  Client.Network.get_bridge ~rpc ~session_id ~self:network
+
 (* Bridges of the networks of [pif], or of its bond slaves when [pif] is a
    bond master. For a tagged PIF, its network is the physical one *)
 let get_physical_bridges ~rpc ~session_id pif =
@@ -662,6 +667,41 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
         )
     )
   in
+  (* The join renames my management VLAN bridge to the pool's, and that fails
+     if my cluster VLAN already has a bridge with this name *)
+  let assert_management_bridge_not_used_by_cluster_vlan () =
+    let management_pif =
+      Xapi_host.get_management_interface ~__context
+        ~host:(Helpers.get_localhost ~__context)
+    in
+    if Db.PIF.get_VLAN_master_of ~__context ~self:management_pif <> Ref.null
+    then
+      match Lazy.force my_cluster_vlan with
+      | Some (vlan, _) ->
+          let pool_bridge =
+            get_management_bridge ~rpc ~session_id
+              ~host:(get_master ~rpc ~session_id)
+          in
+          let cluster_pif = Db.VLAN.get_untagged_PIF ~__context ~self:vlan in
+          let cluster_network =
+            Db.PIF.get_network ~__context ~self:cluster_pif
+          in
+          if
+            Db.Network.get_bridge ~__context ~self:cluster_network = pool_bridge
+          then (
+            error
+              "%s: the cluster VLAN bridge has the name %s, which the pool \
+               uses for its management bridge. Recreate the cluster VLAN \
+               network to get another name, then join again."
+              __FUNCTION__ pool_bridge ;
+            raise
+              (Api_errors.Server_error
+                 (Api_errors.bridge_name_exists, [pool_bridge])
+              )
+          )
+      | None ->
+          ()
+  in
   (* Used to tell XCP and XenServer apart - use PRODUCT_BRAND if present, else use PLATFORM_NAME. *)
   let get_compatibility_name software_version =
     if List.mem_assoc Xapi_globs._product_brand software_version then
@@ -1168,6 +1208,7 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
   assert_no_non_mgmt_vlans_except_cluster_on_me () ;
   assert_no_vifs_on_my_cluster_vlan () ;
   assert_management_vlan_are_same () ;
+  assert_management_bridge_not_used_by_cluster_vlan () ;
   assert_external_auth_matches () ;
   assert_restrictions_match () ;
   assert_homogeneous_vswitch_configuration () ;
@@ -2131,12 +2172,9 @@ let join_common ~__context ~master_address ~master_username ~master_password
         ~host:(Helpers.get_localhost ~__context)
     in
     if Db.PIF.get_VLAN_master_of ~__context ~self:my_pif <> Ref.null then
-      let pif =
-        Client.Host.get_management_interface ~rpc ~session_id
-          ~host:remote_coordinator
-      in
-      let network = Client.PIF.get_network ~rpc ~session_id ~self:pif in
-      (Some (Client.Network.get_bridge ~rpc ~session_id ~self:network), my_pif)
+      ( Some (get_management_bridge ~rpc ~session_id ~host:remote_coordinator)
+      , my_pif
+      )
     else
       (None, my_pif)
   in
