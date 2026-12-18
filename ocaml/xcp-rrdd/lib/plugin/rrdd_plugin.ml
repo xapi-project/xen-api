@@ -94,6 +94,8 @@ functor
   struct
     module D = Debug.Make (struct let name = N.name end)
 
+    module Command = Plugin_command.Make (D)
+
     let on_sigterm signum =
       D.info "Received signal %s: deregistering plugin %s..."
         (signal_name signum) N.name ;
