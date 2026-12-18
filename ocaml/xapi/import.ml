@@ -1547,10 +1547,14 @@ module VBD : HandlerTools = struct
             Client.VBD.destroy ~rpc ~session_id ~self:vbd
           )
           :: state.cleanup ;
-        (* Now that we can import/export suspended VMs we need to preserve the
-           			   currently_attached flag *)
-        Db.VBD.set_currently_attached ~__context ~self:vbd
-          ~value:vbd_record.API.vBD_currently_attached ;
+        (* A halted VM has no device attached; a suspended VM keeps the
+           exported flag, as it needs its devices to resume. *)
+        if
+          Db.VM.get_power_state ~__context ~self:vbd_record.API.vBD_VM
+          <> `Halted
+        then
+          Db.VBD.set_currently_attached ~__context ~self:vbd
+            ~value:vbd_record.API.vBD_currently_attached ;
         state.table <- (x.cls, x.id, Ref.string_of vbd) :: state.table
 end
 
