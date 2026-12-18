@@ -398,6 +398,38 @@ let make ~xc ~xs vm_info vcpus domain_config uuid final_uuid no_sharept
     get_platform_key ~key:"trap-unmapped-accesses" ~default:is_arm require_arm
   in
 
+  (* domain.ml doesn't know if the domain is being resumed or booted up for
+     the first time. So we are pessimistic about max_grant_version here:
+     it's decided based on host capabilities (as before), unless an override
+     is provided in platformdata *)
+  let max_grant_version =
+    let default =
+      if List.mem CAP_Gnttab_v2 host_info.capabilities then
+        2
+      else
+        1
+    in
+    let msg =
+      "Invalid value specified for platform:max_grant_version, only 1 and 2 \
+       are supported"
+    in
+    let value =
+      try
+        List.assoc_opt "max_grant_version" vm_info.platformdata
+        |> Option.map int_of_string
+        |> Option.value ~default
+      with _ -> invalid_arg msg
+    in
+    if value < 1 || value > 2 then invalid_arg msg ;
+    if value = 2 then
+      assert_capability CAP_Gnttab_v2 ~on_error:(fun () ->
+          "Host needs to have the Gnttab v2 capability to expose it to the \
+           guest"
+      ) ;
+    debug "Setting max_grant_version to %d" value ;
+    value
+  in
+
   info "VM = %s; Creating %s%s%s%s%s%s" (Uuidx.to_string uuid)
     ( if hvm then
         "HVM"
@@ -536,12 +568,7 @@ let make ~xc ~xs vm_info vcpus domain_config uuid final_uuid no_sharept
                type of domain is being started.
             *)
         )
-    ; max_grant_version=
-        ( if List.mem CAP_Gnttab_v2 host_info.capabilities then
-            2
-          else
-            1
-        )
+    ; max_grant_version
     ; altp2m_opts= 0l
     ; altp2m_count= 0l
     ; vmtrace_buf_kb= 0l
