@@ -136,6 +136,9 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
   (* I cannot join a Pool unless my management interface exists in the db, otherwise
      	   Pool.eject will fail to rewrite network interface files. *)
   let remote_pool = get_pool ~rpc ~session_id in
+  let my_cluster_vlan =
+    lazy (find_my_cluster_vlan ~__context ~rpc ~session_id)
+  in
   let assert_management_interface_exists () =
     try
       let (_ : API.ref_PIF) =
@@ -187,55 +190,64 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
       | pif when pif = Ref.null ->
           ()
       | pif -> (
-        match
-          ( Client.PIF.get_VLAN ~rpc ~session_id ~self:pif
-          , Client.PIF.get_management ~rpc ~session_id ~self:pif
-          )
-        with
-        | vlan, false when vlan > 0L ->
-            error
-              "Cannot join pool whose clustering is enabled on a \
-               non-management VLAN network" ;
-            raise
-              (Api_errors.Server_error
-                 ( Api_errors
-                   .pool_joining_pool_cannot_enable_clustering_on_vlan_network
-                 , [Int64.to_string vlan]
-                 )
-              )
-        | _ -> (
-            let clustering_bridges_in_pool =
-              get_pool_physical_bridges ~rpc ~session_id pif
-            in
+          let my_ips =
             match
-              Db.Host.get_PIFs ~__context
-                ~self:(Helpers.get_localhost ~__context)
-              |> List.filter (fun p ->
-                  List.exists
-                    (fun b ->
-                      let network = Db.PIF.get_network ~__context ~self:p in
-                      Db.Network.get_bridge ~__context ~self:network = b
-                    )
-                    clustering_bridges_in_pool
-                  && Db.PIF.get_IP ~__context ~self:p <> ""
+              ( Client.PIF.get_VLAN ~rpc ~session_id ~self:pif
+              , Client.PIF.get_management ~rpc ~session_id ~self:pif
               )
             with
-            | [_] ->
-                ()
+            | tag, false when tag > 0L -> (
+              (* Only my VLAN that matches the pool's cluster VLAN counts: the
+                 join copies it into the pool with its IP *)
+              match Lazy.force my_cluster_vlan with
+              | Some (vlan, _) ->
+                  [
+                    Db.PIF.get_IP ~__context
+                      ~self:(Db.VLAN.get_untagged_PIF ~__context ~self:vlan)
+                  ]
+              | None ->
+                  error
+                    "Cannot join pool whose clustering is enabled on a \
+                     non-management VLAN network, as the joining host has no \
+                     single VLAN matching the pool's cluster VLAN" ;
+                  raise
+                    (Api_errors.Server_error
+                       ( Api_errors
+                         .pool_joining_pool_cannot_enable_clustering_on_vlan_network
+                       , [Int64.to_string tag]
+                       )
+                    )
+            )
             | _ ->
-                error
-                  "Cannot join pool as the joining host needs to have one (and \
-                   only one) IP address on the network that will be used for \
-                   clustering." ;
-                raise
-                  (Api_errors.Server_error
-                     ( Api_errors
-                       .pool_joining_host_must_have_only_one_IP_on_clustering_network
-                     , []
-                     )
-                  )
-          )
-      )
+                let clustering_bridges_in_pool =
+                  get_pool_physical_bridges ~rpc ~session_id pif
+                in
+                Db.Host.get_PIFs ~__context
+                  ~self:(Helpers.get_localhost ~__context)
+                |> List.filter (fun p ->
+                    let network = Db.PIF.get_network ~__context ~self:p in
+                    List.mem
+                      (Db.Network.get_bridge ~__context ~self:network)
+                      clustering_bridges_in_pool
+                )
+                |> List.map (fun self -> Db.PIF.get_IP ~__context ~self)
+          in
+          match List.filter (fun ip -> ip <> "") my_ips with
+          | [_] ->
+              ()
+          | _ ->
+              error
+                "Cannot join pool as the joining host needs to have one (and \
+                 only one) IP address on the network that will be used for \
+                 clustering." ;
+              raise
+                (Api_errors.Server_error
+                   ( Api_errors
+                     .pool_joining_host_must_have_only_one_IP_on_clustering_network
+                   , []
+                   )
+                )
+        )
     in
     match Client.Cluster_host.get_all ~rpc ~session_id with
     | [] ->
@@ -569,12 +581,16 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
         )
     )
   in
-  (* Allow pool-join if host does not have any non-management VLANs *)
+  (* Allow pool-join if host does not have any non-management VLANs, other than
+     the one that matches the pool's cluster VLAN *)
   let assert_no_non_management_vlans_on_me () =
     List.iter
       (fun self ->
         let pif = Db.VLAN.get_untagged_PIF ~__context ~self in
-        if Db.PIF.get_management ~__context ~self:pif <> true then (
+        if
+          Db.PIF.get_management ~__context ~self:pif <> true
+          && Option.map fst (Lazy.force my_cluster_vlan) <> Some self
+        then (
           error
             "The current host has non-management vlans: it cannot join a new \
              pool" ;

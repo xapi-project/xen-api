@@ -981,7 +981,8 @@ let _ =
     ["vlan"]
     ~doc:
       "The host attempted to join a pool with clustering enabled on a \
-       non-management VLAN network, which is not supported."
+       non-management VLAN network, but the host has no single VLAN matching \
+       the pool's cluster VLAN."
     () ;
   error Api_errors.pool_joining_host_must_have_only_one_IP_on_clustering_network
     []
