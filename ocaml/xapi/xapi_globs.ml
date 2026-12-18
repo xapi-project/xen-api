@@ -1450,6 +1450,13 @@ let factory_ntp_servers = ref []
 
 let legacy_factory_ntp_servers = ref []
 
+(** When true (default), VM.start and VM.resume choose a host without the
+    global lock, and only recheck and reserve it with the lock held. Hosts
+    chosen for other VMs that are not reserved yet count when ranking hosts,
+    so VMs started at the same time spread. When false, the host is chosen
+    with the global lock held. *)
+let concurrent_vm_placement = ref true
+
 (** When false (default), per-caller rate limiting is disabled at runtime:
     [Xapi_caller.register] and [Xapi_rate_limit.register] are no-ops, the
     RRD reporter is not started, and dispatch bypasses the caller table. *)
@@ -2010,6 +2017,13 @@ let other_options =
       (fun s -> s)
       (fun s -> s)
       factory_ntp_servers
+  ; ( "concurrent-vm-placement"
+    , Arg.Bool (fun b -> concurrent_vm_placement := b)
+    , (fun () -> string_of_bool !concurrent_vm_placement)
+    , "Choose hosts for VM.start and VM.resume without the global lock, \
+       rechecking the chosen host with the lock held and counting hosts chosen \
+       for other VMs but not reserved yet (default: true)"
+    )
   ; ( "rate_limit"
     , Arg.Set rate_limit_enabled
     , (fun () -> string_of_bool !rate_limit_enabled)

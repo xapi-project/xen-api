@@ -126,7 +126,7 @@ let enable_database_replication ~__context ~get_vdi_callback =
         let device = Db.VBD.get_device ~__context ~self:vbd in
         try
           Redo_log.enable_block_and_flush
-            (Context.database_of __context |> Xapi_database.Db_ref.get_database)
+            (Context.database_of __context)
             log ("/dev/" ^ device) ;
           Hashtbl.add metadata_replication vdi (vbd, log) ;
           let vbd_uuid = Db.VBD.get_uuid ~__context ~self:vbd in
