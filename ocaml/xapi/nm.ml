@@ -42,6 +42,19 @@ let determine_mtu pif_rc net_rc =
   ) else
     mtu
 
+let determine_device_mtu ~__context pif_rc net_rc =
+  let base = determine_mtu pif_rc net_rc in
+  let vlan_mtus =
+    List.map
+      (fun vlan ->
+        let untagged = Db.VLAN.get_untagged_PIF ~__context ~self:vlan in
+        let net = Db.PIF.get_network ~__context ~self:untagged in
+        Int64.to_int (Db.Network.get_MTU ~__context ~self:net)
+      )
+      pif_rc.API.pIF_VLAN_slave_of
+  in
+  List.fold_left max base vlan_mtus
+
 let determine_ethtool_settings properties oc =
   let proc key =
     match
@@ -157,7 +170,7 @@ let determine_lldp ~__context pif_rc =
 
 let create_bond ~__context bond mtu persistent =
   (* Get all information we need from the DB before doing anything that may drop our
-     	 * management connection *)
+       * management connection *)
   let master = Db.Bond.get_master ~__context ~self:bond in
   let master_rc = Db.PIF.get_record ~__context ~self:master in
   let slaves = Db.Bond.get_slaves ~__context ~self:bond in
@@ -425,17 +438,19 @@ let rec create_bridges ~__context pif_rc net_rc =
       , interface_config
       )
   | Bond_master bond ->
+      let device_mtu = determine_device_mtu ~__context pif_rc net_rc in
       let cleanup, bridge_config, interface_config =
-        create_bond ~__context bond mtu persistent
+        create_bond ~__context bond device_mtu persistent
       in
       let interface_config =
         (*  Add configuration for the bond pif itself *)
-        linux_pif_config `bond_pif pif_rc pif_rc.API.pIF_properties mtu
+        linux_pif_config `bond_pif pif_rc pif_rc.API.pIF_properties device_mtu
           persistent
         :: interface_config
       in
       (cleanup, bridge_config, interface_config)
   | Physical _ ->
+      let device_mtu = determine_device_mtu ~__context pif_rc net_rc in
       let cleanup =
         if pif_rc.API.pIF_bond_slave_of <> Ref.null then
           destroy_bond ~__context ~force:true pif_rc.API.pIF_bond_slave_of
@@ -470,7 +485,7 @@ let rec create_bridges ~__context pif_rc net_rc =
           ( pif_rc.API.pIF_device
           , {
               default_interface with
-              mtu
+              mtu= device_mtu
             ; ethtool_settings
             ; ethtool_offload
             ; persistent_i= persistent
