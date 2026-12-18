@@ -121,16 +121,16 @@ let set_ha_restart_priority ~__context ~self ~value =
   ) ;
   if current <> value then (
     Db.VM.set_ha_restart_priority ~__context ~self ~value ;
-    (* If the VM is running then immediately turn on or off "protection"
-       		   for the VM by setting ha_always_run *)
-    if Db.VM.get_power_state ~__context ~self = `Running then (
-      Db.VM.set_ha_always_run ~__context ~self
-        ~value:(value = Constants.ha_restart) ;
-      debug
-        "Setting ha_always_run on vm=%s as %b during VM.set_ha_restart_priority"
-        (Ref.string_of self)
-        (value = Constants.ha_restart)
-    )
+    let should_always_run = value = Constants.ha_restart in
+    let is_running = Db.VM.get_power_state ~__context ~self = `Running in
+    (* ha_always_run must only be set with the "restart" priority. Clearing it
+       is always safe. Setting it on a VM that is not running would make HA
+       start it immediately, so in that case it is left to the next start. *)
+    let always_run = should_always_run && is_running in
+    Db.VM.set_ha_always_run ~__context ~self ~value:always_run ;
+    debug
+      "Setting ha_always_run on vm=%s as %b during VM.set_ha_restart_priority"
+      (Ref.string_of self) always_run
   )
 
 (* Field deprecated since Boston - attempt to degrade gracefully if anything sets it. *)
