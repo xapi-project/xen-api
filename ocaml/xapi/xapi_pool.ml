@@ -1411,8 +1411,8 @@ let create_or_get_network_on_master __context rpc session_id
   in
   new_network_ref
 
-let create_or_get_pif_on_master __context rpc session_id (_pif_ref, pif) :
-    API.ref_PIF =
+let create_or_get_pif_on_master ?vlan_network __context rpc session_id
+    (_pif_ref, pif) : API.ref_PIF =
   let my_uuid = pif.API.pIF_uuid in
   let my_host_ref = pif.API.pIF_host in
   let my_host = Db.Host.get_record ~__context ~self:my_host_ref in
@@ -1421,12 +1421,16 @@ let create_or_get_pif_on_master __context rpc session_id (_pif_ref, pif) :
   in
   let new_network_ref =
     if pif.API.pIF_VLAN <> -1L then
-      (* Get the remote management network for management VLAN PIF *)
-      let remote_mgmt_pif =
-        Client.Host.get_management_interface ~rpc ~session_id
-          ~host:(get_master ~rpc ~session_id)
-      in
-      Client.PIF.get_network ~rpc ~session_id ~self:remote_mgmt_pif
+      match vlan_network with
+      | Some network ->
+          network
+      | None ->
+          (* Get the remote management network for management VLAN PIF *)
+          let remote_mgmt_pif =
+            Client.Host.get_management_interface ~rpc ~session_id
+              ~host:(get_master ~rpc ~session_id)
+          in
+          Client.PIF.get_network ~rpc ~session_id ~self:remote_mgmt_pif
     else
       let my_network_ref = pif.API.pIF_network in
       let my_network = Db.Network.get_record ~__context ~self:my_network_ref in
@@ -1457,9 +1461,9 @@ let create_or_get_pif_on_master __context rpc session_id (_pif_ref, pif) :
   in
   new_pif_ref
 
-let create_or_get_vlan_on_master __context rpc session_id (_vlan_ref, vlan) :
-    API.ref_VLAN =
-  (* Create a VLAN PIF record only if it is a management PIF *)
+let create_or_get_vlan_on_master ?vlan_network __context rpc session_id
+    (_vlan_ref, vlan) : API.ref_VLAN =
+  (* Create a VLAN PIF record only if it is a management or cluster PIF *)
   let my_host_ref = Db.PIF.get_host ~__context ~self:vlan.API.vLAN_tagged_PIF in
   let my_host = Db.Host.get_record ~__context ~self:my_host_ref in
   let new_host_ref =
@@ -1470,7 +1474,7 @@ let create_or_get_vlan_on_master __context rpc session_id (_vlan_ref, vlan) :
     Db.PIF.get_record ~__context ~self:vlan.API.vLAN_untagged_PIF
   in
   let remote_untagged_pif =
-    create_or_get_pif_on_master __context rpc session_id
+    create_or_get_pif_on_master ?vlan_network __context rpc session_id
       (vlan.API.vLAN_untagged_PIF, untagged_pif_record)
   in
   (* Get the remote tagged pif network *)
@@ -1606,7 +1610,7 @@ let protect_exn f x =
 
 (* Remark: the order in which we create the object in the distant database is not very important, as we have *)
 (* an unique way to identify each object and thus we know if we need to create them or if it is already done *)
-let update_non_vm_metadata ~__context ~rpc ~session_id =
+let update_non_vm_metadata ~__context ~rpc ~session_id ~cluster_vlan =
   (* Update hosts *)
   let my_hosts = Db.Host.get_all_records ~__context in
   let (_ : API.ref_host option list) =
@@ -1635,8 +1639,20 @@ let update_non_vm_metadata ~__context ~rpc ~session_id =
       (protect_exn (create_or_get_vdi_on_master __context rpc session_id))
       my_vdis
   in
-  (* Update networks *)
-  let my_networks = Db.Network.get_all_records ~__context in
+  (* Update networks. My cluster VLAN goes onto the pool's cluster network, so
+     its own network must not be recreated as an internal pool network. *)
+  let cluster_vlan_network =
+    Option.map
+      (fun (vlan, _) ->
+        let pif = Db.VLAN.get_untagged_PIF ~__context ~self:vlan in
+        Db.PIF.get_network ~__context ~self:pif
+      )
+      cluster_vlan
+  in
+  let my_networks =
+    Db.Network.get_all_records ~__context
+    |> List.filter (fun (rf, _) -> Some rf <> cluster_vlan_network)
+  in
   let (_ : API.ref_network option list) =
     List.map
       (protect_exn (create_or_get_network_on_master __context rpc session_id))
@@ -1652,6 +1668,24 @@ let update_non_vm_metadata ~__context ~rpc ~session_id =
       (protect_exn (create_or_get_pif_on_master __context rpc session_id))
       my_pifs
   in
+  (* Put my cluster VLAN on the pool's cluster network so that its IP survives
+     the join. It needs the physical PIFs above to exist on the master. *)
+  Option.iter
+    (fun (vlan, vlan_network) ->
+      match
+        protect_exn
+          (create_or_get_vlan_on_master ~vlan_network __context rpc session_id)
+          (vlan, Db.VLAN.get_record ~__context ~self:vlan)
+      with
+      | Some _ ->
+          ()
+      | None ->
+          warn
+            "%s: failed to copy my cluster VLAN into the pool, it will be \
+             missing after the join"
+            __FUNCTION__
+    )
+    cluster_vlan ;
   (* update Management VLAN *)
   let mgmt_pif =
     Xapi_host.get_management_interface ~__context
@@ -2083,6 +2117,7 @@ let join_common ~__context ~master_address ~master_username ~master_password
   in
   finally
     (fun () ->
+      let cluster_vlan = find_my_cluster_vlan ~__context ~rpc ~session_id in
       (* Merge trusted certificates, includinng the legacy CA certficates. *)
       let expr =
         Printf.sprintf {|field "type"="ca" or field "type"="pinned"|}
@@ -2204,7 +2239,7 @@ let join_common ~__context ~master_address ~master_username ~master_password
           "Error whilst importing db objects to master. The pool-join \
            operation will continue, but some of the slave's VMs may not be \
            available on the master." (fun () ->
-          update_non_vm_metadata ~__context ~rpc ~session_id ;
+          update_non_vm_metadata ~__context ~rpc ~session_id ~cluster_vlan ;
           ignore
             (Importexport.remote_metadata_export_import ~__context ~rpc
                ~session_id ~remote_address:master_address ~restore:true `All
