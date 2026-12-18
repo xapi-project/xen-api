@@ -3,7 +3,7 @@
   (public_name rrdd-plugin.base)
   (flags (:standard -bin-annot))
   (wrapped false)
-  (modules utils reporter)
+  (modules utils reporter plugin_command)
   (libraries
     astring
     forkexec

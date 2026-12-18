@@ -115,6 +115,10 @@ let remove_vdi_from_map vdi =
   vdi_to_vm_map := List.filter (fun (vdi', _) -> vdi <> vdi') !vdi_to_vm_map
 
 module Iostat = struct
+  let command =
+    Command.Varying.create ~description:"disk statistics"
+      ~program:"/usr/bin/iostat"
+
   (* Device:         rrqm/s   wrqm/s   r/s   w/s    rMB/s    wMB/s avgrq-sz avgqu-sz   await  svctm  %util *)
   type t = float list
 
@@ -142,19 +146,15 @@ module Iostat = struct
       None
     in
 
-    (* Make a list of the names of the devices we are interested in *)
-    let dev_str =
-      String.concat " " (List.map (fun dev -> Printf.sprintf "-d %s" dev) devs)
+    (* Restrict the report to the devices we are interested in; 2 iterations,
+       1 second between them *)
+    let args =
+      ("-x" :: List.concat_map (fun dev -> ["-d"; dev]) devs) @ ["1"; "2"]
     in
-    let cmdstring = Printf.sprintf "/usr/bin/iostat -x %s 1 2" dev_str in
-
-    (* 2 iterations; 1 second between them *)
 
     (* Iterate through each line and populate dev_values_map *)
     let read_err_line _ = None in
-    let _ =
-      Utils.exec_cmd (module Process.D) ~cmdstring ~read_out_line ~read_err_line
-    in
+    let _ = Command.Varying.run command ~args ~read_out_line ~read_err_line in
 
     (* Now read the values out of dev_values_map for devices for which we have data *)
     List.filter_map
@@ -329,6 +329,10 @@ let refresh_phypath_to_sr_vdi () =
 (* Get a list of currently-active tapdisk processes as an assoc list from SR/VDI tuple
    to minor number. As a side-effect, this updates the VDI-to-VM in the process state,
    if needed. *)
+let tap_ctl_list =
+  Command.Fixed.create ~description:"tapdisk processes"
+    ~program:"/usr/sbin/tap-ctl" ~args:["list"]
+
 let exec_tap_ctl_list () : ((string * string) * int) list =
   let tap_ctl = "/usr/sbin/tap-ctl list" in
   let extract_vdis pid minor _state kind phypath =
@@ -357,9 +361,7 @@ let exec_tap_ctl_list () : ((string * string) * int) list =
   in
   let read_err_line _ = None in
   let pid_and_minor_to_sr_and_vdi, _ =
-    Utils.exec_cmd
-      (module Process.D)
-      ~cmdstring:tap_ctl ~read_out_line ~read_err_line
+    Command.Fixed.run tap_ctl_list ~read_out_line ~read_err_line
   in
   let sr_and_vdi_to_minor =
     List.map

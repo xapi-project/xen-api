@@ -29,6 +29,15 @@ type cpu_state = Cstate | Pstate
 
 let xenpm_bin = "/usr/sbin/xenpm"
 
+let xenpm description args =
+  Command.Fixed.create ~description ~program:xenpm_bin ~args
+
+let cpufreq_average = xenpm "average CPU frequencies" ["get-cpufreq-average"]
+
+let cpuidle_states = xenpm "CPU C-state residencies" ["get-cpuidle-states"]
+
+let cpufreq_states = xenpm "CPU P-state residencies" ["get-cpufreq-states"]
+
 let gen_pm_ds state cpu_id state_id (derive_value : int64) =
   let state_letter = match state with Cstate -> 'C' | Pstate -> 'P' in
   (* Values from xenpm are in milliseconds, and are absolute values since last boot.
@@ -64,11 +73,7 @@ let get_cpu_averages () : int64 list =
       None
   in
   let read_err_line _ = None in
-  Utils.exec_cmd
-    (module Process.D)
-    ~cmdstring:(Printf.sprintf "%s %s" xenpm_bin "get-cpufreq-average")
-    ~read_out_line ~read_err_line
-  |> fst
+  Command.Fixed.run cpufreq_average ~read_out_line ~read_err_line |> fst
 
 let get_states cpu_state : int64 list =
   let pattern =
@@ -81,19 +86,10 @@ let get_states cpu_state : int64 list =
       None
   in
   let read_err_line _ = None in
-  Utils.exec_cmd
-    (module Process.D)
-    ~cmdstring:
-      (Printf.sprintf "%s %s" xenpm_bin
-         ( match cpu_state with
-         | Cstate ->
-             "get-cpuidle-states"
-         | Pstate ->
-             "get-cpufreq-states"
-         )
-      )
-    ~read_out_line ~read_err_line
-  |> fst
+  let command =
+    match cpu_state with Cstate -> cpuidle_states | Pstate -> cpufreq_states
+  in
+  Command.Fixed.run command ~read_out_line ~read_err_line |> fst
 
 (* list_package [1;2;3;4] 2 = [[1;2];[3;4]] *)
 let list_package (l : 'a list) (n : int) : 'a list list =
@@ -112,11 +108,19 @@ let list_package (l : 'a list) (n : int) : 'a list list =
 
 let nr_cpu = ref 0
 
+(* Number of states last found for each kind of state, to log it only when it
+   changes *)
+let last_states_count : (cpu_state, int) Hashtbl.t = Hashtbl.create 2
+
 let generate_state_dss state_kind =
   let states = get_states state_kind in
-  let states_by_cpu = List.length states / !nr_cpu in
-  D.debug "Found %d states; with %d CPUs this means %d states per CPU"
-    (List.length states) !nr_cpu states_by_cpu ;
+  let states_count = List.length states in
+  let states_by_cpu = states_count / !nr_cpu in
+  if Hashtbl.find_opt last_states_count state_kind <> Some states_count then (
+    Hashtbl.replace last_states_count state_kind states_count ;
+    D.debug "Found %d states; with %d CPUs this means %d states per CPU"
+      states_count !nr_cpu states_by_cpu
+  ) ;
   try
     list_package states states_by_cpu
     |> List.mapi (fun cpu_id times ->
