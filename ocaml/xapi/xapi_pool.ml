@@ -61,11 +61,89 @@ let get_master ~rpc ~session_id =
   let pool = get_pool ~rpc ~session_id in
   Client.Pool.get_master ~rpc ~session_id ~self:pool
 
+let get_management_bridge ~rpc ~session_id ~host =
+  let pif = Client.Host.get_management_interface ~rpc ~session_id ~host in
+  let network = Client.PIF.get_network ~rpc ~session_id ~self:pif in
+  Client.Network.get_bridge ~rpc ~session_id ~self:network
+
+(* The bridges of the physical PIFs under an untagged pool PIF: the PIF itself,
+   or the slaves when it is a bond master *)
+let get_pool_physical_bridges ~rpc ~session_id pif =
+  ( match Client.PIF.get_bond_master_of ~rpc ~session_id ~self:pif with
+    | [] ->
+        [pif]
+    | bonds ->
+        List.concat_map
+          (fun self -> Client.Bond.get_slaves ~rpc ~session_id ~self)
+          bonds
+    )
+  |> List.map (fun self ->
+      let network = Client.PIF.get_network ~rpc ~session_id ~self in
+      Client.Network.get_bridge ~rpc ~session_id ~self:network
+  )
+
+(** My non-management VLANs with [tag] on a physical PIF in [bridges] that has
+    a position, as the bond rebuilt after the join picks its NICs by position *)
+let find_cluster_vlans ~__context ~tag ~bridges =
+  let me = Helpers.get_localhost ~__context in
+  List.filter
+    (fun self ->
+      let untagged = Db.VLAN.get_untagged_PIF ~__context ~self in
+      let tagged = Db.VLAN.get_tagged_PIF ~__context ~self in
+      let tagged_rec = Db.PIF.get_record ~__context ~self:tagged in
+      Db.VLAN.get_tag ~__context ~self = tag
+      && Db.PIF.get_host ~__context ~self:untagged = me
+      && (not (Db.PIF.get_management ~__context ~self:untagged))
+      && tagged_rec.API.pIF_physical
+      && Xapi_pif_helpers.get_pif_position ~__context ~pif_rec:tagged_rec
+         <> None
+      && List.mem
+           (Db.Network.get_bridge ~__context ~self:tagged_rec.API.pIF_network)
+           bridges
+    )
+    (Db.VLAN.get_all ~__context)
+
+(* My VLAN that matches the pool's non-management cluster VLAN, with the pool's
+   cluster network *)
+let find_my_cluster_vlan ~__context ~rpc ~session_id =
+  let ( let* ) = Option.bind in
+  let* pool_pif =
+    match Client.Cluster_host.get_all ~rpc ~session_id with
+    | ch :: _ ->
+        let pif = Client.Cluster_host.get_PIF ~rpc ~session_id ~self:ch in
+        if pif = Ref.null then
+          None
+        else
+          Some pif
+    | [] ->
+        None
+  in
+  let tag = Client.PIF.get_VLAN ~rpc ~session_id ~self:pool_pif in
+  let pool_vlan =
+    Client.PIF.get_VLAN_master_of ~rpc ~session_id ~self:pool_pif
+  in
+  if
+    pool_vlan = Ref.null
+    || Client.PIF.get_management ~rpc ~session_id ~self:pool_pif
+  then
+    None
+  else
+    let tagged = Client.VLAN.get_tagged_PIF ~rpc ~session_id ~self:pool_vlan in
+    let bridges = get_pool_physical_bridges ~rpc ~session_id tagged in
+    match find_cluster_vlans ~__context ~tag ~bridges with
+    | [vlan] ->
+        Some (vlan, Client.PIF.get_network ~rpc ~session_id ~self:pool_pif)
+    | _ ->
+        None
+
 (* Pre-join asserts *)
 let pre_join_checks ~__context ~rpc ~session_id ~force =
   (* I cannot join a Pool unless my management interface exists in the db, otherwise
      	   Pool.eject will fail to rewrite network interface files. *)
   let remote_pool = get_pool ~rpc ~session_id in
+  let my_cluster_vlan =
+    lazy (find_my_cluster_vlan ~__context ~rpc ~session_id)
+  in
   let assert_management_interface_exists () =
     try
       let (_ : API.ref_PIF) =
@@ -117,72 +195,64 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
       | pif when pif = Ref.null ->
           ()
       | pif -> (
-        match
-          ( Client.PIF.get_VLAN ~rpc ~session_id ~self:pif
-          , Client.PIF.get_management ~rpc ~session_id ~self:pif
-          )
-        with
-        | vlan, false when vlan > 0L ->
-            error
-              "Cannot join pool whose clustering is enabled on a \
-               non-management VLAN network" ;
-            raise
-              (Api_errors.Server_error
-                 ( Api_errors
-                   .pool_joining_pool_cannot_enable_clustering_on_vlan_network
-                 , [Int64.to_string vlan]
-                 )
-              )
-        | _ -> (
-            let clustering_bridges_in_pool =
-              ( match
-                  Client.PIF.get_bond_master_of ~rpc ~session_id ~self:pif
-                with
-                | [] ->
-                    [pif]
-                | bonds ->
-                    List.concat_map
-                      (fun bond ->
-                        Client.Bond.get_slaves ~rpc ~session_id ~self:bond
-                      )
-                      bonds
-                )
-              |> List.map (fun self ->
-                  Client.PIF.get_network ~rpc ~session_id ~self
-              )
-              |> List.map (fun self ->
-                  Client.Network.get_bridge ~rpc ~session_id ~self
-              )
-            in
+          let my_ips =
             match
-              Db.Host.get_PIFs ~__context
-                ~self:(Helpers.get_localhost ~__context)
-              |> List.filter (fun p ->
-                  List.exists
-                    (fun b ->
-                      let network = Db.PIF.get_network ~__context ~self:p in
-                      Db.Network.get_bridge ~__context ~self:network = b
-                    )
-                    clustering_bridges_in_pool
-                  && Db.PIF.get_IP ~__context ~self:p <> ""
+              ( Client.PIF.get_VLAN ~rpc ~session_id ~self:pif
+              , Client.PIF.get_management ~rpc ~session_id ~self:pif
               )
             with
-            | [_] ->
-                ()
+            | tag, false when tag > 0L -> (
+              (* Only my VLAN that matches the pool's cluster VLAN counts: the
+                 join copies it into the pool with its IP *)
+              match Lazy.force my_cluster_vlan with
+              | Some (vlan, _) ->
+                  [
+                    Db.PIF.get_IP ~__context
+                      ~self:(Db.VLAN.get_untagged_PIF ~__context ~self:vlan)
+                  ]
+              | None ->
+                  error
+                    "Cannot join pool whose clustering is enabled on a \
+                     non-management VLAN network, as the joining host has no \
+                     single VLAN matching the pool's cluster VLAN" ;
+                  raise
+                    (Api_errors.Server_error
+                       ( Api_errors
+                         .pool_joining_pool_cannot_enable_clustering_on_vlan_network
+                       , [Int64.to_string tag]
+                       )
+                    )
+            )
             | _ ->
-                error
-                  "Cannot join pool as the joining host needs to have one (and \
-                   only one) IP address on the network that will be used for \
-                   clustering." ;
-                raise
-                  (Api_errors.Server_error
-                     ( Api_errors
-                       .pool_joining_host_must_have_only_one_IP_on_clustering_network
-                     , []
-                     )
-                  )
-          )
-      )
+                let clustering_bridges_in_pool =
+                  get_pool_physical_bridges ~rpc ~session_id pif
+                in
+                Db.Host.get_PIFs ~__context
+                  ~self:(Helpers.get_localhost ~__context)
+                |> List.filter (fun p ->
+                    let network = Db.PIF.get_network ~__context ~self:p in
+                    List.mem
+                      (Db.Network.get_bridge ~__context ~self:network)
+                      clustering_bridges_in_pool
+                )
+                |> List.map (fun self -> Db.PIF.get_IP ~__context ~self)
+          in
+          match List.filter (fun ip -> ip <> "") my_ips with
+          | [_] ->
+              ()
+          | _ ->
+              error
+                "Cannot join pool as the joining host needs to have one (and \
+                 only one) IP address on the network that will be used for \
+                 clustering." ;
+              raise
+                (Api_errors.Server_error
+                   ( Api_errors
+                     .pool_joining_host_must_have_only_one_IP_on_clustering_network
+                   , []
+                   )
+                )
+        )
     in
     match Client.Cluster_host.get_all ~rpc ~session_id with
     | [] ->
@@ -516,12 +586,16 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
         )
     )
   in
-  (* Allow pool-join if host does not have any non-management VLANs *)
+  (* Allow pool-join if host does not have any non-management VLANs, other than
+     the one that matches the pool's cluster VLAN *)
   let assert_no_non_management_vlans_on_me () =
     List.iter
       (fun self ->
         let pif = Db.VLAN.get_untagged_PIF ~__context ~self in
-        if Db.PIF.get_management ~__context ~self:pif <> true then (
+        if
+          Db.PIF.get_management ~__context ~self:pif <> true
+          && Option.map fst (Lazy.force my_cluster_vlan) <> Some self
+        then (
           error
             "The current host has non-management vlans: it cannot join a new \
              pool" ;
@@ -558,6 +632,41 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
            )
         )
     )
+  in
+  (* The join renames my management VLAN bridge to the pool's, and that fails
+     if my cluster VLAN already has a bridge with this name *)
+  let assert_management_bridge_not_used_by_cluster_vlan () =
+    let management_pif =
+      Xapi_host.get_management_interface ~__context
+        ~host:(Helpers.get_localhost ~__context)
+    in
+    if Db.PIF.get_VLAN_master_of ~__context ~self:management_pif <> Ref.null
+    then
+      match Lazy.force my_cluster_vlan with
+      | Some (vlan, _) ->
+          let pool_bridge =
+            get_management_bridge ~rpc ~session_id
+              ~host:(get_master ~rpc ~session_id)
+          in
+          let cluster_pif = Db.VLAN.get_untagged_PIF ~__context ~self:vlan in
+          let cluster_network =
+            Db.PIF.get_network ~__context ~self:cluster_pif
+          in
+          if
+            Db.Network.get_bridge ~__context ~self:cluster_network = pool_bridge
+          then (
+            error
+              "%s: the cluster VLAN bridge has the name %s, which the pool \
+               uses for its management bridge. Recreate the cluster VLAN \
+               network to get another name, then join again."
+              __FUNCTION__ pool_bridge ;
+            raise
+              (Api_errors.Server_error
+                 (Api_errors.bridge_name_exists, [pool_bridge])
+              )
+          )
+      | None ->
+          ()
   in
   (* Used to tell XCP and XenServer apart - use PRODUCT_BRAND if present, else use PLATFORM_NAME. *)
   let get_compatibility_name software_version =
@@ -1064,6 +1173,7 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
   assert_no_network_sriovs_on_me () ;
   assert_no_non_management_vlans_on_me () ;
   assert_management_vlan_are_same () ;
+  assert_management_bridge_not_used_by_cluster_vlan () ;
   assert_external_auth_matches () ;
   assert_restrictions_match () ;
   assert_homogeneous_vswitch_configuration () ;
@@ -1358,8 +1468,8 @@ let create_or_get_network_on_master __context rpc session_id
   in
   new_network_ref
 
-let create_or_get_pif_on_master __context rpc session_id (_pif_ref, pif) :
-    API.ref_PIF =
+let create_or_get_pif_on_master ?vlan_network __context rpc session_id
+    (_pif_ref, pif) : API.ref_PIF =
   let my_uuid = pif.API.pIF_uuid in
   let my_host_ref = pif.API.pIF_host in
   let my_host = Db.Host.get_record ~__context ~self:my_host_ref in
@@ -1368,12 +1478,16 @@ let create_or_get_pif_on_master __context rpc session_id (_pif_ref, pif) :
   in
   let new_network_ref =
     if pif.API.pIF_VLAN <> -1L then
-      (* Get the remote management network for management VLAN PIF *)
-      let remote_mgmt_pif =
-        Client.Host.get_management_interface ~rpc ~session_id
-          ~host:(get_master ~rpc ~session_id)
-      in
-      Client.PIF.get_network ~rpc ~session_id ~self:remote_mgmt_pif
+      match vlan_network with
+      | Some network ->
+          network
+      | None ->
+          (* Get the remote management network for management VLAN PIF *)
+          let remote_mgmt_pif =
+            Client.Host.get_management_interface ~rpc ~session_id
+              ~host:(get_master ~rpc ~session_id)
+          in
+          Client.PIF.get_network ~rpc ~session_id ~self:remote_mgmt_pif
     else
       let my_network_ref = pif.API.pIF_network in
       let my_network = Db.Network.get_record ~__context ~self:my_network_ref in
@@ -1404,9 +1518,9 @@ let create_or_get_pif_on_master __context rpc session_id (_pif_ref, pif) :
   in
   new_pif_ref
 
-let create_or_get_vlan_on_master __context rpc session_id (_vlan_ref, vlan) :
-    API.ref_VLAN =
-  (* Create a VLAN PIF record only if it is a management PIF *)
+let create_or_get_vlan_on_master ?vlan_network __context rpc session_id
+    (_vlan_ref, vlan) : API.ref_VLAN =
+  (* Create a VLAN PIF record only if it is a management or cluster PIF *)
   let my_host_ref = Db.PIF.get_host ~__context ~self:vlan.API.vLAN_tagged_PIF in
   let my_host = Db.Host.get_record ~__context ~self:my_host_ref in
   let new_host_ref =
@@ -1417,7 +1531,7 @@ let create_or_get_vlan_on_master __context rpc session_id (_vlan_ref, vlan) :
     Db.PIF.get_record ~__context ~self:vlan.API.vLAN_untagged_PIF
   in
   let remote_untagged_pif =
-    create_or_get_pif_on_master __context rpc session_id
+    create_or_get_pif_on_master ?vlan_network __context rpc session_id
       (vlan.API.vLAN_untagged_PIF, untagged_pif_record)
   in
   (* Get the remote tagged pif network *)
@@ -1553,7 +1667,7 @@ let protect_exn f x =
 
 (* Remark: the order in which we create the object in the distant database is not very important, as we have *)
 (* an unique way to identify each object and thus we know if we need to create them or if it is already done *)
-let update_non_vm_metadata ~__context ~rpc ~session_id =
+let update_non_vm_metadata ~__context ~rpc ~session_id ~cluster_vlan =
   (* Update hosts *)
   let my_hosts = Db.Host.get_all_records ~__context in
   let (_ : API.ref_host option list) =
@@ -1582,8 +1696,20 @@ let update_non_vm_metadata ~__context ~rpc ~session_id =
       (protect_exn (create_or_get_vdi_on_master __context rpc session_id))
       my_vdis
   in
-  (* Update networks *)
-  let my_networks = Db.Network.get_all_records ~__context in
+  (* Update networks. My cluster VLAN goes onto the pool's cluster network, so
+     its own network must not be recreated as an internal pool network. *)
+  let cluster_vlan_network =
+    Option.map
+      (fun (vlan, _) ->
+        let pif = Db.VLAN.get_untagged_PIF ~__context ~self:vlan in
+        Db.PIF.get_network ~__context ~self:pif
+      )
+      cluster_vlan
+  in
+  let my_networks =
+    Db.Network.get_all_records ~__context
+    |> List.filter (fun (rf, _) -> Some rf <> cluster_vlan_network)
+  in
   let (_ : API.ref_network option list) =
     List.map
       (protect_exn (create_or_get_network_on_master __context rpc session_id))
@@ -1599,6 +1725,24 @@ let update_non_vm_metadata ~__context ~rpc ~session_id =
       (protect_exn (create_or_get_pif_on_master __context rpc session_id))
       my_pifs
   in
+  (* Put my cluster VLAN on the pool's cluster network so that its IP survives
+     the join. It needs the physical PIFs above to exist on the master. *)
+  Option.iter
+    (fun (vlan, vlan_network) ->
+      match
+        protect_exn
+          (create_or_get_vlan_on_master ~vlan_network __context rpc session_id)
+          (vlan, Db.VLAN.get_record ~__context ~self:vlan)
+      with
+      | Some _ ->
+          ()
+      | None ->
+          warn
+            "%s: failed to copy my cluster VLAN into the pool, it will be \
+             missing after the join"
+            __FUNCTION__
+    )
+    cluster_vlan ;
   (* update Management VLAN *)
   let mgmt_pif =
     Xapi_host.get_management_interface ~__context
@@ -2019,17 +2163,15 @@ let join_common ~__context ~master_address ~master_username ~master_password
         ~host:(Helpers.get_localhost ~__context)
     in
     if Db.PIF.get_VLAN_master_of ~__context ~self:my_pif <> Ref.null then
-      let pif =
-        Client.Host.get_management_interface ~rpc ~session_id
-          ~host:remote_coordinator
-      in
-      let network = Client.PIF.get_network ~rpc ~session_id ~self:pif in
-      (Some (Client.Network.get_bridge ~rpc ~session_id ~self:network), my_pif)
+      ( Some (get_management_bridge ~rpc ~session_id ~host:remote_coordinator)
+      , my_pif
+      )
     else
       (None, my_pif)
   in
   finally
     (fun () ->
+      let cluster_vlan = find_my_cluster_vlan ~__context ~rpc ~session_id in
       (* Merge trusted certificates, includinng the legacy CA certficates. *)
       let expr =
         Printf.sprintf {|field "type"="ca" or field "type"="pinned"|}
@@ -2151,7 +2293,7 @@ let join_common ~__context ~master_address ~master_username ~master_password
           "Error whilst importing db objects to master. The pool-join \
            operation will continue, but some of the slave's VMs may not be \
            available on the master." (fun () ->
-          update_non_vm_metadata ~__context ~rpc ~session_id ;
+          update_non_vm_metadata ~__context ~rpc ~session_id ~cluster_vlan ;
           ignore
             (Importexport.remote_metadata_export_import ~__context ~rpc
                ~session_id ~remote_address:master_address ~restore:true `All
