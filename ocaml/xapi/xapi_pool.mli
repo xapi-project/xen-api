@@ -62,6 +62,15 @@ val create_or_get_network_on_master :
   -> 'b * API.network_t
   -> API.ref_network
 
+val find_cluster_vlans :
+  __context:Context.t -> tag:int64 -> bridges:string list -> API.ref_VLAN list
+
+val find_my_cluster_vlan :
+     __context:Context.t
+  -> rpc:(Rpc.call -> Rpc.response)
+  -> session_id:API.ref_session
+  -> (API.ref_VLAN * API.ref_network) option
+
 val create_or_get_pif_on_master :
      Context.t
   -> (Rpc.call -> Rpc.response)
