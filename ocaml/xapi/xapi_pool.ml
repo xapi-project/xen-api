@@ -77,6 +77,67 @@ let get_physical_bridges ~rpc ~session_id pif =
       Client.Network.get_bridge ~rpc ~session_id ~self:network
   )
 
+(** My non-management VLANs with [tag] on a physical PIF in [bridges] that has
+    a position, as the bond rebuilt after the join picks its NICs by position *)
+let find_cluster_vlans ~__context ~tag ~bridges =
+  let me = Helpers.get_localhost ~__context in
+  List.filter
+    (fun self ->
+      let untagged = Db.VLAN.get_untagged_PIF ~__context ~self in
+      let tagged = Db.VLAN.get_tagged_PIF ~__context ~self in
+      let tagged_rec = Db.PIF.get_record ~__context ~self:tagged in
+      Db.VLAN.get_tag ~__context ~self = tag
+      && Db.PIF.get_host ~__context ~self:untagged = me
+      && (not (Db.PIF.get_management ~__context ~self:untagged))
+      && tagged_rec.API.pIF_physical
+      && Xapi_pif_helpers.get_pif_position ~__context ~pif_rec:tagged_rec
+         <> None
+      && List.mem
+           (Db.Network.get_bridge ~__context ~self:tagged_rec.API.pIF_network)
+           bridges
+    )
+    (Db.VLAN.get_all ~__context)
+
+(* My VLAN that matches the pool's non-management cluster VLAN, with the pool's
+   cluster network *)
+let find_my_cluster_vlan ~__context ~rpc ~session_id =
+  let ( let* ) = Option.bind in
+  let* pool_pif =
+    (* The master's cluster PIF, not an arbitrary host's *)
+    let master = get_master ~rpc ~session_id in
+    let is_master ch =
+      Client.Cluster_host.get_host ~rpc ~session_id ~self:ch = master
+    in
+    match
+      List.find_opt is_master (Client.Cluster_host.get_all ~rpc ~session_id)
+    with
+    | Some ch ->
+        let pif = Client.Cluster_host.get_PIF ~rpc ~session_id ~self:ch in
+        if pif = Ref.null then
+          None
+        else
+          Some pif
+    | None ->
+        None
+  in
+  let tag = Client.PIF.get_VLAN ~rpc ~session_id ~self:pool_pif in
+  let pool_vlan =
+    Client.PIF.get_VLAN_master_of ~rpc ~session_id ~self:pool_pif
+  in
+  if
+    pool_vlan = Ref.null
+    || Client.PIF.get_management ~rpc ~session_id ~self:pool_pif
+  then
+    None
+  else
+    let tagged = Client.VLAN.get_tagged_PIF ~rpc ~session_id ~self:pool_vlan in
+    let bridges = get_physical_bridges ~rpc ~session_id tagged in
+    match find_cluster_vlans ~__context ~tag ~bridges with
+    | [vlan] ->
+        Some (vlan, Client.PIF.get_network ~rpc ~session_id ~self:pool_pif)
+    | _ ->
+        None
+
 (* Pre-join asserts *)
 let pre_join_checks ~__context ~rpc ~session_id ~force =
   (* I cannot join a Pool unless my management interface exists in the db, otherwise
