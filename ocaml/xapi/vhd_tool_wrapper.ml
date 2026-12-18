@@ -149,9 +149,36 @@ let parse_header_interval vhd_path =
   let pipe_reader = read_vhd_header vhd_path ~legacy:false in
   Vhd_qcow_parsing.parse_header_interval pipe_reader
 
+(* vhd-tool computes a delta from the VHD metadata of the VDI and its base, so
+   both must be attached through the vhd driver. Refuse only an image known to
+   be attached through another driver: any other error means the image could
+   not be inspected, which is not the user's to fix. *)
+let fail_delta ~dest_format ~vdi err =
+  let reason = Xapi_vdi_helpers.backing_file_error_to_string err in
+  error "%s: cannot compute differences on the %s VDI: %s" __FUNCTION__ vdi
+    reason ;
+  match err with
+  | Xapi_vdi_helpers.Driver_mismatch {actual= Some _; _} ->
+      raise
+        Api_errors.(
+          Server_error
+            ( value_not_supported
+            , [
+                "format"
+              ; dest_format
+              ; Printf.sprintf
+                  "Exporting differences to %s needs the VDI and its base to \
+                   be attached as VHD; the %s VDI is not"
+                  dest_format vdi
+              ]
+            )
+        )
+  | _ ->
+      Helpers.internal_error "Cannot compute differences on the %s VDI: %s" vdi
+        reason
+
 let send progress_cb ?relative_to (protocol : string) (dest_format : string)
     (s : Unix.file_descr) (path : string) (size : Int64.t) (prefix : string) =
-  let __FUN = __FUNCTION__ in
   let vhd_of_device =
     Xapi_vdi_helpers.backing_file_of_device_with_driver ~driver:"vhd"
   in
@@ -168,23 +195,16 @@ let send progress_cb ?relative_to (protocol : string) (dest_format : string)
         ("hybrid", path ^ ":" ^ vhd)
     | None, Error _, None ->
         ("raw", path)
-    | _, Error _, Some _ ->
-        let msg = "Cannot compute differences on non-VHD images" in
-        error "%s" msg ; failwith msg
+    | _, Error err, Some _ ->
+        fail_delta ~dest_format ~vdi:"source" err
   in
   let relative_to =
     let maybe_device path =
       match vhd_of_device path with
       | Ok vhd ->
           Some vhd
-      | Error e ->
-          let explanation = Xapi_vdi_helpers.backing_file_error_to_string e in
-          let msg =
-            Printf.sprintf
-              "%s: base VDI is not a vhd; cannot compute differences: %s" __FUN
-              explanation
-          in
-          error "%s" msg ; failwith msg
+      | Error err ->
+          fail_delta ~dest_format ~vdi:"base" err
     in
     Option.bind relative_to maybe_device
   in
