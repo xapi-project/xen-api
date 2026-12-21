@@ -354,8 +354,8 @@ let start_heartbeat_thread () =
           else
             while true do
               try
-                Helpers.call_emergency_mode_functions address
-                  (fun rpc session_id ->
+                Helpers.call_emergency_mode_functions ~use_stunnel_cache:true
+                  address (fun rpc session_id ->
                     while true do
                       try
                         send_one_heartbeat ~__context rpc session_id ;

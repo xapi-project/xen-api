@@ -615,12 +615,12 @@ let call_api_functions ~__context f =
   | None ->
       call_api_functions_internal ~__context f
 
-let call_emergency_mode_functions hostname f =
+let call_emergency_mode_functions ?(use_stunnel_cache = false) hostname f =
   let __FUN = __FUNCTION__ in
   let open Xmlrpc_client in
   let transport =
     SSL
-      ( SSL.make ~verify_cert:(Stunnel_client.pool ()) ()
+      ( SSL.make ~use_stunnel_cache ~verify_cert:(Stunnel_client.pool ()) ()
       , hostname
       , !Constants.https_port
       )
