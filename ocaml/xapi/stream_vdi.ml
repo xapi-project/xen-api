@@ -39,11 +39,6 @@ let checksum_extension_xxh = ".xxhash"
 
 let checksum_extension_sha = ".checksum"
 
-let checksum_supported_extension =
-  [checksum_extension_xxh; checksum_extension_sha]
-
-(* Supported checksum formats *)
-
 type vdi = string (* directory prefix in tar file *) * API.ref_VDI * Int64.t
 
 (* size to send/recieve *)
@@ -483,40 +478,41 @@ let send_all refresh_session ofd ~__context rpc session_id
 exception Invalid_checksum of string
 
 (* Rio GA and later only *)
-let verify_inline_checksum ifd checksum_table hdr =
-  let file_name = hdr.Tar.Header.file_name in
-  let length = hdr.Tar.Header.file_size in
-  if
-    not
-      (List.exists
-         (Filename.check_suffix file_name)
-         checksum_supported_extension
-      )
-  then (
+let verify_inline_checksum ifd file_name buffer =
+  let hdr = Tar_unix.get_next_header ifd in
+  let checksum_file_name = hdr.Tar.Header.file_name in
+  if Filename.remove_extension checksum_file_name <> file_name then (
     let msg =
-      Printf.sprintf
-        "Expected to find a supported inline checksum file, instead found a \
-         file called: %s"
-        file_name
+      Printf.sprintf "Expected an inline checksum for %s, instead found %s"
+        file_name checksum_file_name
     in
     error "%s" msg ; raise (Failure msg)
   ) ;
+  let computed =
+    match Filename.extension checksum_file_name with
+    | ext when ext = checksum_extension_xxh ->
+        Printf.sprintf "%016LX" (XXHash.XXH64.hash buffer)
+    | ext when ext = checksum_extension_sha ->
+        Sha1.to_hex (Sha1.string buffer)
+    | _ ->
+        let msg =
+          Printf.sprintf "Found unsupported checksum file: %s"
+            checksum_file_name
+        in
+        error "%s" msg ; raise (Failure msg)
+  in
   try
-    let length' = Int64.to_int length in
-    let csum = Bytes.make length' ' ' in
-    Unixext.really_read ifd csum 0 length' ;
-    let csum = Bytes.unsafe_to_string csum in
+    let csum =
+      Unixext.really_read_string ifd (Int64.to_int hdr.Tar.Header.file_size)
+    in
     Tar_helpers.skip ifd (Tar.Header.compute_zero_padding_length hdr) ;
-    (* Look up the relevant file_name in the checksum_table *)
-    let original_file_name = Filename.remove_extension file_name in
-    let csum' = List.assoc original_file_name !checksum_table in
-    if csum <> csum' then (
-      error "File %s checksum mismatch (%s <> %s)" original_file_name csum csum' ;
+    if csum <> computed then (
+      error "File %s checksum mismatch (%s <> %s)" file_name csum computed ;
       raise
         (Invalid_checksum
            (Printf.sprintf
               "Block %s checksum failed: original = %s; recomputed = %s"
-              original_file_name csum csum'
+              file_name csum computed
            )
         )
     )
@@ -524,12 +520,17 @@ let verify_inline_checksum ifd checksum_table hdr =
     error "Error validating checksums on import: %s" (ExnHelper.string_of_exn e) ;
     raise e
 
-(** Receive a set of VDIs split into chunks in a tar format in a defined order *)
+(** Return the computed checksums only for archives without inline checksums. *)
 let recv_all_vdi refresh_session ifd (__context : Context.t) rpc session_id
     ~has_inline_checksums ~force prefix_vdis =
   TaskHelper.set_cancellable ~__context ;
   let progress = new_progress_record __context prefix_vdis in
-  let checksum_table = ref [] in
+  let checksum_table =
+    if has_inline_checksums then
+      None
+    else
+      Some (ref [])
+  in
   let firstchunklength = ref (-1) in
   let zerochunkstring = ref Bytes.empty in
   let recv_one ifd (__context : Context.t) (prefix, vdi_ref, size) =
@@ -602,30 +603,17 @@ let recv_all_vdi refresh_session ifd (__context : Context.t) rpc session_id
             in
             Unixext.really_read ifd buffer 0 (Int64.to_int length) ;
             Unix.write ofd buffer 0 (Int64.to_int length) |> ignore ;
-            let buffer_string = Bytes.unsafe_to_string buffer in
-            let csum_hdr = Tar_unix.get_next_header ifd in
-            (* Header of the checksum file *)
-            let csum_file_name = csum_hdr.Tar.Header.file_name in
-            let csum =
-              (* Infer checksum algorithm from the file extension *)
-              match Filename.extension csum_file_name with
-              | m when m = checksum_extension_xxh ->
-                  Printf.sprintf "%016LX" (XXHash.XXH64.hash buffer_string)
-              | m when m = checksum_extension_sha ->
-                  Sha1.to_hex (Sha1.string buffer_string)
-              | _ ->
-                  let msg =
-                    Printf.sprintf "Found unsupported checksum file: %s"
-                      csum_file_name
-                  in
-                  error "%s" msg ; raise (Failure msg)
-            in
-            checksum_table := (file_name, csum) :: !checksum_table ;
             Tar_helpers.skip ifd (Tar.Header.compute_zero_padding_length hdr) ;
             made_progress __context progress (Int64.add skipped_size length) ;
-            ( if has_inline_checksums then
-                try verify_inline_checksum ifd checksum_table csum_hdr
-                with Invalid_checksum _ as e -> if not force then raise e
+            let buffer_string = Bytes.unsafe_to_string buffer in
+            ( match checksum_table with
+            | None -> (
+              try verify_inline_checksum ifd file_name buffer_string
+              with Invalid_checksum _ as e -> if not force then raise e
+            )
+            | Some table ->
+                let csum = Sha1.to_hex (Sha1.string buffer_string) in
+                table := (file_name, csum) :: !table
             ) ;
             stream_from suffix (Int64.add skipped_size (Int64.add offset length))
           )
@@ -638,7 +626,7 @@ let recv_all_vdi refresh_session ifd (__context : Context.t) rpc session_id
       raise
         (Api_errors.Server_error (Api_errors.vdi_io_error, ["Device I/O error"]))
   ) ;
-  !checksum_table
+  Option.map ( ! ) checksum_table
 
 let recv_all refresh_session ifd (__context : Context.t) rpc session_id vsn
     force =
