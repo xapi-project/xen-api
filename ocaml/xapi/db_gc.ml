@@ -275,8 +275,7 @@ let tickle_heartbeat ~__context host stuff =
             Hashtbl.replace host_skew_table host skew
           with _ -> ()
       )
-  ) ;
-  []
+  )
 
 let single_pass () =
   Server_helpers.exec_with_new_task "DB GC" (fun __context ->

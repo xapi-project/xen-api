@@ -1512,7 +1512,8 @@ let forget_data_source_archives ~__context ~host:_ ~data_source =
   Rrdd.forget_host_ds data_source
 
 let tickle_heartbeat ~__context ~host ~stuff =
-  Db_gc.tickle_heartbeat ~__context host stuff
+  Db_gc.tickle_heartbeat ~__context host stuff ;
+  []
 
 let create_new_blob ~__context ~host ~name ~mime_type ~public =
   let blob = Xapi_blob.create ~__context ~mime_type ~public in

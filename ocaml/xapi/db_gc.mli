@@ -25,10 +25,10 @@ val use_host_heartbeat_for_liveness_m : Mutex.t
 (** {2 On the master} *)
 
 val tickle_heartbeat :
-  __context:Context.t -> API.ref_host -> (string * string) list -> 'a list
+  __context:Context.t -> API.ref_host -> (string * string) list -> unit
 (** [tickle_heartbeat ~__context host stuff] records a heartbeat received
     from [host], or marks it as dead if [stuff] says it is shutting down.
-    Implements [Host.tickle_heartbeat], whose result is always empty. *)
+    Implements [Host.tickle_heartbeat]. *)
 
 val expire_host_heartbeat : __context:Context.t -> API.ref_host -> unit
 (** [expire_host_heartbeat ~__context host] acts as if [host] stopped sending

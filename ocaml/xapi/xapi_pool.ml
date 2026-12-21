@@ -2826,9 +2826,7 @@ let hello ~__context ~host_uuid ~host_address =
       ) ;
       (* Update the heartbeat timestamp for this host so we don't mark it as
          	   offline in the next db_gc *)
-      let (_ : (string * string) list) =
-        Db_gc.tickle_heartbeat ~__context host_ref []
-      in
+      Db_gc.tickle_heartbeat ~__context host_ref [] ;
       `ok
     with e ->
       debug "Caught exception: %s" (ExnHelper.string_of_exn e) ;
