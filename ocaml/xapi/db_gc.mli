@@ -15,12 +15,14 @@
 (** Periodic database garbage collection, host liveness from the heartbeats
     of pool members, and detection of rolling pool upgrades *)
 
-val use_host_heartbeat_for_liveness : bool ref
-(** Whether the master uses the heartbeats of pool members to decide whether
-    they are live. False while HA is enabled, which has its own mechanism.
-    Protected by [use_host_heartbeat_for_liveness_m]. *)
+val enable_heartbeat_liveness : unit -> unit
+(** Makes the master use the heartbeats of pool members to decide whether
+    they are live, which is the default. *)
 
-val use_host_heartbeat_for_liveness_m : Mutex.t
+val disable_heartbeat_liveness : unit -> unit
+(** Makes the master stop using the heartbeats of pool members to decide
+    whether they are live, while HA, which has its own mechanism, is enabled.
+    Waits for a liveness check in progress to finish. *)
 
 (** {2 On the master} *)
 
