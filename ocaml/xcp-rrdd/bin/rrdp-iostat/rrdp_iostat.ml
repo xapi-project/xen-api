@@ -159,15 +159,22 @@ module Iostat = struct
     dev_values_map
 
   let get_unsafe (devs : string list) : (string * t) list =
-    let dev_values_map = run_iostat devs in
-    (* Now read the values out of dev_values_map for devices for which we have data *)
-    List.filter_map
-      (fun dev ->
-        Option.map
-          (fun values -> (dev, values))
-          (Hashtbl.find_opt dev_values_map dev)
-      )
-      devs
+    match devs with
+    | [] ->
+        (* It only makes sense to invoke iostat when there are tapdisks to
+           collect statistics about, especially given that a run lasts at
+           least one second. *)
+        []
+    | _ :: _ ->
+        let dev_values_map = run_iostat devs in
+        (* Now read the values out of dev_values_map for devices for which we have data *)
+        List.filter_map
+          (fun dev ->
+            Option.map
+              (fun values -> (dev, values))
+              (Hashtbl.find_opt dev_values_map dev)
+          )
+          devs
 end
 
 module Stat = struct
