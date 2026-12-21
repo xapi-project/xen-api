@@ -366,7 +366,22 @@ let exec_tap_ctl_list () : ((string * string) * int) list =
       (fun (_, (minor, sr_and_vdi)) -> (sr_and_vdi, minor))
       pid_and_minor_to_sr_and_vdi
   in
-  (let reason_for_updating_vdi_to_vm_map =
+  (let disappeared_pids =
+     Listext.List.set_difference !previous_map pid_and_minor_to_sr_and_vdi
+   in
+   List.iter
+     (fun (pid, (_, (_, vdi))) ->
+       try
+         D.info
+           "tapdisk process %d has disappeared; removing entries for %s in \
+            VDI-to-VM map"
+           pid vdi ;
+         remove_vdi_from_map vdi
+       with Not_found -> D.debug "no knowledge about pid %d; ignoring" pid
+     )
+     disappeared_pids ;
+
+   let reason_for_updating_vdi_to_vm_map =
      let pid_vdis_to_string pids =
        pids
        |> List.map (fun (pid, (_, (_, vdi))) -> Printf.sprintf "%d (%s)" pid vdi)
@@ -379,11 +394,7 @@ let exec_tap_ctl_list () : ((string * string) * int) list =
      in
      let newly_discovered =
        List.filter
-         (fun (_, (_, (_, new_vdi))) ->
-           List.for_all
-             (fun (_, (_, (_, prev_vdi))) -> new_vdi <> prev_vdi)
-             !previous_map
-         )
+         (fun (pid, _) -> not (List.mem_assoc pid !previous_map))
          unmapped_vdi_pids
      in
 
@@ -407,22 +418,6 @@ let exec_tap_ctl_list () : ((string * string) * int) list =
      else
        None
    in
-
-   let disappeared_pids =
-     Listext.List.set_difference !previous_map pid_and_minor_to_sr_and_vdi
-   in
-   List.iter
-     (fun (pid, (_, (_, vdi))) ->
-       try
-         D.info
-           "tapdisk process %d has disappeared; removing entries for %s in \
-            VDI-to-VM map"
-           pid vdi ;
-         remove_vdi_from_map vdi
-       with Not_found -> D.debug "no knowledge about pid %d; ignoring" pid
-     )
-     disappeared_pids ;
-
    match reason_for_updating_vdi_to_vm_map with
    | None ->
        ()
