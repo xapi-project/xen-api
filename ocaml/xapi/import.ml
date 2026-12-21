@@ -2558,9 +2558,16 @@ let stream_import __context rpc session_id s content_length refresh_session
              						   point, we disable cancellation for this task. *)
           TaskHelper.exn_if_cancelling ~__context ;
           TaskHelper.set_not_cancellable ~__context ;
-          (* Pre-miami GA exports have a checksum table at the end of the export. Check the calculated checksums *)
-          (* against the table here. Nb. Rio GA-Miami B2 exports get their checksums checked twice! *)
-          ( if header.version.export_vsn < 2 then
+          ( match checksum_table with
+          | None when header.version.export_vsn = 1 ->
+              (* Version 1 also has a trailing table. Drain it without checking
+                 the same chunks twice or loading the XML into memory. *)
+              Tar_unix.Archive.with_next_file s (fun s hdr ->
+                  Tar_helpers.skip s (Int64.to_int hdr.Tar.Header.file_size)
+              )
+          | None ->
+              ()
+          | Some checksum_table ->
               let xml =
                 Tar_unix.Archive.with_next_file s (fun s hdr -> read_xml hdr s)
               in
