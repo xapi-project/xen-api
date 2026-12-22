@@ -101,17 +101,25 @@ let start (xmlrpc_path, http_fwd_path) process =
       let len, _, received_fd =
         Xapi_stdext_unix.Unixext.recv_fd this_connection buf 0 msg_size []
       in
-      finally
-        (fun _ ->
-          let req =
-            Bytes.sub_string buf 0 len
-            |> Jsonrpc.of_string
-            |> Http.Request.t_of_rpc
-          in
-          req.Http.Request.close <- true ;
-          ignore (Http_svr.handle_one server received_fd () req : bool)
-        )
-        (fun _ -> Unix.close received_fd)
+      let finished =
+        finally
+          (fun _ ->
+            let req =
+              Bytes.sub_string buf 0 len
+              |> Jsonrpc.of_string
+              |> Http.Request.t_of_rpc
+            in
+            if Option.is_none req.Http.Request.keep_alive_timeout then
+              req.Http.Request.close <- true ;
+            Http_svr.handle_one server received_fd () req
+          )
+          (fun _ -> Unix.close received_fd)
+      in
+      (* Tell xapi that the client got a complete response, so that it can keep
+         the connection open. Without this confirmation, xapi closes it. This
+         must come after closing [received_fd]: xapi uses the connection again
+         as soon as it gets the confirmation. *)
+      if not finished then Http_svr.headers this_connection (Http.http_200_ok ())
   ) ;
   ()
 
