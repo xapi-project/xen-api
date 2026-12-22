@@ -106,12 +106,7 @@ let hand_over_connection req s path =
           req.Http.Request.close <- true ;
           None
         ) else
-          let response = Http_client.response_of_fd control_fd in
-          match response with
-          | Some res ->
-              res.Http.Response.task
-          | None ->
-              None
+          Http_client.response_of_fd control_fd
       )
       (fun () -> Unix.close control_fd)
   with e ->
