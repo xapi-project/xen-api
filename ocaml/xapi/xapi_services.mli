@@ -16,8 +16,11 @@
     forwarding of client connections to other daemons *)
 
 val hand_over_connection :
-  Http.Request.t -> Unix.file_descr -> string -> string option
-(** Transmits [req] and [s] to the service listening on [path] *)
+  Http.Request.t -> Unix.file_descr -> string -> Http.Response.t option
+(** [hand_over_connection req s path] transmits [req] and the client
+    connection [s] to the service listening on the Unix socket [path], which
+    writes its response to the client directly to [s]. Waits until the service
+    is done with [s], and returns its response to xapi, if any. *)
 
 (** {2 Handlers of the requests under /services} *)
 
