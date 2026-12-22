@@ -669,15 +669,16 @@ module Configuration = struct
   let start_watcher_thread ~__context =
     Thread.create
       (fun () ->
-        let loop token =
-          Helpers.call_api_functions ~__context (fun rpc session_id ->
-              watch_other_configs ~__context ~rpc ~session_id 30.0 token
-          )
-        in
         while true do
           try
-            let rec inner token = inner (loop token) in
-            inner ("", Helpers.rolling_upgrade_in_progress ~__context)
+            (* Use the same session for all the iterations, until one fails *)
+            Helpers.call_api_functions ~__context (fun rpc session_id ->
+                let loop =
+                  watch_other_configs ~__context ~rpc ~session_id 30.0
+                in
+                let rec inner token = inner (loop token) in
+                inner ("", Helpers.rolling_upgrade_in_progress ~__context)
+            )
           with e ->
             error "Caught exception in Configuration.start_watcher_thread: %s"
               (Printexc.to_string e) ;
