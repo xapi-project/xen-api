@@ -148,9 +148,15 @@ module Configuration : sig
       BEFORE the other_config watcher [start_watcher_thread] is started *)
 
   val watch_other_configs :
-    __context:Context.t -> float -> string * bool -> string * bool
-  (** [watch_other_configs ~__context timeout] returns a function that performs
-      one iteration of watching Host.other_config. If an update occurs this
+       __context:Context.t
+    -> rpc:(Rpc.call -> Rpc.response)
+    -> session_id:API.ref_session
+    -> float
+    -> string * bool
+    -> string * bool
+  (** [watch_other_configs ~__context ~rpc ~session_id timeout] returns a
+      function that performs one iteration of watching Host.other_config, with
+      API calls using [rpc] and [session_id]. If an update occurs this
       will check whether the iscsi_iqn field in other-config is correctly
       reflected in the field Host.iscsi_iqn, and if not it will call
       Host.set_iscsi_iqn with the value specified in other-config. This is
