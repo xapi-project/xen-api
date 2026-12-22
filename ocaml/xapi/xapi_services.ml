@@ -87,7 +87,6 @@ let fix_cookie = function
       in
       List.map split_pair cookies
 
-(* Transmits [req] and [s] to the service listening on [path] *)
 let hand_over_connection req s path =
   try
     debug "hand_over_connection %s %s to %s"
