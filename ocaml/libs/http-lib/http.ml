@@ -534,6 +534,7 @@ module Request = struct
     ; host: string option
     ; user_agent: string option
     ; mutable close: bool
+    ; keep_alive_timeout: int option
     ; additional_headers: (string * string) list
     ; body: string option
   }
@@ -557,6 +558,7 @@ module Request = struct
     ; host= None
     ; user_agent= None
     ; close= true
+    ; keep_alive_timeout= None
     ; additional_headers= []
     ; body= None
     }
