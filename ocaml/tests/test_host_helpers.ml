@@ -179,12 +179,81 @@ let test_rpu_suppression () =
        !calls
     )
 
+let host_with_settings ~iscsi_iqn ~multipathing =
+  let __context, _ = Test_event_common.event_setup_common () in
+  let host = Test_common.make_host ~__context () in
+  Db.Host.set_iscsi_iqn ~__context ~self:host ~value:iscsi_iqn ;
+  Db.Host.set_multipathing ~__context ~self:host ~value:multipathing ;
+  (__context, host)
+
+(* The setters called when [other_config] is written, for a host whose fields
+   are iscsi_iqn = "iqn" and multipathing = false *)
+let test_apply_other_config other_config expected () =
+  let __context, host =
+    host_with_settings ~iscsi_iqn:"iqn" ~multipathing:false
+  in
+  let calls = ref [] in
+  let record call = calls := (host, call) :: !calls in
+  Xapi_host_helpers.Configuration.apply_other_config ~__context ~self:host
+    ~set_iscsi_iqn:(fun iqn -> record (`set_iscsi_iqn iqn))
+    ~set_multipathing:(fun value -> record (`set_multipathing value))
+    other_config ;
+  compare_calls "apply_other_config"
+    (List.map (fun call -> (host, call)) expected)
+    !calls
+
+let apply_both ~set_iscsi_iqn =
+  let __context, host =
+    host_with_settings ~iscsi_iqn:"iqn" ~multipathing:false
+  in
+  let applied = ref false in
+  Xapi_host_helpers.Configuration.apply_other_config ~__context ~self:host
+    ~set_iscsi_iqn
+    ~set_multipathing:(fun value -> applied := value)
+    [("iscsi_iqn", "new"); ("multipathing", "true")] ;
+  !applied
+
+(* An offline host applies its settings later: this is not an error *)
+let test_offline () =
+  let offline _ = raise Api_errors.(Server_error (host_offline, [])) in
+  Alcotest.(check bool)
+    "the other setting is applied" true
+    (apply_both ~set_iscsi_iqn:offline)
+
+(* The client must know that the host refused the change *)
+let test_refused () =
+  let error = Api_errors.(Server_error (internal_error, ["refused"])) in
+  Alcotest.check_raises "the error is raised" error (fun () ->
+      let (_ : bool) = apply_both ~set_iscsi_iqn:(fun _ -> raise error) in
+      ()
+  )
+
 let test =
-  [
-    ("test_host1", `Quick, test_host1)
-  ; ("test_host2", `Quick, test_host2)
-  ; ("test_different_keys", `Quick, test_different_keys)
-  ; ("test_host_set_iscsi_iqn", `Quick, test_host_set_iscsi_iqn)
-  ; ("test_host_set_multipathing", `Quick, test_host_set_multipathing)
-  ; ("test_rpu_suppression", `Quick, test_rpu_suppression)
-  ]
+  List.map
+    (fun (name, other_config, expected) ->
+      (name, `Quick, test_apply_other_config other_config expected)
+    )
+    [
+      ("no change", [("iscsi_iqn", "iqn"); ("multipathing", "false")], [])
+    ; ("keys missing", [("other", "value")], [])
+    ; ("iscsi_iqn", [("iscsi_iqn", "new")], [`set_iscsi_iqn "new"])
+    ; ("empty iscsi_iqn", [("iscsi_iqn", "")], [])
+    ; ("multipathing", [("multipathing", "true")], [`set_multipathing true])
+    ; ("invalid multipathing", [("multipathing", "yes")], [])
+    ; ( "both"
+      , [("iscsi_iqn", "new"); ("multipathing", "true")]
+      , [`set_iscsi_iqn "new"; `set_multipathing true]
+      )
+    ]
+  @ [
+      ("host offline", `Quick, test_offline)
+    ; ("change refused", `Quick, test_refused)
+    ]
+  @ [
+      ("test_host1", `Quick, test_host1)
+    ; ("test_host2", `Quick, test_host2)
+    ; ("test_different_keys", `Quick, test_different_keys)
+    ; ("test_host_set_iscsi_iqn", `Quick, test_host_set_iscsi_iqn)
+    ; ("test_host_set_multipathing", `Quick, test_host_set_multipathing)
+    ; ("test_rpu_suppression", `Quick, test_rpu_suppression)
+    ]

@@ -141,11 +141,26 @@ module Configuration : sig
       (usually /var/run/nonpersistent/multipath_enabled) if [enabled] is true,
       otherwise it will remove the file. *)
 
+  val apply_other_config :
+       __context:Context.t
+    -> self:API.ref_host
+    -> set_iscsi_iqn:(string -> unit)
+    -> set_multipathing:(bool -> unit)
+    -> (string * string) list
+    -> unit
+  (** [apply_other_config ~__context ~self ~set_iscsi_iqn ~set_multipathing
+      entries] looks for the keys iscsi_iqn and multipathing in [entries],
+      which are entries of other_config, and calls the given setters for the
+      values that differ from the fields of the host with the same names.
+      HOST_OFFLINE errors are ignored: the host applies its other_config when
+      it starts, see [sync_config_files]. *)
+
   val sync_config_files : __context:Context.t -> unit
   (** [sync_config_files ~__context] ensures that the iscsi iqn and
       multipathing configuration files reflect the values of the corresponding
-      fields in xapi's database. It should be called at startup on every host
-      BEFORE the other_config watcher [start_watcher_thread] is started *)
+      fields in xapi's database, after updating these fields from other_config.
+      It should be called at startup on every host BEFORE the other_config
+      watcher [start_watcher_thread] is started *)
 
   val watch_other_configs :
     __context:Context.t -> float -> string * bool -> string * bool

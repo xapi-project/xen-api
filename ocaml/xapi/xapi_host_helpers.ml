@@ -587,11 +587,59 @@ module Configuration = struct
     else
       Unixext.unlink_safe flag
 
+  (* Before they had their own fields, these two settings were keys of
+     other_config, which clients may still write. The setters of the fields keep
+     both values the same, so if they differ, other_config is the newer one. A
+     missing or invalid value in other_config is ignored. *)
+  let changes_from_other_config ~__context ~self entries =
+    let changed value current =
+      if value = current then
+        None
+      else
+        Some value
+    in
+    let iscsi_iqn =
+      match List.assoc_opt "iscsi_iqn" entries with
+      | None | Some "" ->
+          None
+      | Some iqn ->
+          changed iqn (Db.Host.get_iscsi_iqn ~__context ~self)
+    in
+    let multipathing =
+      let ( let* ) = Option.bind in
+      let* value = List.assoc_opt "multipathing" entries in
+      let* value = Stdlib.bool_of_string_opt value in
+      changed value (Db.Host.get_multipathing ~__context ~self)
+    in
+    (iscsi_iqn, multipathing)
+
+  let apply_other_config ~__context ~self ~set_iscsi_iqn ~set_multipathing
+      entries =
+    let iscsi_iqn, multipathing =
+      changes_from_other_config ~__context ~self entries
+    in
+    let unless_offline set value =
+      try set value
+      with
+      | Api_errors.(Server_error (code, _))
+      when code = Api_errors.host_offline
+      ->
+        info "Host %s is offline: it will apply its other_config when it starts"
+          (Ref.string_of self)
+    in
+    Option.iter (unless_offline set_iscsi_iqn) iscsi_iqn ;
+    Option.iter (unless_offline set_multipathing) multipathing
+
   let sync_config_files ~__context =
-    (* If the host fields are not in sync with the values in other_config,
-       the other_config watcher thread will make sure that these functions will
-       be called again with the up to date values. *)
     let self = Helpers.get_localhost ~__context in
+    (* other_config may have been changed while this host was not running, in
+       particular when it joined the pool *)
+    apply_other_config ~__context ~self
+      ~set_iscsi_iqn:(fun value -> Db.Host.set_iscsi_iqn ~__context ~self ~value)
+      ~set_multipathing:(fun value ->
+        Db.Host.set_multipathing ~__context ~self ~value
+      )
+      (Db.Host.get_other_config ~__context ~self) ;
     (* when HA is enabled we expect this to fail because there will be an active session on XAPI
      * startup, and similarly during a toolstack restart. *)
     log_and_ignore_exn (fun () ->
