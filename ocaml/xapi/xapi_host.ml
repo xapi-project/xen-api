@@ -2902,19 +2902,22 @@ let set_iscsi_iqn ~__context ~host ~value =
   if value = "" then
     raise Api_errors.(Server_error (invalid_value, ["value"; value])) ;
   D.debug "%s: iqn=%S" __FUNCTION__ value ;
+  (* Change the host first: if this fails, for example because an iSCSI session
+     is active, the database must keep describing the host *)
+  Xapi_host_helpers.Configuration.set_initiator_name value ;
   Db.Host.set_iscsi_iqn ~__context ~self:host ~value ;
   (* Keep the legacy other_config:iscsi_iqn the same as the field *)
   Db.Host.remove_from_other_config ~__context ~self:host ~key:"iscsi_iqn" ;
-  Db.Host.add_to_other_config ~__context ~self:host ~key:"iscsi_iqn" ~value ;
-  Xapi_host_helpers.Configuration.set_initiator_name value
+  Db.Host.add_to_other_config ~__context ~self:host ~key:"iscsi_iqn" ~value
 
 let set_multipathing ~__context ~host ~value =
+  (* Change the host first, as in set_iscsi_iqn *)
+  Xapi_host_helpers.Configuration.set_multipathing value ;
   Db.Host.set_multipathing ~__context ~self:host ~value ;
   (* Keep the legacy other_config:multipathing the same as the field *)
   Db.Host.remove_from_other_config ~__context ~self:host ~key:"multipathing" ;
   Db.Host.add_to_other_config ~__context ~self:host ~key:"multipathing"
-    ~value:(string_of_bool value) ;
-  Xapi_host_helpers.Configuration.set_multipathing value
+    ~value:(string_of_bool value)
 
 let set_other_config ~__context ~self ~value =
   Db.Host.set_other_config ~__context ~self ~value

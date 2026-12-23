@@ -75,6 +75,31 @@ let test_refused () =
       ()
   )
 
+(* The key removed by xe before a refused change gets its previous value back *)
+let test_restore () =
+  let __context, host =
+    host_with_settings ~iscsi_iqn:"iqn" ~multipathing:true
+  in
+  let restore ~previous ~key =
+    Db.Host.set_other_config ~__context ~self:host ~value:previous ;
+    Xapi_host_helpers.Configuration.restore_other_config ~__context ~self:host
+      ~key ;
+    Db.Host.get_other_config ~__context ~self:host
+  in
+  let check name expected actual =
+    Alcotest.(check (list (pair string string))) name expected actual
+  in
+  check "missing iscsi_iqn"
+    [("iscsi_iqn", "iqn")]
+    (restore ~previous:[] ~key:"iscsi_iqn") ;
+  check "missing multipathing"
+    [("multipathing", "true")]
+    (restore ~previous:[] ~key:"multipathing") ;
+  check "key present"
+    [("iscsi_iqn", "other")]
+    (restore ~previous:[("iscsi_iqn", "other")] ~key:"iscsi_iqn") ;
+  check "unrelated key" [] (restore ~previous:[] ~key:"folder")
+
 let test =
   List.map
     (fun (name, other_config, expected) ->
@@ -95,4 +120,5 @@ let test =
   @ [
       ("host offline", `Quick, test_offline)
     ; ("change refused", `Quick, test_refused)
+    ; ("restore", `Quick, test_restore)
     ]

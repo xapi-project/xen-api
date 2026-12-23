@@ -155,6 +155,12 @@ module Configuration : sig
       HOST_OFFLINE errors are ignored: the host applies its other_config when
       it starts, see [sync_config_files]. *)
 
+  val restore_other_config :
+    __context:Context.t -> self:API.ref_host -> key:string -> unit
+  (** [restore_other_config ~__context ~self ~key] adds [key], if it is one of
+      the two keys above and is missing, to other_config, with the value of the
+      field of the same name. *)
+
   val sync_config_files : __context:Context.t -> unit
   (** [sync_config_files ~__context] ensures that the iscsi iqn and
       multipathing configuration files reflect the values of the corresponding

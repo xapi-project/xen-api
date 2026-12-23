@@ -4023,7 +4023,8 @@ functor
 
       (* Two settings can still be changed through other_config. Only the
          entries being written are considered: this waits for the host, which
-         other writes must not do. *)
+         other writes must not do. This comes before writing to the database,
+         so that nothing is written if the host refuses the change. *)
       let apply_other_config ~__context ~self entries =
         Xapi_host_helpers.Configuration.apply_other_config ~__context ~self
           ~set_iscsi_iqn:(fun value ->
@@ -4049,7 +4050,16 @@ functor
           not (List.mem_assoc key (Db.Host.get_other_config ~__context ~self))
         in
         let was_missing = is_missing () in
-        if was_missing then apply_other_config ~__context ~self [(key, value)] ;
+        if was_missing then (
+          try apply_other_config ~__context ~self [(key, value)]
+          with e ->
+            (* xe removes the previous value before adding the new one, and SM
+               needs iscsi_iqn *)
+            Backtrace.is_important e ;
+            Xapi_host_helpers.Configuration.restore_other_config ~__context
+              ~self ~key ;
+            raise e
+        ) ;
         (* The setters of the two settings also set them in other_config. If the
            key was already there, this fails, as for any other map. *)
         if is_missing () || not was_missing then

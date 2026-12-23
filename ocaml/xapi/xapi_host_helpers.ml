@@ -630,14 +630,40 @@ module Configuration = struct
     Option.iter (unless_offline set_iscsi_iqn) iscsi_iqn ;
     Option.iter (unless_offline set_multipathing) multipathing
 
+  let restore_other_config ~__context ~self ~key =
+    let value =
+      match key with
+      | "iscsi_iqn" ->
+          Some (Db.Host.get_iscsi_iqn ~__context ~self)
+      | "multipathing" ->
+          Some (string_of_bool (Db.Host.get_multipathing ~__context ~self))
+      | _ ->
+          None
+    in
+    let other_config = Db.Host.get_other_config ~__context ~self in
+    match value with
+    | Some value when value <> "" && not (List.mem_assoc key other_config) ->
+        Db.Host.add_to_other_config ~__context ~self ~key ~value
+    | _ ->
+        ()
+
   let sync_config_files ~__context =
     let self = Helpers.get_localhost ~__context in
     (* other_config may have been changed while this host was not running, in
-       particular when it joined the pool *)
+       particular when it joined the pool. As in the setters of these fields,
+       change the host before the database. *)
     apply_other_config ~__context ~self
-      ~set_iscsi_iqn:(fun value -> Db.Host.set_iscsi_iqn ~__context ~self ~value)
+      ~set_iscsi_iqn:(fun value ->
+        log_and_ignore_exn (fun () ->
+            set_initiator_name value ;
+            Db.Host.set_iscsi_iqn ~__context ~self ~value
+        )
+      )
       ~set_multipathing:(fun value ->
-        Db.Host.set_multipathing ~__context ~self ~value
+        log_and_ignore_exn (fun () ->
+            set_multipathing value ;
+            Db.Host.set_multipathing ~__context ~self ~value
+        )
       )
       (Db.Host.get_other_config ~__context ~self) ;
     (* when HA is enabled we expect this to fail because there will be an active session on XAPI
