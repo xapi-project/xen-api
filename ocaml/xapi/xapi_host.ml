@@ -2928,6 +2928,15 @@ let set_multipathing ~__context ~host ~value =
     ~value:(string_of_bool value) ;
   Xapi_host_helpers.Configuration.set_multipathing value
 
+let set_other_config ~__context ~self ~value =
+  Db.Host.set_other_config ~__context ~self ~value
+
+let add_to_other_config ~__context ~self ~key ~value =
+  Db.Host.add_to_other_config ~__context ~self ~key ~value
+
+let remove_from_other_config ~__context ~self ~key =
+  Db.Host.remove_from_other_config ~__context ~self ~key
+
 let notify_accept_new_pool_secret ~__context ~host:_ ~old_ps ~new_ps =
   Xapi_psr.notify_new ~__context ~old_ps ~new_ps
 

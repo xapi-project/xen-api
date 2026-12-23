@@ -527,6 +527,18 @@ val set_iscsi_iqn :
 val set_multipathing :
   __context:Context.t -> host:API.ref_host -> value:bool -> unit
 
+val set_other_config :
+     __context:Context.t
+  -> self:API.ref_host
+  -> value:(string * string) list
+  -> unit
+
+val add_to_other_config :
+  __context:Context.t -> self:API.ref_host -> key:string -> value:string -> unit
+
+val remove_from_other_config :
+  __context:Context.t -> self:API.ref_host -> key:string -> unit
+
 val notify_accept_new_pool_secret :
      __context:Context.t
   -> host:API.ref_host

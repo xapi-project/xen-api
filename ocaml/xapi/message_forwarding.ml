@@ -4021,6 +4021,22 @@ functor
         let remote_fn = Client.Host.set_multipathing ~host ~value in
         do_op_on ~local_fn ~__context ~host ~remote_fn
 
+      let set_other_config ~__context ~self ~value =
+        info "Host.set_other_config: host='%s'" (host_uuid ~__context self) ;
+        Local.Host.set_other_config ~__context ~self ~value
+
+      let add_to_other_config ~__context ~self ~key ~value =
+        info "Host.add_to_other_config: host='%s' key='%s'"
+          (host_uuid ~__context self)
+          key ;
+        Local.Host.add_to_other_config ~__context ~self ~key ~value
+
+      let remove_from_other_config ~__context ~self ~key =
+        info "Host.remove_from_other_config: host='%s' key='%s'"
+          (host_uuid ~__context self)
+          key ;
+        Local.Host.remove_from_other_config ~__context ~self ~key
+
       let write_uefi_certificates_to_disk ~__context ~host =
         info "Host.write_uefi_certificates_to_disk: host='%s' "
           (host_uuid ~__context host) ;
