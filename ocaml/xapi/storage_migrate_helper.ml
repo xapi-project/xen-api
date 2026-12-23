@@ -27,6 +27,21 @@ open Xmlrpc_client
 let failwith_fmt fmt = Printf.ksprintf failwith fmt
 
 module State = struct
+  (** Who runs a mirror: tapdisk, driven by xapi, for a VDI on a SMAPIv1 SR,
+      or the backend serving the VDI, on a SMAPIv1 or a SMAPIv3 SR. Recorded
+      on both ends when the mirror starts, so that the calls made later in
+      its life reach the implementation that started it. *)
+  type mirror_kind = Smapiv1_tapdisk | Smapiv1_backend | Smapiv3_backend
+  [@@deriving rpcty]
+
+  let string_of_mirror_kind = function
+    | Smapiv1_tapdisk ->
+        "SMAPIv1 tapdisk"
+    | Smapiv1_backend ->
+        "SMAPIv1 backend"
+    | Smapiv3_backend ->
+        "SMAPIv3 backend"
+
   module Receive_state = struct
     type t = {
         sr: Sr.t
@@ -38,6 +53,8 @@ module State = struct
       ; mirror_vm: Vm.t
       ; url: string [@default ""]
       ; verify_dest: bool [@default false]
+      ; mirror_kind: mirror_kind option [@default None]
+            (* None in state persisted by a xapi that did not record it *)
     }
     [@@deriving rpcty]
 
@@ -99,6 +116,8 @@ module State = struct
             [@default Vm.of_string "0"]
             (* vm to which the source vdi is attached *)
       ; mirror_key: Mirror.operation option [@default None]
+      ; mirror_kind: mirror_kind option [@default None]
+            (* None in state persisted by a xapi that did not record it *)
     }
     [@@deriving rpcty]
 
@@ -344,6 +363,31 @@ module Local = StorageAPI (Idl.Exn.GenClient (struct
 end))
 
 module type SMAPIv2 = module type of Local
+
+module For_tests = struct
+  let mirror_kind_of_vdi ~mirror_supported ~dbg ~sr ~vdi =
+    match Storage_mux_reg.smapi_version_of_sr sr with
+    | SMAPIv3 ->
+        State.Smapiv3_backend
+    | SMAPIv1 ->
+        if mirror_supported dbg sr vdi then
+          State.Smapiv1_backend
+        else
+          State.Smapiv1_tapdisk
+    | SMAPIv2 ->
+        (* this should never happen *)
+        failwith "unsupported SMAPI version smapiv2"
+end
+
+let mirror_kind_of_vdi =
+  For_tests.mirror_kind_of_vdi ~mirror_supported:Local.DATA.mirror_supported
+
+let backend_mirror_kind sr =
+  match Storage_mux_reg.smapi_version_of_sr sr with
+  | SMAPIv1 ->
+      State.Smapiv1_backend
+  | SMAPIv2 | SMAPIv3 ->
+      State.Smapiv3_backend
 
 (* Forget an orphan VDI row on the SXM destination pool. Uses the XenAPI
    session embedded in the SXM url so the lookup runs against the dest

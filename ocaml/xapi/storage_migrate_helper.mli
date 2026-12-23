@@ -19,6 +19,14 @@ open Storage_interface
 val failwith_fmt : ('a, unit, string, 'b) format4 -> 'a
 
 module State : sig
+  (** Who runs a mirror: tapdisk, driven by xapi, for a VDI on a SMAPIv1 SR,
+      or the backend serving the VDI, on a SMAPIv1 or a SMAPIv3 SR. *)
+  type mirror_kind = Smapiv1_tapdisk | Smapiv1_backend | Smapiv3_backend
+
+  val typ_of_mirror_kind : mirror_kind Rpc.Types.typ
+
+  val string_of_mirror_kind : mirror_kind -> string
+
   module Receive_state : sig
     type t = {
         sr: Storage_interface.sr
@@ -30,6 +38,7 @@ module State : sig
       ; mirror_vm: Storage_interface.vm
       ; url: string
       ; verify_dest: bool
+      ; mirror_kind: mirror_kind option
     }
 
     val t_sr : (Storage_interface.sr, t) Rpc.Types.field
@@ -94,6 +103,7 @@ module State : sig
       ; vdi: Vdi.t [@default Vdi.of_string ""]
       ; live_vm: Vm.t [@default Vm.of_string "0"]
       ; mirror_key: Mirror.operation option [@default None]
+      ; mirror_kind: mirror_kind option [@default None]
     }
 
     val t_url : (string, t) Rpc.Types.field
@@ -262,6 +272,30 @@ module type SMAPIv2 = sig
   end)) end
 
 module Local : SMAPIv2
+
+val mirror_kind_of_vdi : dbg:string -> sr:sr -> vdi:vdi -> State.mirror_kind
+(** [mirror_kind_of_vdi ~dbg ~sr ~vdi] is the mirror that migrates [vdi]: the
+    backend that serves it, or tapdisk. A SMAPIv3 backend mirrors every VDI it
+    serves, so it is not asked. A SMAPIv1 SR is asked through
+    [DATA.mirror_supported], which answers false without running the SM unless
+    the SR declares VDI_MIRROR_NBD. The answer is the same for every VDI in one
+    disk's snapshot tree: the backend mirror rebuilds a snapshot on the
+    destination copy of its parent, so a tree cannot mix the two. *)
+
+val backend_mirror_kind : sr -> State.mirror_kind
+(** [backend_mirror_kind sr] is the kind of a backend mirror of a VDI on the
+    local SR [sr]. *)
+
+module For_tests : sig
+  val mirror_kind_of_vdi :
+       mirror_supported:(string -> sr -> vdi -> bool)
+    -> dbg:string
+    -> sr:sr
+    -> vdi:vdi
+    -> State.mirror_kind
+  (** [mirror_kind_of_vdi] with the SMAPIv1 answer given by
+      [mirror_supported] instead of [Local.DATA.mirror_supported]. *)
+end
 
 val get_remote_backend : string -> bool -> (module SMAPIv2)
 
