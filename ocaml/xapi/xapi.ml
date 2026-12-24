@@ -800,6 +800,13 @@ let check_network_reset () =
           | None ->
               None
         in
+        (* Must match Xapi_pif.scan, which only creates PIFs for physical NICs.
+           Checked before Host.reset_networking deletes the PIF records. *)
+        if not (Xapi_pif.physical_nic_exists ~__context device) then
+          failwith
+            (Printf.sprintf "%s: device %s is not a physical NIC, keeping %s"
+               __FUNCTION__ device Xapi_globs.network_reset_trigger
+            ) ;
         (* Erase networking database objects for this host *)
         Helpers.call_api_functions ~__context (fun rpc session_id ->
             Client.Client.Host.reset_networking ~rpc ~session_id ~host

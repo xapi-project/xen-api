@@ -108,6 +108,16 @@ let get_pif_device ~__context ~interface_tables ~pif_rec =
   | _ ->
       pif_rec.API.pIF_device
 
+let is_physical_nic ~interfaces ~is_physical device =
+  List.mem device interfaces && is_physical device
+
+let physical_nic_exists ~__context device =
+  let dbg = Context.string_of_task __context in
+  is_physical_nic
+    ~interfaces:(Net.Interface.get_all dbg ())
+    ~is_physical:(Net.Interface.is_physical dbg)
+    device
+
 let make_tables ~__context ~host =
   let dbg = Context.string_of_task __context in
   let device_to_position_table = Net.Interface.get_interface_positions dbg () in

@@ -189,6 +189,14 @@ type tables
 val make_tables : __context:Context.t -> host:[`host] Ref.t -> tables
 (** Construct and return lookup {!tables} with information about the network interfaces *)
 
+val is_physical_nic :
+  interfaces:string list -> is_physical:(string -> bool) -> string -> bool
+(** Return true if {!scan} would create a physical PIF for the device. Bridges and
+    bonds are in [interfaces] too, so the device must also pass [is_physical]. *)
+
+val physical_nic_exists : __context:Context.t -> string -> bool
+(** Return true if {!scan} would create a physical PIF for the device, according to networkd *)
+
 val is_my_management_pif : __context:Context.t -> self:[`PIF] Ref.t -> bool
 (** Return true if this PIF is my management interface, according to xensource-inventory *)
 
