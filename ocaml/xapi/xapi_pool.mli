@@ -65,6 +65,8 @@ val create_or_get_network_on_master :
 val find_cluster_vlans :
   __context:Context.t -> tag:int64 -> bridges:string list -> API.ref_VLAN list
 
+val has_vifs_on_vlan_network : __context:Context.t -> vlan:API.ref_VLAN -> bool
+
 val create_or_get_pif_on_master :
      ?vlan_network:API.ref_network
   -> Context.t

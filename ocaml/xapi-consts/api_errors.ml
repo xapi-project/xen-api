@@ -741,6 +741,9 @@ let pool_joining_host_management_vlan_does_not_match =
 let pool_joining_host_has_non_management_vlans =
   add_error "POOL_JOINING_HOST_HAS_NON_MANAGEMENT_VLANS"
 
+let pool_joining_host_cluster_vlan_has_vifs =
+  add_error "POOL_JOINING_HOST_CLUSTER_VLAN_HAS_VIFS"
+
 let pool_joining_host_has_bonds = add_error "POOL_JOINING_HOST_HAS_BONDS"
 
 let pool_joining_host_has_tunnels = add_error "POOL_JOINING_HOST_HAS_TUNNELS"

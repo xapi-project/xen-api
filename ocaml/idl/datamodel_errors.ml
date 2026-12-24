@@ -845,6 +845,11 @@ let _ =
     ~doc:"The host joining the pool must have the same management vlan." () ;
   error Api_errors.pool_joining_host_has_non_management_vlans []
     ~doc:"The host joining the pool must not have any non-management vlans." () ;
+  error Api_errors.pool_joining_host_cluster_vlan_has_vifs []
+    ~doc:
+      "The host joining the pool must not have any VIFs on its cluster VLAN \
+       network."
+    () ;
   error Api_errors.pool_joining_host_has_bonds []
     ~doc:"The host joining the pool must not have any bonds." () ;
   error Api_errors.pool_joining_host_has_tunnels []
