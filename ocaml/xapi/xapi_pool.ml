@@ -98,6 +98,15 @@ let find_cluster_vlans ~__context ~tag ~bridges =
     )
     (Db.VLAN.get_all ~__context)
 
+let has_vifs_on_vlan_network ~__context ~vlan =
+  let network =
+    Db.PIF.get_network ~__context
+      ~self:(Db.VLAN.get_untagged_PIF ~__context ~self:vlan)
+  in
+  Db.VIF.get_records_where ~__context
+    ~expr:(Eq (Field "network", Literal (Ref.string_of network)))
+  <> []
+
 (* My VLAN that matches the pool's non-management cluster VLAN, with the pool's
    cluster network *)
 let find_my_cluster_vlan ~__context ~rpc ~session_id =
@@ -608,6 +617,23 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
         )
       )
       (Db.VLAN.get_all ~__context)
+  in
+  (* The joiner's cluster VLAN network is not copied to the pool, so a VIF on it
+     would be attached to another network after the join *)
+  let assert_no_vifs_on_my_cluster_vlan () =
+    match Lazy.force my_cluster_vlan with
+    | None ->
+        ()
+    | Some (vlan, _) ->
+        if has_vifs_on_vlan_network ~__context ~vlan then (
+          error
+            "The current host has VIFs on its cluster VLAN network: it cannot \
+             join a new pool" ;
+          raise
+            (Api_errors.Server_error
+               (Api_errors.pool_joining_host_cluster_vlan_has_vifs, [])
+            )
+        )
   in
   (* Allow pool-join if the host and the pool are on the same management vlan *)
   let assert_management_vlan_are_same () =
@@ -1139,6 +1165,7 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
   assert_no_tunnels_on_me () ;
   assert_no_network_sriovs_on_me () ;
   assert_no_non_mgmt_vlans_except_cluster_on_me () ;
+  assert_no_vifs_on_my_cluster_vlan () ;
   assert_management_vlan_are_same () ;
   assert_external_auth_matches () ;
   assert_restrictions_match () ;
