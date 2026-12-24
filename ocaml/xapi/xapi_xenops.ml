@@ -3388,12 +3388,13 @@ let events_from_xapi () =
               let resident_VMs =
                 Db.Host.get_resident_VMs ~__context ~self:localhost
               in
+              (* Domain 0 is not managed by xenopsd, so it is never in the cache *)
+              let domain0 = Helpers.get_domain_zero ~__context in
               let uuids =
-                StringSet.of_list
-                  (List.rev_map
-                     (fun self -> Db.VM.get_uuid ~__context ~self)
-                     resident_VMs
-                  )
+                resident_VMs
+                |> List.filter (fun self -> self <> domain0)
+                |> List.rev_map (fun self -> Db.VM.get_uuid ~__context ~self)
+                |> StringSet.of_list
               in
               let cached = StringSet.of_list (Xenops_cache.list ()) in
               let missing_in_cache = StringSet.diff uuids cached in
