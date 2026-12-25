@@ -110,11 +110,26 @@ let upgrade_secureboot_certificates_state_for_uefi_vm_without_secureboot () =
        (Db.VM.get_secureboot_certificates_state ~__context ~self:vm)
     )
 
+let upgrade_vgpu_attached_pci () =
+  let __context = T.make_test_database () in
+  let pci = T.make_pci ~__context () in
+  let held = T.make_vgpu ~__context ~pCI:pci ~attached_PCI:Ref.null () in
+  let unassigned = T.make_vgpu ~__context () in
+  X.upgrade_vgpu_attached_pci.fn ~__context ;
+  let check name expected self =
+    Alcotest.(check (Alcotest_comparators.ref ()))
+      name expected
+      (Db.VGPU.get_attached_PCI ~__context ~self)
+  in
+  check "attached_PCI set from PCI" pci held ;
+  check "attached_PCI stays null" Ref.null unassigned
+
 let test =
   [
     ("upgrade_bios", `Quick, upgrade_bios)
   ; ("update_snapshots", `Quick, update_snapshots)
   ; ("remove_restricted_pbd_keys", `Quick, remove_restricted_pbd_keys)
+  ; ("upgrade_vgpu_attached_pci", `Quick, upgrade_vgpu_attached_pci)
   ; ( "upgrade_secureboot_certificates_state_for_uefi_vm_without_secureboot"
     , `Quick
     , upgrade_secureboot_certificates_state_for_uefi_vm_without_secureboot

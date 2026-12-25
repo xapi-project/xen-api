@@ -978,7 +978,7 @@ module MD = struct
       | _ ->
           false
     in
-    match vgpu.Db_actions.vGPU_PCI with
+    match vgpu.Db_actions.vGPU_attached_PCI with
     | pci when pci = Ref.null ->
         None
     | pci when not (Db.is_valid_ref __context pci) ->
@@ -2814,7 +2814,12 @@ let update_pci ~__context id =
             List.find (fun (_, pcir) -> pcir.API.pCI_pci_id = snd id) pcirs
           in
           let vgpus = Db.VM.get_VGPUs ~__context ~self:vm in
-          let eq vgpu = Db.VGPU.get_PCI ~__context ~self:vgpu = pci in
+          (* A coordinator migrating the VM may have pointed the legacy
+             VGPU.PCI at the VF reserved on this host already *)
+          let eq vgpu =
+            Db.VGPU.get_attached_PCI ~__context ~self:vgpu = pci
+            || Db.VGPU.get_PCI ~__context ~self:vgpu = pci
+          in
           let vgpu_opt = List.find_opt eq vgpus in
           let attached_in_db =
             List.mem vm (Db.PCI.get_attached_VMs ~__context ~self:pci)
