@@ -791,6 +791,23 @@ let shutdown ~xc ~xs domid req =
       t.Xst.write path reason
   )
 
+(* Remove the [req] request that [shutdown] wrote, if it is still there: the
+   guest has not acknowledged it, and would otherwise act on it whenever it
+   reads it. Return whether it was there. A missing key is handled inside the
+   transaction: an exception that escapes [Xs.transaction] leaves it open. *)
+let withdraw_shutdown ~xs domid req =
+  let reason = string_of_shutdown_reason req in
+  let path = control_shutdown ~xs domid in
+  Xs.transaction xs (fun t ->
+      match t.Xst.read path with
+      | value when value = reason ->
+          t.Xst.rm path ; true
+      | _ ->
+          false
+      | exception Xs_protocol.Enoent _ ->
+          false
+  )
+
 (** If domain is enlightened, signal it to shutdown. If the domain fails to
     respond then throw a Watch.Timeout exception. All other exceptions imply the
     domain has disappeared. *)
