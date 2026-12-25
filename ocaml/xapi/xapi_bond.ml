@@ -305,6 +305,16 @@ let requirements_of_mode = function
           ; is_valid_value= (fun str -> List.mem str ["true"; "false"])
           }
       ]
+  | `balanceslb ->
+      [
+        Map_check.
+          {
+            key= "all-members-active"
+          ; default_value= Some "false"
+          ; is_valid_value=
+              (fun str -> List.mem str ["true"; "false"; "multicast"])
+          }
+      ]
   | _ ->
       []
 
