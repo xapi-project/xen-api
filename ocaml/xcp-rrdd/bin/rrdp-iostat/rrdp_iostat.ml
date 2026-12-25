@@ -118,7 +118,8 @@ module Iostat = struct
   (* Device:         rrqm/s   wrqm/s   r/s   w/s    rMB/s    wMB/s avgrq-sz avgqu-sz   await  svctm  %util *)
   type t = float list
 
-  let get_unsafe (devs : string list) : (string * t) list =
+  (* Run iostat on [devs] and return the values it reported for each device *)
+  let run_iostat (devs : string list) : (string, t) Hashtbl.t =
     (* A map from device names to the parsed values *)
     let dev_values_map : (string, t) Hashtbl.t = Hashtbl.create 20 in
 
@@ -155,15 +156,25 @@ module Iostat = struct
     let _ =
       Utils.exec_cmd (module Process.D) ~cmdstring ~read_out_line ~read_err_line
     in
+    dev_values_map
 
-    (* Now read the values out of dev_values_map for devices for which we have data *)
-    List.filter_map
-      (fun dev ->
-        Option.map
-          (fun values -> (dev, values))
-          (Hashtbl.find_opt dev_values_map dev)
-      )
-      devs
+  let get_unsafe (devs : string list) : (string * t) list =
+    match devs with
+    | [] ->
+        (* It only makes sense to invoke iostat when there are tapdisks to
+           collect statistics about, especially given that a run lasts at
+           least one second. *)
+        []
+    | _ :: _ ->
+        let dev_values_map = run_iostat devs in
+        (* Now read the values out of dev_values_map for devices for which we have data *)
+        List.filter_map
+          (fun dev ->
+            Option.map
+              (fun values -> (dev, values))
+              (Hashtbl.find_opt dev_values_map dev)
+          )
+          devs
 end
 
 module Stat = struct
