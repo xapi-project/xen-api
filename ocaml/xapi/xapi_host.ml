@@ -675,20 +675,25 @@ let evacuate ~__context ~host ~network ~evacuate_batch_size =
     in
 
     let task_failure task =
-      match Db.Task.get_status ~__context ~self:task with
-      | `success ->
-          None
-      | `failure -> (
-        match Db.Task.get_error_info ~__context ~self:task with
-        | [] ->
-            fail task "couldn't extract error result from task"
-        | code :: _ when code = Api_errors.vm_bad_power_state ->
+      if Db.is_valid_ref __context task then
+        match Db.Task.get_status ~__context ~self:task with
+        | `success ->
             None
-        | code :: params ->
-            Some (Api_errors.Server_error (code, params))
+        | `failure -> (
+          match Db.Task.get_error_info ~__context ~self:task with
+          | [] ->
+              fail task "couldn't extract error result from task"
+          | code :: _ when code = Api_errors.vm_bad_power_state ->
+              None
+          | code :: params ->
+              Some (Api_errors.Server_error (code, params))
+        )
+        | _ ->
+            fail task "unexpected status of migration task"
+      else (
+        warn "%s: task already destroyed, unknown status" (Ref.string_of task) ;
+        None
       )
-      | _ ->
-          fail task "unexpected status of migration task"
     in
 
     Helpers.call_api_functions ~__context @@ fun rpc session_id ->
@@ -742,7 +747,9 @@ let evacuate ~__context ~host ~network ~evacuate_batch_size =
           Option.iter
             (fun exn -> record_failure (exn, Printexc.get_callstack 0))
             (task_failure completed_task) ;
-          destroy ~rpc ~session_id ~self:completed_task ;
+          log_and_ignore_exn (fun () ->
+              destroy ~rpc ~session_id ~self:completed_task
+          ) ;
           tasks_pending := Tasks.TaskSet.remove completed_task !tasks_pending ;
 
           (* Update progress *)
@@ -772,7 +779,9 @@ let evacuate ~__context ~host ~network ~evacuate_batch_size =
           )
           (fun () ->
             Tasks.TaskSet.iter
-              (fun self -> destroy ~rpc ~session_id ~self)
+              (fun self ->
+                log_and_ignore_exn (fun () -> destroy ~rpc ~session_id ~self)
+              )
               !tasks_pending
           )
     ) ;
