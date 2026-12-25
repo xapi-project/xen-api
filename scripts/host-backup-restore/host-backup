@@ -14,6 +14,8 @@ POOL_DB_BACKUP=/var/backup/pool-database-${DATE}
 [ -e ${POOL_DB_BACKUP} ] && rm -f ${POOL_DB_BACKUP}
 mkdir -p $(dirname ${POOL_DB_BACKUP})
 
+# Called through the EXIT trap below, which ShellCheck does not follow.
+# shellcheck disable=SC2329
 function cleanup {
   # Remove the backup of the pool-database. 
   # We only need it to be present in the tar file.
