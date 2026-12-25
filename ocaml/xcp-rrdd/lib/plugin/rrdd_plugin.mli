@@ -89,6 +89,9 @@ end
 module Process : functor (_ : sig val name : string end) -> sig
   module D : Debug.DEBUG
 
+  (** External commands run by the plugin, logging through [D]. *)
+  module Command : Plugin_command.S
+
   val initialise : unit -> unit
   (** Utility function for daemons whose sole purpose is to report data to rrdd.
       	    This will set up signal handlers, as well as daemonising and writing a pid
