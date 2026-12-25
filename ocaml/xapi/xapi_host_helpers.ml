@@ -587,106 +587,89 @@ module Configuration = struct
     else
       Unixext.unlink_safe flag
 
+  (* Before they had their own fields, these two settings were keys of
+     other_config, which clients may still write. The setters of the fields keep
+     both values the same, so if they differ, other_config is the newer one. A
+     missing or invalid value in other_config is ignored. *)
+  let changes_from_other_config ~__context ~self entries =
+    let changed value current =
+      if value = current then
+        None
+      else
+        Some value
+    in
+    let iscsi_iqn =
+      match List.assoc_opt "iscsi_iqn" entries with
+      | None | Some "" ->
+          None
+      | Some iqn ->
+          changed iqn (Db.Host.get_iscsi_iqn ~__context ~self)
+    in
+    let multipathing =
+      let ( let* ) = Option.bind in
+      let* value = List.assoc_opt "multipathing" entries in
+      let* value = Stdlib.bool_of_string_opt value in
+      changed value (Db.Host.get_multipathing ~__context ~self)
+    in
+    (iscsi_iqn, multipathing)
+
+  let apply_other_config ~__context ~self ~set_iscsi_iqn ~set_multipathing
+      entries =
+    let iscsi_iqn, multipathing =
+      changes_from_other_config ~__context ~self entries
+    in
+    let unless_offline set value =
+      try set value
+      with
+      | Api_errors.(Server_error (code, _))
+      when code = Api_errors.host_offline
+      ->
+        info "Host %s is offline: it will apply its other_config when it starts"
+          (Ref.string_of self)
+    in
+    Option.iter (unless_offline set_iscsi_iqn) iscsi_iqn ;
+    Option.iter (unless_offline set_multipathing) multipathing
+
+  let restore_other_config ~__context ~self ~key =
+    let value =
+      match key with
+      | "iscsi_iqn" ->
+          Some (Db.Host.get_iscsi_iqn ~__context ~self)
+      | "multipathing" ->
+          Some (string_of_bool (Db.Host.get_multipathing ~__context ~self))
+      | _ ->
+          None
+    in
+    let other_config = Db.Host.get_other_config ~__context ~self in
+    match value with
+    | Some value when value <> "" && not (List.mem_assoc key other_config) ->
+        Db.Host.add_to_other_config ~__context ~self ~key ~value
+    | _ ->
+        ()
+
   let sync_config_files ~__context =
-    (* If the host fields are not in sync with the values in other_config,
-       the other_config watcher thread will make sure that these functions will
-       be called again with the up to date values. *)
     let self = Helpers.get_localhost ~__context in
+    (* other_config may have been changed while this host was not running, in
+       particular when it joined the pool. As in the setters of these fields,
+       change the host before the database. *)
+    apply_other_config ~__context ~self
+      ~set_iscsi_iqn:(fun value ->
+        log_and_ignore_exn (fun () ->
+            set_initiator_name value ;
+            Db.Host.set_iscsi_iqn ~__context ~self ~value
+        )
+      )
+      ~set_multipathing:(fun value ->
+        log_and_ignore_exn (fun () ->
+            set_multipathing value ;
+            Db.Host.set_multipathing ~__context ~self ~value
+        )
+      )
+      (Db.Host.get_other_config ~__context ~self) ;
     (* when HA is enabled we expect this to fail because there will be an active session on XAPI
      * startup, and similarly during a toolstack restart. *)
     log_and_ignore_exn (fun () ->
         set_initiator_name (Db.Host.get_iscsi_iqn ~__context ~self)
     ) ;
     set_multipathing (Db.Host.get_multipathing ~__context ~self)
-
-  let watch_other_configs ~__context delay =
-    let loop (token, was_in_rpu) =
-      Helpers.call_api_functions ~__context (fun rpc session_id ->
-          let events =
-            Client.Client.Event.from ~rpc ~session_id ~classes:["host"; "pool"]
-              ~token ~timeout:delay
-            |> Event_types.event_from_of_rpc
-          in
-          let check_host (host_ref, host_rec) =
-            let oc = host_rec.API.host_other_config in
-            let iscsi_iqn =
-              try Some (List.assoc "iscsi_iqn" oc) with _ -> None
-            in
-            ( match iscsi_iqn with
-            | None ->
-                ()
-            | Some "" ->
-                ()
-            | Some iqn when iqn <> host_rec.API.host_iscsi_iqn ->
-                D.debug "%s: iqn=%S" __FUNCTION__ iqn ;
-                Client.Client.Host.set_iscsi_iqn ~rpc ~session_id ~host:host_ref
-                  ~value:iqn
-            | _ ->
-                ()
-            ) ;
-            (* Accepted values are "true" and "false" *)
-            (* If someone deletes the multipathing other_config key, we don't do anything *)
-            let multipathing =
-              try Some (List.assoc "multipathing" oc |> Stdlib.bool_of_string)
-              with _ -> None
-            in
-            match multipathing with
-            | None ->
-                ()
-            | Some multipathing
-              when multipathing <> host_rec.API.host_multipathing ->
-                Client.Client.Host.set_multipathing ~rpc ~session_id
-                  ~host:host_ref ~value:multipathing
-            | _ ->
-                ()
-          in
-          let event_recs =
-            List.map Event_helper.record_of_event events.Event_types.events
-          in
-          let in_rpu =
-            List.fold_left
-              (fun in_rpu ev ->
-                match ev with
-                | Event_helper.Pool (_pool_ref, Some pool_rec) ->
-                    let in_rpu =
-                      Helpers.rolling_upgrade_in_progress_of_oc
-                        pool_rec.API.pool_other_config
-                    in
-                    if (not in_rpu) && was_in_rpu then
-                      List.iter check_host (Db.Host.get_all_records ~__context) ;
-                    in_rpu
-                | _ ->
-                    in_rpu
-              )
-              was_in_rpu event_recs
-          in
-          List.iter
-            (function
-              | Event_helper.Host (host_ref, Some host_rec) ->
-                  if not in_rpu then check_host (host_ref, host_rec)
-              | _ ->
-                  ()
-              )
-            event_recs ;
-          (events.Event_types.token, in_rpu)
-      )
-    in
-    loop
-
-  let start_watcher_thread ~__context =
-    Thread.create
-      (fun () ->
-        let loop = watch_other_configs ~__context 30.0 in
-        while true do
-          try
-            let rec inner token = inner (loop token) in
-            inner ("", Helpers.rolling_upgrade_in_progress ~__context)
-          with e ->
-            error "Caught exception in Configuration.start_watcher_thread: %s"
-              (Printexc.to_string e) ;
-            Thread.delay 5.0
-        done
-      )
-      ()
-    |> ignore
 end

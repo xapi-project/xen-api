@@ -4021,6 +4021,56 @@ functor
         let remote_fn = Client.Host.set_multipathing ~host ~value in
         do_op_on ~local_fn ~__context ~host ~remote_fn
 
+      (* Two settings can still be changed through other_config. Only the
+         entries being written are considered: this waits for the host, which
+         other writes must not do. This comes before writing to the database,
+         so that nothing is written if the host refuses the change. *)
+      let apply_other_config ~__context ~self entries =
+        Xapi_host_helpers.Configuration.apply_other_config ~__context ~self
+          ~set_iscsi_iqn:(fun value ->
+            set_iscsi_iqn ~__context ~host:self ~value
+          )
+          ~set_multipathing:(fun value ->
+            set_multipathing ~__context ~host:self ~value
+          )
+          entries
+
+      let set_other_config ~__context ~self ~value =
+        info "Host.set_other_config: host='%s'" (host_uuid ~__context self) ;
+        let previous = Db.Host.get_other_config ~__context ~self in
+        List.filter (fun entry -> not (List.mem entry previous)) value
+        |> apply_other_config ~__context ~self ;
+        Local.Host.set_other_config ~__context ~self ~value
+
+      let add_to_other_config ~__context ~self ~key ~value =
+        info "Host.add_to_other_config: host='%s' key='%s'"
+          (host_uuid ~__context self)
+          key ;
+        let is_missing () =
+          not (List.mem_assoc key (Db.Host.get_other_config ~__context ~self))
+        in
+        let was_missing = is_missing () in
+        if was_missing then (
+          try apply_other_config ~__context ~self [(key, value)]
+          with e ->
+            (* xe removes the previous value before adding the new one, and SM
+               needs iscsi_iqn *)
+            Backtrace.is_important e ;
+            Xapi_host_helpers.Configuration.restore_other_config ~__context
+              ~self ~key ;
+            raise e
+        ) ;
+        (* The setters of the two settings also set them in other_config. If the
+           key was already there, this fails, as for any other map. *)
+        if is_missing () || not was_missing then
+          Local.Host.add_to_other_config ~__context ~self ~key ~value
+
+      let remove_from_other_config ~__context ~self ~key =
+        info "Host.remove_from_other_config: host='%s' key='%s'"
+          (host_uuid ~__context self)
+          key ;
+        Local.Host.remove_from_other_config ~__context ~self ~key
+
       let write_uefi_certificates_to_disk ~__context ~host =
         info "Host.write_uefi_certificates_to_disk: host='%s' "
           (host_uuid ~__context host) ;

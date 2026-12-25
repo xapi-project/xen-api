@@ -141,31 +141,29 @@ module Configuration : sig
       (usually /var/run/nonpersistent/multipath_enabled) if [enabled] is true,
       otherwise it will remove the file. *)
 
+  val apply_other_config :
+       __context:Context.t
+    -> self:API.ref_host
+    -> set_iscsi_iqn:(string -> unit)
+    -> set_multipathing:(bool -> unit)
+    -> (string * string) list
+    -> unit
+  (** [apply_other_config ~__context ~self ~set_iscsi_iqn ~set_multipathing
+      entries] looks for the keys iscsi_iqn and multipathing in [entries],
+      which are entries of other_config, and calls the given setters for the
+      values that differ from the fields of the host with the same names.
+      HOST_OFFLINE errors are ignored: the host applies its other_config when
+      it starts, see [sync_config_files]. *)
+
+  val restore_other_config :
+    __context:Context.t -> self:API.ref_host -> key:string -> unit
+  (** [restore_other_config ~__context ~self ~key] adds [key], if it is one of
+      the two keys above and is missing, to other_config, with the value of the
+      field of the same name. *)
+
   val sync_config_files : __context:Context.t -> unit
   (** [sync_config_files ~__context] ensures that the iscsi iqn and
       multipathing configuration files reflect the values of the corresponding
-      fields in xapi's database. It should be called at startup on every host
-      BEFORE the other_config watcher [start_watcher_thread] is started *)
-
-  val watch_other_configs :
-    __context:Context.t -> float -> string * bool -> string * bool
-  (** [watch_other_configs ~__context timeout] returns a function that performs
-      one iteration of watching Host.other_config. If an update occurs this
-      will check whether the iscsi_iqn field in other-config is correctly
-      reflected in the field Host.iscsi_iqn, and if not it will call
-      Host.set_iscsi_iqn with the value specified in other-config. This is
-      intended to be run on the master. The calls will not be made if the pool
-      is in rolling upgrade mode, so when the pool exits rolling upgrade mode
-      all hosts are checked. The returned function has type [token -> token],
-      where [token] is a (string * bool). The initial value should be a tuple
-      of the empty string and a boolean whose value is true if the pool is
-      currently in rolling pool upgrade mode, and the returned value should be
-      used for further invocations. This function is exposed only for unit
-      testing, and should not be invoked directly.*)
-
-  val start_watcher_thread : __context:Context.t -> unit
-  (** [start_watcher_thread ~__context] will start a thread that watches the
-      other-config field of all hosts and keeps the iscsi_iqn value in sync
-      with the first-class field Host.iscsi_iqn. As with watch_other_configs,
-      this function must only be run on the master. *)
+      fields in xapi's database, after updating these fields from other_config.
+      It should be called at startup on every host. *)
 end

@@ -1237,11 +1237,6 @@ let server_init () =
             , fun () ->
                 Xapi_host_helpers.Configuration.sync_config_files ~__context
             )
-          ; ( "Starting Host other-config watcher"
-            , [Startup.OnlyMaster]
-            , fun () ->
-                Xapi_host_helpers.Configuration.start_watcher_thread ~__context
-            )
           ; ( "Update database state of TLS verification"
             , []
             , fun () -> report_tls_verification ~__context

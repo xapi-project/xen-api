@@ -1919,6 +1919,54 @@ let allocate_resources_for_vm =
       ]
     ~hide_from_docs:true ~allowed_roles:_R_VM_OP ()
 
+(* Two keys of other_config have an effect on the host when they are set, so the
+   field is read-only and its setters are custom *)
+module Other_config = struct
+  let protected_keys =
+    [("folder", _R_VM_OP); ("XenCenter.CustomFields.*", _R_VM_OP)]
+
+  let call =
+    call
+      ~lifecycle:[(Published, rel_rio, "additional configuration")]
+      ~allowed_roles:_R_POOL_OP ~flags:[`Session]
+
+  let set_other_config =
+    call ~name:"set_other_config"
+      ~doc:"Set the other_config field of the given host."
+      ~params:
+        [
+          (Ref _host, "self", "reference to the object")
+        ; (Map (String, String), "value", "New value to set")
+        ]
+      ()
+
+  let add_to_other_config =
+    call ~name:"add_to_other_config"
+      ~doc:
+        "Add the given key-value pair to the other_config field of the given \
+         host."
+      ~params:
+        [
+          (Ref _host, "self", "reference to the object")
+        ; (String, "key", "Key to add")
+        ; (String, "value", "Value to add")
+        ]
+      ~map_keys_roles:protected_keys ()
+
+  let remove_from_other_config =
+    call ~name:"remove_from_other_config"
+      ~doc:
+        "Remove the given key and its corresponding value from the \
+         other_config field of the given host.  If the key is not in that Map, \
+         then do nothing."
+      ~params:
+        [
+          (Ref _host, "self", "reference to the object")
+        ; (String, "key", "Key to remove")
+        ]
+      ~map_keys_roles:protected_keys ()
+end
+
 let set_iscsi_iqn =
   call ~name:"set_iscsi_iqn"
     ~lifecycle:[(Published, rel_kolkata, "")]
@@ -2440,6 +2488,9 @@ let t =
       ; allocate_resources_for_vm
       ; set_iscsi_iqn
       ; set_multipathing
+      ; Other_config.set_other_config
+      ; Other_config.add_to_other_config
+      ; Other_config.remove_from_other_config
       ; write_uefi_certificates_to_disk
       ; set_uefi_certificates
       ; notify_accept_new_pool_secret
@@ -2491,11 +2542,10 @@ let t =
         ; field ~qualifier:StaticRO
             ~ty:(Map (String, String))
             ~published:rel_rio "software_version" "version strings"
-        ; field
+        ; field ~qualifier:StaticRO
             ~ty:(Map (String, String))
             ~published:rel_rio "other_config" "additional configuration"
-            ~map_keys_roles:
-              [("folder", _R_VM_OP); ("XenCenter.CustomFields.*", _R_VM_OP)]
+            ~map_keys_roles:Other_config.protected_keys
         ; field ~qualifier:StaticRO ~ty:(Set String) ~published:rel_rio
             "capabilities" "Xen capabilities"
         ; field ~qualifier:DynamicRO
