@@ -633,6 +633,735 @@ let vm_test_suspend_resume _ =
       Client.VM.destroy dbg id |> wait_for_task |> success_task
   )
 
+module Handshake = Xenops_migrate.Handshake
+
+(* What the destination of a migration does with each connection on
+   /migrate/vm: the source opens a new one for every attempt to send the VM *)
+type fake_attempt =
+  | Refuse of Errors.error
+      (** report this error, as the destination does when it cannot reserve
+          memory for the VM *)
+  | Cancel  (** accept the VM, then cancel the migration task *)
+  | Complete  (** receive the VM *)
+  | Accept
+      (** accept the VM and its memory connection, until the source closes
+          them *)
+  | Receive  (** receive the VM if the source sends it, as [Complete] *)
+  | Fail_after_save of Errors.error
+      (** receive the memory of the VM, then report this error at the last
+          synchronisation point, once the source has suspended the VM *)
+
+(* For each attempt: the memory dynamic range of the source domain and the
+   memory_limit the source sent *)
+type fake_observed = {pinned: int64 * int64; memory_limit: int64}
+
+(* Act as the destination of the migration [task] of [id] on [sock], following
+   [attempts], and return what each attempt observed. The source runs on a
+   xenopsd worker thread. Every connection is closed when leaving, even on
+   error, so that the source never waits for us. *)
+let fake_destination sock id task attempts =
+  let with_connection f =
+    let fd, _ = Unix.accept sock in
+    finally
+      (fun () ->
+        Unix.setsockopt_float fd Unix.SO_RCVTIMEO 30. ;
+        f fd
+      )
+      (fun () -> Unix.close fd)
+  in
+  (* Return the headers, with lowercase names *)
+  let read_request fd =
+    let ic = Unix.in_channel_of_descr fd in
+    let rec read_headers acc =
+      match String.trim (input_line ic) with
+      | "" ->
+          acc
+      | line -> (
+        match String.index_opt line ':' with
+        | Some i ->
+            let name = String.lowercase_ascii (String.sub line 0 i) in
+            let value =
+              String.trim (String.sub line (i + 1) (String.length line - i - 1))
+            in
+            read_headers ((name, value) :: acc)
+        | None ->
+            read_headers acc
+      )
+    in
+    let headers = read_headers [] in
+    let length =
+      Option.fold ~none:0 ~some:int_of_string
+        (List.assoc_opt "content-length" headers)
+    in
+    let (_ : string) = really_input_string ic length in
+    headers
+  in
+  let cookie headers key =
+    List.assoc "cookie" headers
+    |> String.split_on_char ';'
+    |> List.find_map (fun kv ->
+        match String.split_on_char '=' (String.trim kv) with
+        | [k; v] when k = key ->
+            Some v
+        | _ ->
+            None
+    )
+    |> Option.get
+  in
+  let write fd s =
+    let (_ : int) = Unix.write_substring fd s 0 (String.length s) in
+    ()
+  in
+  (* Wait until the source closes the connection *)
+  let drain fd =
+    let buf = Bytes.create 4096 in
+    let rec loop () =
+      match Unix.read fd buf 0 (Bytes.length buf) with
+      | 0 ->
+          ()
+      | _ ->
+          loop ()
+      | exception Unix.Unix_error _ ->
+          ()
+    in
+    loop ()
+  in
+  (* VM.import_metadata, the source only logs the id it returns *)
+  with_connection (fun fd ->
+      let (_ : (string * string) list) = read_request fd in
+      let response = Xmlrpc.string_of_response (Rpc.success (Rpc.String "")) in
+      write fd
+        (Printf.sprintf "HTTP/1.1 200 OK\r\ncontent-length: %d\r\n\r\n%s"
+           (String.length response) response
+        )
+  ) ;
+  let attempt what =
+    with_connection @@ fun vm_fd ->
+    let headers = read_request vm_fd in
+    let domain = Xenops_server_simulator.DB.read_exn id in
+    let observed =
+      {
+        pinned=
+          Xenops_server_simulator.Domain.
+            (domain.memory_dynamic_min, domain.memory_dynamic_max)
+      ; memory_limit= Int64.of_string (cookie headers "memory_limit")
+      }
+    in
+    ( match what with
+    | Refuse error ->
+        let error = Rpcmarshal.marshal Errors.error.Rpc.Types.ty error in
+        Handshake.send vm_fd (Handshake.Error (Jsonrpc.to_string error))
+    | Cancel ->
+        (* the source notices at its next cancellation point, in VM_save *)
+        Client.TASK.cancel dbg task ;
+        Handshake.send vm_fd Handshake.Success ;
+        with_connection (fun mem_fd ->
+            let (_ : (string * string) list) = read_request mem_fd in
+            Handshake.send mem_fd Handshake.Success ;
+            drain mem_fd
+        )
+    | (Complete | Receive) as what -> (
+        Handshake.send vm_fd Handshake.Success ;
+        with_connection (fun mem_fd ->
+            let (_ : (string * string) list) = read_request mem_fd in
+            Handshake.send mem_fd Handshake.Success ;
+            (* Synchronisation point 1-mem ACK *)
+            Handshake.recv_success vm_fd ;
+            (* the memory image, until the source has suspended the VM *)
+            drain mem_fd
+        ) ;
+        (* Synchronisation points 3 and 4, unless the source failed to
+           suspend the VM *)
+        try
+          Handshake.recv_success vm_fd ;
+          Handshake.send vm_fd Handshake.Success
+        with e when what = Receive ->
+          D.debug "no VM: %s" (Printexc.to_string e)
+      )
+    | Accept ->
+        Handshake.send vm_fd Handshake.Success ;
+        with_connection (fun mem_fd ->
+            let (_ : (string * string) list) = read_request mem_fd in
+            Handshake.send mem_fd Handshake.Success ;
+            drain mem_fd
+        )
+    | Fail_after_save error ->
+        let vm, _ = Client.VM.stat dbg id in
+        Handshake.send vm_fd Handshake.Success ;
+        with_connection (fun mem_fd ->
+            let (_ : (string * string) list) = read_request mem_fd in
+            Handshake.send mem_fd Handshake.Success ;
+            Handshake.recv_success vm_fd ;
+            drain mem_fd
+        ) ;
+        (* Synchronisation point 3, then an error instead of point 4. The
+           source has renamed its VM: a destination on the same host now has
+           a VM with the original id *)
+        Handshake.recv_success vm_fd ;
+        let (_ : Vm.id) = Client.VM.add dbg vm in
+        let error = Rpcmarshal.marshal Errors.error.Rpc.Types.ty error in
+        Handshake.send vm_fd (Handshake.Error (Jsonrpc.to_string error))
+    ) ;
+    drain vm_fd ; observed
+  in
+  List.map attempt attempts
+
+let mib = 1024L ** 1024L
+
+(* By default the VM of the migration tests balloons between 64 and 128 MiB *)
+let ballooning vm = {vm with Vm.memory_dynamic_min= 64L ** mib}
+
+(* Run [f] with the simulator reporting [guest_memory] as the memory of the
+   guest, given its dynamic_max *)
+let with_guest_memory guest_memory f =
+  let old = !Xenops_server_simulator.guest_memory in
+  Xenops_server_simulator.guest_memory := guest_memory ;
+  finally f (fun () -> Xenops_server_simulator.guest_memory := old)
+
+type migration_outcome =
+  | Fails of (Errors.error -> bool)
+      (** the migration fails with an error that satisfies this predicate, and
+          the VM keeps running with its original memory dynamic range *)
+  | Succeeds  (** the VM is migrated away *)
+  | Observe of bool ref
+      (** either, and the VM keeps its original memory dynamic range if it is
+          not migrated away; set to whether it was *)
+  | Fails_suspended of (Errors.error -> bool)
+      (** the migration fails, after the source suspended the VM, with an
+          error that satisfies this predicate, and the VM keeps the range it
+          was suspended with *)
+
+(* Start a VM whose guest uses [guest_memory] and migrate it to
+   [fake_destination], which follows [attempts], then check [outcome]. Return
+   what the destination observed. *)
+let migrate_to_fake_destination ?(customise = ballooning)
+    ?(guest_memory = Fun.id) ?(localhost = false) attempts outcome =
+  with_guest_memory guest_memory @@ fun () ->
+  let vm = customise (create_vm example_uuid) in
+  let id = Client.VM.add dbg vm in
+  let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  let sock_closed = ref false in
+  let close_sock () =
+    if not !sock_closed then (
+      sock_closed := true ;
+      Unix.close sock
+    )
+  in
+  finally
+    (fun () ->
+      Client.VM.create dbg id |> wait_for_task |> success_task ;
+      Client.VM.build dbg id false |> wait_for_task |> success_task ;
+      Client.VM.create_device_model dbg id false
+      |> wait_for_task
+      |> success_task ;
+      Client.VM.unpause dbg id |> wait_for_task |> success_task ;
+      (* in case the source never connects *)
+      Unix.setsockopt_float sock Unix.SO_RCVTIMEO 30. ;
+      Unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) ;
+      Unix.listen sock 1 ;
+      let port =
+        match Unix.getsockname sock with
+        | Unix.ADDR_INET (_, port) ->
+            port
+        | _ ->
+            assert false
+      in
+      let url = Printf.sprintf "http://127.0.0.1:%d" port in
+      let task = Client.VM.migrate dbg id [] [] [] url false false localhost in
+      let observed = fake_destination sock id task attempts in
+      (* Make any further attempt of the source fail, rather than wait *)
+      close_sock () ;
+      let restored () =
+        let domain = Xenops_server_simulator.DB.read_exn id in
+        assert_equal ~msg:"memory_dynamic_min" ~printer:Int64.to_string
+          vm.Vm.memory_dynamic_min
+          domain.Xenops_server_simulator.Domain.memory_dynamic_min ;
+        assert_equal ~msg:"memory_dynamic_max" ~printer:Int64.to_string
+          vm.Vm.memory_dynamic_max
+          domain.Xenops_server_simulator.Domain.memory_dynamic_max
+      and gone () =
+        expect_exception
+          (function Does_not_exist _ -> true | _ -> false)
+          (fun () -> ignore (Client.VM.stat dbg id))
+      in
+      ( match outcome with
+      | Fails error ->
+          expect_exception error (fun () -> wait_for_task task |> success_task) ;
+          restored ()
+      | Succeeds ->
+          wait_for_task task |> success_task ;
+          gone ()
+      | Observe migrated -> (
+        match wait_for_task task |> success_task with
+        | () ->
+            migrated := true ;
+            gone ()
+        | exception Xenopsd_error _ ->
+            migrated := false ;
+            restored ()
+      )
+      | Fails_suspended error ->
+          expect_exception error (fun () -> wait_for_task task |> success_task) ;
+          let domain = Xenops_server_simulator.DB.read_exn id in
+          assert_equal ~msg:"suspended" ~printer:string_of_bool true
+            domain.Xenops_server_simulator.Domain.suspended ;
+          assert_equal ~msg:"pinned" ~printer:Int64.to_string
+            domain.Xenops_server_simulator.Domain.memory_dynamic_min
+            domain.Xenops_server_simulator.Domain.memory_dynamic_max
+      ) ;
+      observed
+    )
+    (fun () ->
+      close_sock () ;
+      match Client.VM.stat dbg id with
+      | _, {Vm.power_state= Running | Paused; _} ->
+          Client.VM.shutdown dbg id None |> wait_for_task |> success_task ;
+          Client.VM.remove dbg id
+      | _ ->
+          Client.VM.remove dbg id ;
+          (* a domain left suspended by a migration that failed late *)
+          if Xenops_server_simulator.DB.exists id then
+            Xenops_server_simulator.DB.delete id
+      | exception Xenopsd_error (Does_not_exist _) ->
+          (* migrated away: only the suspended domain remains here *)
+          Xenops_server_simulator.DB.delete id
+    )
+
+(* The source pinned the memory dynamic range at [expected], then sent the
+   memory_limit of the domain with a guest that uses [guest_memory] *)
+let assert_pinned ?(guest_memory = Fun.id) ~msg expected observed =
+  let printer (min, max) = Printf.sprintf "(%Ld, %Ld)" min max in
+  assert_equal ~msg ~printer (expected, expected) observed.pinned ;
+  assert_equal ~msg:(msg ^ ": memory_limit") ~printer:Int64.to_string
+    (Int64.add (guest_memory expected) Xenops_server_simulator.memory_offset)
+    observed.memory_limit
+
+(* A failed or cancelled migration must restore the memory dynamic range of
+   the source VM, which it pinned to stop ballooning *)
+let vm_test_migrate_failure_restores_memory ~cancel _ =
+  let attempts =
+    if cancel then
+      [Cancel]
+    else
+      [Refuse (Vms_failed_to_cooperate [])]
+  in
+  let observed =
+    migrate_to_fake_destination attempts
+      (Fails
+         (function
+         | Cancelled _ ->
+             cancel
+         | Vms_failed_to_cooperate _ ->
+             not cancel
+         | _ ->
+             false
+         )
+      )
+  in
+  (* By default the VM is ballooned down first, and not sent again *)
+  match observed with
+  | [o] ->
+      let vm = ballooning (create_vm example_uuid) in
+      assert_pinned ~msg:"pinned at dynamic_min" vm.Vm.memory_dynamic_min o
+  | _ ->
+      Alcotest.fail "one attempt expected"
+
+(* Run [f] with the simulator modelling the balloon driver of the Windows PV
+   drivers, and the memory-offset that squeezed recorded exceeding the pages
+   the guest does not see by [offset_error], and with
+   migration_settle_balloon_driver set to [settle], true unless said *)
+let with_balloon_active_driver ?(settle = true) ?(offset_error = 0L) f =
+  let open Xenops_server_simulator in
+  Xenops_server.migration_settle_balloon_driver := settle ;
+  balloon_active_driver := true ;
+  memory_offset_error := offset_error ;
+  clock := 0. ;
+  finally f (fun () ->
+      Xenops_server.migration_settle_balloon_driver := false ;
+      balloon_active_driver := false ;
+      memory_offset_error := 0L ;
+      Hashtbl.reset balloon_active
+  )
+
+(* A guest that cannot shrink below 96 MiB *)
+let stalls_at_96_mib = Int64.max (96L ** mib)
+
+(* Migrate a VM whose guest uses [guest_memory], by default a guest that
+   cannot shrink below 96 MiB, to a destination that follows [attempts], and
+   check that the attempts were pinned at [expected]. With [driver], the guest
+   has the balloon driver of the Windows PV drivers: when the guest cannot
+   shrink to the pin, the driver stays active and the guest would ignore the
+   suspend request of VM_save. The VM is then pinned again 1 MiB above the size
+   of its guest, which the guest reaches by giving back memory, and sent at
+   that size. *)
+let vm_test_migrate_stalled_balloon ?(driver = true)
+    ?(guest_memory = stalls_at_96_mib) attempts expected _ =
+  let migrate () =
+    migrate_to_fake_destination ~guest_memory attempts Succeeds
+  in
+  let observed =
+    if driver then
+      with_balloon_active_driver migrate
+    else
+      migrate ()
+  in
+  assert_equal ~msg:"attempts" ~printer:string_of_int (List.length expected)
+    (List.length observed) ;
+  List.iter2
+    (fun size o -> assert_pinned ~guest_memory ~msg:"pinned" size o)
+    expected observed
+
+(* The balloon driver is active and the VM cannot be pinned above the size of
+   its guest, which holds dynamic_max: VM_save fails as before, and the
+   original range is restored *)
+let vm_test_migrate_stalled_balloon_at_dynamic_max _ =
+  with_balloon_active_driver @@ fun () ->
+  let guest_memory = Fun.const (128L ** mib) in
+  let observed =
+    migrate_to_fake_destination ~guest_memory [Accept]
+      (Fails
+         (function Ballooning_timeout_before_migration -> true | _ -> false)
+      )
+  in
+  match observed with
+  | [o] ->
+      assert_pinned ~guest_memory ~msg:"pinned at dynamic_min" (64L ** mib) o
+  | _ ->
+      Alcotest.fail "one attempt expected"
+
+(* Xenops_utils.wait_balloon_driver, with additional-ballooning-timeout 120 s
+   and a clock that advances only while it waits. The balloon driver becomes
+   inactive at [inactive_at], never by default; the memory of the domain at
+   time t is [memory t]. Check that the wait ends at [ends], with
+   Ballooning_timeout_before_migration if [timed_out]. *)
+let vm_test_wait_balloon_driver ?stall_timeout ?may_end_early ?inactive_at
+    memory ~ends ~timed_out _ =
+  let clock = ref 0. in
+  let wait_inactive s =
+    if s <= 0. then Alcotest.fail "a wait of no time" ;
+    match inactive_at with
+    | Some t when t <= !clock +. s ->
+        clock := Float.max !clock t ;
+        true
+    | _ ->
+        clock := !clock +. s ;
+        false
+  in
+  let timed_out' =
+    try
+      Xenops_utils.wait_balloon_driver ?stall_timeout
+        ?may_end_early:(Option.map (fun f () -> f !clock) may_end_early)
+        ~timeout:120.
+        ~now:(fun () -> !clock)
+        ~memory:(fun () -> memory !clock)
+        ~wait_inactive () ;
+      false
+    with Xenopsd_error Ballooning_timeout_before_migration -> true
+  in
+  assert_equal ~msg:"timed out" ~printer:string_of_bool timed_out timed_out' ;
+  assert_equal ~msg:"end of the wait" ~printer:string_of_float ends !clock
+
+(* The memory of a guest that gives back memory at the times at which a
+   Windows guest using most of its memory did, in seconds after it was pinned
+   at dynamic_min, then stalls *)
+let slowly_ballooning t =
+  List.length
+    (List.filter
+       (fun t' -> t' <= t)
+       [1.; 2.; 20.; 25.; 26.; 33.; 44.; 51.; 63.; 64.; 66.; 78.]
+    )
+  |> Int64.of_int
+
+(* Migrate a VM with migration-ballooning-stall-timeout set to [configured],
+   or left at its default, and migration_settle_balloon_driver to [settle],
+   true unless said, and check the stall_timeout of each wait for its balloon
+   driver: [expected], the wait after the pin first, then the one of VM_save,
+   which never has one *)
+let vm_test_migrate_ballooning_waits ?(settle = true) ?configured expected _ =
+  let old = !Xenops_server.migration_ballooning_stall_timeout in
+  Xenops_server.migration_settle_balloon_driver := settle ;
+  Option.iter
+    (( := ) Xenops_server.migration_ballooning_stall_timeout)
+    configured ;
+  Xenops_server_simulator.ballooning_waits := [] ;
+  finally
+    (fun () ->
+      let (_ : fake_observed list) =
+        migrate_to_fake_destination [Complete] Succeeds
+      in
+      let printer l =
+        String.concat "; "
+          (List.map (Option.fold ~none:"None" ~some:string_of_float) l)
+      in
+      assert_equal ~msg:"stall_timeout of the waits" ~printer expected
+        (List.rev !Xenops_server_simulator.ballooning_waits)
+    )
+    (fun () ->
+      Xenops_server.migration_ballooning_stall_timeout := old ;
+      Xenops_server.migration_settle_balloon_driver := false
+    )
+
+(* A memory sampler that must not be called *)
+let no_memory _ = Alcotest.fail "the memory of the domain was read"
+
+(* A guest that cannot grow above 60 MiB, below dynamic_min, whose driver
+   stays active: the VM is not pinned again below dynamic_min, which the
+   destination would not expect, and VM_save fails as before *)
+let vm_test_migrate_stalled_below_dynamic_min _ =
+  with_balloon_active_driver @@ fun () ->
+  Xenops_server_simulator.dynamic_ranges := [] ;
+  let (_ : fake_observed list) =
+    migrate_to_fake_destination
+      ~guest_memory:(Fun.const (60L ** mib))
+      [Accept]
+      (Fails
+         (function Ballooning_timeout_before_migration -> true | _ -> false)
+      )
+  in
+  let pins =
+    List.rev !Xenops_server_simulator.dynamic_ranges
+    |> List.filter (fun (min, max) -> min = max)
+    |> List.map fst
+  in
+  let printer l = String.concat "; " (List.map Int64.to_string l) in
+  assert_equal ~msg:"pins" ~printer [64L ** mib] pins
+
+(* A check that must not be called *)
+let not_asked _ = Alcotest.fail "may_end_early was called"
+
+(* With migration-ballooning-stall-timeout [stall_timeout], or its default
+   (0), migrate a VM with
+   the balloon driver of the Windows PV drivers whose guest holds
+   [schedule t] at the time t, on the clock of the simulator, which starts
+   when the VM is pinned, or its target if that is more: a driver that gives
+   back memory at its own pace, and takes any memory at once. Return whether
+   the VM was migrated away, the sizes it was pinned at, in MiB, and when the
+   migration ended, on that clock; check that it was sent at the last pin. *)
+let migrate_slow_driver ?stall_timeout schedule =
+  let old = !Xenops_server.migration_ballooning_stall_timeout in
+  Option.iter
+    (( := ) Xenops_server.migration_ballooning_stall_timeout)
+    stall_timeout ;
+  finally
+    (fun () ->
+      with_balloon_active_driver @@ fun () ->
+      Xenops_server_simulator.dynamic_ranges := [] ;
+      let guest_memory target =
+        Int64.max target (schedule !Xenops_server_simulator.clock)
+      in
+      let migrated = ref false in
+      let observed =
+        migrate_to_fake_destination ~guest_memory [Receive] (Observe migrated)
+      in
+      let pins =
+        List.rev !Xenops_server_simulator.dynamic_ranges
+        |> List.filter (fun (min, max) -> min = max)
+        |> List.map fst
+      in
+      (* memory_limit is read before VM_save waits, while the guest may
+         still give back memory *)
+      ( match (observed, List.rev pins) with
+      | [o], last :: _ ->
+          let printer (min, max) = Printf.sprintf "(%Ld, %Ld)" min max in
+          assert_equal ~msg:"sent at the last pin" ~printer (last, last)
+            o.pinned
+      | _ ->
+          Alcotest.fail "one attempt expected"
+      ) ;
+      ( !migrated
+      , List.map (fun p -> Int64.div p mib) pins
+      , !Xenops_server_simulator.clock
+      )
+    )
+    (fun () -> Xenops_server.migration_ballooning_stall_timeout := old)
+
+(* Check [migrate_slow_driver]: the VM is migrated away if [migrated], after
+   being pinned at each of [pins] (MiB), and the migration ends at [ends] *)
+let vm_test_migrate_slow_driver ?stall_timeout schedule ~migrated ~pins ~ends _
+    =
+  let migrated', pins', ends' = migrate_slow_driver ?stall_timeout schedule in
+  let printer l = String.concat "; " (List.map Int64.to_string l) in
+  assert_equal ~msg:"pins" ~printer pins pins' ;
+  assert_equal ~msg:"migrated" ~printer:string_of_bool migrated migrated' ;
+  assert_equal ~msg:"end" ~printer:string_of_float ends ends'
+
+(* A guest that holds dynamic_max (128 MiB) for 84 s after it is pinned, then
+   gives back 512 KiB every second from 85 s, as a loaded Windows guest pinned
+   at dynamic_min did on XCP-ng 8.3 *)
+let shrinks_after_84_s t =
+  if t < 84. then
+    128L ** mib
+  else
+    Int64.sub (128L ** mib)
+      (Int64.mul (Int64.of_float (t -. 84.)) (Int64.div mib 2L))
+
+(* A guest that gives back [mib] MiB 25 s after it is pinned, then stalls *)
+let gives_back_at_25_s mib' t =
+  if t < 25. then
+    128L ** mib
+  else
+    Int64.sub (128L ** mib) mib'
+
+(* Ending the first wait early never makes a migration fail that the whole
+   wait would have let succeed: for guests that give back memory at random
+   times, also after long stalls, from dynamic_max or below, sometimes down to
+   dynamic_min, a migration that succeeds without the stall timeout also
+   succeeds with it, 20 s or 30 s. Some of them end earlier with it. *)
+let vm_test_migrate_stall_timeout_never_hurts _ =
+  let random = Random.State.make [|17|] in
+  let schedules =
+    List.init 40 (fun _ ->
+        let start =
+          [|128L; 128L; 128L; 127L; 120L; 100L|].(Random.State.int random 6)
+        and steps =
+          List.init (Random.State.int random 6) (fun _ ->
+              ( float_of_int (Random.State.int random 240)
+              , Int64.of_int (1 + Random.State.int random 30)
+              )
+          )
+        in
+        fun t ->
+          List.fold_left
+            (fun m (t', step) ->
+              if t' <= t then
+                Int64.sub m step
+              else
+                m
+            )
+            start steps
+          |> Int64.max 1L
+          |> Int64.mul mib
+    )
+  in
+  let earlier = ref 0 in
+  List.iteri
+    (fun i schedule ->
+      let migrated, _, ends = migrate_slow_driver ~stall_timeout:0. schedule in
+      List.iter
+        (fun stall_timeout ->
+          let migrated', _, ends' =
+            migrate_slow_driver ~stall_timeout schedule
+          in
+          if migrated && not migrated' then
+            Alcotest.failf
+              "schedule %d: migrated without the stall timeout, not with %.0f s"
+              i stall_timeout ;
+          if migrated' && ends' < ends then incr earlier
+        )
+        [20.; 30.]
+    )
+    schedules ;
+  if !earlier = 0 then Alcotest.fail "no migration ended earlier"
+
+(* The balloon driver is active, and the guest's size, computed with a
+   memory-offset [offset_error] too high, is within 256 KiB of dynamic_max:
+   the VM is not pinned again, at dynamic_max, which could be what the driver
+   holds; VM_save fails as before *)
+let vm_test_migrate_stalled_balloon_near_dynamic_max ?(offset_error = 0L) guest
+    _ =
+  with_balloon_active_driver ~offset_error @@ fun () ->
+  let guest_memory = Fun.const guest in
+  let observed =
+    migrate_to_fake_destination ~guest_memory [Accept]
+      (Fails
+         (function Ballooning_timeout_before_migration -> true | _ -> false)
+      )
+  in
+  match observed with
+  | [o] ->
+      assert_pinned ~guest_memory ~msg:"pinned at dynamic_min" (64L ** mib) o
+  | _ ->
+      Alcotest.fail "one attempt expected"
+
+(* With migration_settle_balloon_driver false, the default, a stalled guest
+   whose balloon driver is active is not pinned again: VM_save fails as
+   before, and the original range is restored *)
+let vm_test_migrate_stalled_balloon_by_default _ =
+  with_balloon_active_driver ~settle:false @@ fun () ->
+  let guest_memory = stalls_at_96_mib in
+  let observed =
+    migrate_to_fake_destination ~guest_memory [Accept]
+      (Fails
+         (function Ballooning_timeout_before_migration -> true | _ -> false)
+      )
+  in
+  match observed with
+  | [o] ->
+      assert_pinned ~guest_memory ~msg:"pinned at dynamic_min" (64L ** mib) o
+  | _ ->
+      Alcotest.fail "one attempt expected"
+
+(* A pin that fails after it changed the range, as when squeezed fails to
+   rebalance: the migration fails, and the original range is restored *)
+let vm_test_migrate_pin_fails _ =
+  Xenops_server_simulator.fail_next_range := true ;
+  finally
+    (fun () ->
+      let (_ : fake_observed list) =
+        migrate_to_fake_destination []
+          (Fails (function Internal_error _ -> true | _ -> false))
+      in
+      ()
+    )
+    (fun () -> Xenops_server_simulator.fail_next_range := false)
+
+(* A failure after the source suspended and renamed the VM, at the last
+   synchronisation point: no range is restored, although a VM has the
+   original id again, as on a destination on the same host *)
+let vm_test_migrate_fails_after_save _ =
+  let (_ : fake_observed list) =
+    finally
+      (fun () ->
+        migrate_to_fake_destination
+          [Fail_after_save (Internal_error "test")]
+          (Fails_suspended (function Internal_error _ -> true | _ -> false))
+      )
+      (fun () ->
+        (* VM_save renamed the VM before the failure *)
+        List.iter
+          (fun ((vm : Vm.t), _) ->
+            (try Client.VM.remove dbg vm.Vm.id with Xenopsd_error _ -> ()) ;
+            if Xenops_server_simulator.DB.exists vm.Vm.id then
+              Xenops_server_simulator.DB.delete vm.Vm.id
+          )
+          (Client.VM.list dbg ())
+      )
+  in
+  ()
+
+(* By default, a guest that holds dynamic_max (128 MiB) while pinned at
+   dynamic_min (120 MiB), with its driver active, until 150 s, then shrinks:
+   its size computed with a memory-offset [offset_error] too high is too close
+   to dynamic_max for a pin 1 MiB above it, so the VM stays pinned at
+   dynamic_min after the first wait, and VM_save, which waits until 240 s,
+   sees the guest finish at 150 s *)
+let vm_test_migrate_holds_dynamic_max_until_150_s ~offset_error _ =
+  with_balloon_active_driver ~offset_error @@ fun () ->
+  Xenops_server_simulator.dynamic_ranges := [] ;
+  let guest_memory target =
+    Int64.max target
+      ( if !Xenops_server_simulator.clock < 150. then
+          128L ** mib
+        else
+          120L ** mib
+      )
+  in
+  let observed =
+    migrate_to_fake_destination
+      ~customise:(fun vm -> {vm with Vm.memory_dynamic_min= 120L ** mib})
+      ~guest_memory [Complete] Succeeds
+  in
+  let pins =
+    List.rev !Xenops_server_simulator.dynamic_ranges
+    |> List.filter (fun (min, max) -> min = max)
+    |> List.map fst
+  in
+  let printer l = String.concat "; " (List.map Int64.to_string l) in
+  assert_equal ~msg:"pins" ~printer [120L ** mib] pins ;
+  assert_equal ~msg:"end" ~printer:string_of_float 150.
+    !Xenops_server_simulator.clock ;
+  match observed with [_] -> () | _ -> Alcotest.fail "one attempt expected"
+
 module type DEVICE = sig
   type t
 
@@ -1034,6 +1763,253 @@ let _ =
         )
       ; ("vif_remove_running", `Quick, VifDeviceTests.remove_running)
       ; ("vm_test_suspend_resume", `Quick, vm_test_suspend_resume)
+      ; ( "vm_test_migrate_failure_restores_memory"
+        , `Quick
+        , vm_test_migrate_failure_restores_memory ~cancel:false
+        )
+      ; ( "vm_test_migrate_cancel_restores_memory"
+        , `Quick
+        , vm_test_migrate_failure_restores_memory ~cancel:true
+        )
+      ; ( "vm_test_migrate_stalled_balloon"
+        , `Quick
+        , vm_test_migrate_stalled_balloon [Complete] [97L ** mib]
+        )
+      ; ( "vm_test_migrate_stalled_balloon_by_default"
+        , `Quick
+        , vm_test_migrate_stalled_balloon_by_default
+        )
+      ; ( "vm_test_migrate_balloon_reaches_dynamic_min"
+        , `Quick
+        , vm_test_migrate_stalled_balloon ~guest_memory:Fun.id [Complete]
+            [64L ** mib]
+        )
+      ; ( "vm_test_migrate_stalled_balloon_at_dynamic_max"
+        , `Quick
+        , vm_test_migrate_stalled_balloon_at_dynamic_max
+        )
+      ; ( "vm_test_migrate_stalled_balloon_256_kib_below_dynamic_max"
+        , `Quick
+        , vm_test_migrate_stalled_balloon_near_dynamic_max
+            (Int64.sub (128L ** mib) (256L ** 1024L))
+        )
+      ; ( "vm_test_migrate_stalled_balloon_half_a_mib_below_dynamic_max"
+        , `Quick
+        , vm_test_migrate_stalled_balloon
+            ~guest_memory:
+              (Int64.max (Int64.sub (128L ** mib) (Int64.div mib 2L)))
+            [Complete]
+            [128L ** mib]
+        )
+      ; ( "vm_test_migrate_stalled_balloon_at_dynamic_max_offset_256_kib_high"
+        , `Quick
+        , vm_test_migrate_stalled_balloon_near_dynamic_max
+            ~offset_error:(256L ** 1024L) (128L ** mib)
+        )
+      ; ("vm_test_migrate_pin_fails", `Quick, vm_test_migrate_pin_fails)
+      ; ( "vm_test_migrate_fails_after_save"
+        , `Quick
+        , vm_test_migrate_fails_after_save
+        )
+      ; ( "vm_test_migrate_stalled_balloon_without_driver"
+        , `Quick
+        , vm_test_migrate_stalled_balloon ~driver:false [Complete] [64L ** mib]
+        )
+      ; ( "vm_test_wait_balloon_driver_stalled"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20. (Fun.const 0L)
+            ~ends:20. ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_stalls_later"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20.
+            (fun t -> Int64.of_float (Float.min 5. t))
+            ~ends:25. ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_slowly_ballooning"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20. slowly_ballooning
+            ~ends:98. ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_slowly_ballooning_finishes"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20. ~inactive_at:90.
+            slowly_ballooning ~ends:90. ~timed_out:false
+        )
+      ; ( "vm_test_wait_balloon_driver_finishes"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20. ~inactive_at:7.5
+            (Fun.const 0L) ~ends:7.5 ~timed_out:false
+        )
+      ; ( "vm_test_wait_balloon_driver_still_ballooning"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20. Int64.of_float
+            ~ends:120. ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_changes_at_the_stall_timeout"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20.
+            (fun t ->
+              if t >= 20. then
+                1L
+              else
+                0L
+            )
+            ~ends:40. ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_slowly_ballooning_30_s"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:30. slowly_ballooning
+            ~ends:108. ~timed_out:true
+        )
+      ; ( "vm_test_migrate_ballooning_waits_default"
+        , `Quick
+        , vm_test_migrate_ballooning_waits [None; None]
+        )
+      ; ( "vm_test_migrate_ballooning_waits_configured"
+        , `Quick
+        , vm_test_migrate_ballooning_waits ~configured:7. [Some 7.; None]
+        )
+      ; ( "vm_test_migrate_ballooning_waits_configured_without_settle"
+        , `Quick
+        , vm_test_migrate_ballooning_waits ~settle:false ~configured:7.
+            [None; None]
+        )
+      ; ( "vm_test_migrate_ballooning_waits_without_stall_timeout"
+        , `Quick
+        , vm_test_migrate_ballooning_waits ~configured:0. [None; None]
+        )
+      ; ( "vm_test_wait_balloon_driver_without_stall_timeout"
+        , `Quick
+        , vm_test_wait_balloon_driver no_memory ~ends:120. ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_stalled_may_not_end"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20.
+            ~may_end_early:(Fun.const false) (Fun.const 0L) ~ends:120.
+            ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_stalled_may_end_after_a_refusal"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20.
+            ~may_end_early:(fun t -> t >= 50.)
+            (Fun.const 0L) ~ends:50. ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_stalled_may_end_later"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20.
+            ~may_end_early:(fun t -> t >= 60.)
+            (Fun.const 0L) ~ends:60. ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_not_asked_while_ballooning"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20.
+            ~may_end_early:not_asked Int64.of_float ~ends:120. ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_not_asked_before_the_stall_timeout"
+        , `Quick
+        , vm_test_wait_balloon_driver ~stall_timeout:20.
+            ~may_end_early:(fun t ->
+              if t < 20. then
+                not_asked ()
+              else
+                true
+            )
+            (Fun.const 0L) ~ends:20. ~timed_out:true
+        )
+      ; ( "vm_test_wait_balloon_driver_not_asked_without_stall_timeout"
+        , `Quick
+        , vm_test_wait_balloon_driver ~may_end_early:not_asked no_memory
+            ~ends:120. ~timed_out:true
+        )
+      ; ( "vm_test_migrate_at_dynamic_max_shrinks_after_84_s_stall_20_s"
+        , `Quick
+        , vm_test_migrate_slow_driver ~stall_timeout:20. shrinks_after_84_s
+            ~migrated:true ~pins:[64L; 111L] ~ends:120.
+        )
+      ; ( "vm_test_migrate_at_dynamic_max_shrinks_after_84_s_stall_30_s"
+        , `Quick
+        , vm_test_migrate_slow_driver ~stall_timeout:30. shrinks_after_84_s
+            ~migrated:true ~pins:[64L; 111L] ~ends:120.
+        )
+      ; ( "vm_test_migrate_at_dynamic_max_shrinks_after_84_s_without_stall"
+        , `Quick
+        , vm_test_migrate_slow_driver ~stall_timeout:0. shrinks_after_84_s
+            ~migrated:true ~pins:[64L; 111L] ~ends:120.
+        )
+      ; ( "vm_test_migrate_gives_back_2_mib_then_stalls_20_s"
+        , `Quick
+        , vm_test_migrate_slow_driver ~stall_timeout:20.
+            (gives_back_at_25_s (2L ** mib))
+            ~migrated:true ~pins:[64L; 127L] ~ends:45.
+        )
+      ; ( "vm_test_migrate_gives_back_2_mib_then_stalls_30_s"
+        , `Quick
+        , vm_test_migrate_slow_driver ~stall_timeout:30.
+            (gives_back_at_25_s (2L ** mib))
+            ~migrated:true ~pins:[64L; 127L] ~ends:55.
+        )
+      ; ( "vm_test_migrate_gives_back_2_mib_then_stalls_without_stall"
+        , `Quick
+        , vm_test_migrate_slow_driver ~stall_timeout:0.
+            (gives_back_at_25_s (2L ** mib))
+            ~migrated:true ~pins:[64L; 127L] ~ends:120.
+        )
+      ; ( "vm_test_migrate_gives_back_1_mib_then_stalls_20_s"
+        , `Quick
+        , vm_test_migrate_slow_driver ~stall_timeout:20.
+            (gives_back_at_25_s mib) ~migrated:true ~pins:[64L; 128L] ~ends:45.
+        )
+      ; ( "vm_test_migrate_gives_back_half_a_mib_then_stalls_20_s"
+        , `Quick
+        , vm_test_migrate_slow_driver ~stall_timeout:20.
+            (gives_back_at_25_s (Int64.div mib 2L))
+            ~migrated:true ~pins:[64L; 128L] ~ends:45.
+        )
+      ; ( "vm_test_migrate_at_dynamic_max_never_shrinks_stall_20_s"
+        , `Quick
+        , vm_test_migrate_slow_driver ~stall_timeout:20.
+            (Fun.const (128L ** mib))
+            ~migrated:false ~pins:[64L] ~ends:240.
+        )
+      ; ( "vm_test_migrate_at_dynamic_max_never_shrinks_stall_30_s"
+        , `Quick
+        , vm_test_migrate_slow_driver ~stall_timeout:30.
+            (Fun.const (128L ** mib))
+            ~migrated:false ~pins:[64L] ~ends:240.
+        )
+      ; ( "vm_test_migrate_at_dynamic_max_shrinks_after_84_s_by_default"
+        , `Quick
+        , vm_test_migrate_slow_driver shrinks_after_84_s ~migrated:true
+            ~pins:[64L; 111L] ~ends:120.
+        )
+      ; ( "vm_test_migrate_gives_back_2_mib_then_stalls_by_default"
+        , `Quick
+        , vm_test_migrate_slow_driver
+            (gives_back_at_25_s (2L ** mib))
+            ~migrated:true ~pins:[64L; 127L] ~ends:120.
+        )
+      ; ( "vm_test_migrate_stalled_below_dynamic_min"
+        , `Quick
+        , vm_test_migrate_stalled_below_dynamic_min
+        )
+      ; ( "vm_test_migrate_holds_dynamic_max_until_150_s"
+        , `Quick
+        , vm_test_migrate_holds_dynamic_max_until_150_s ~offset_error:0L
+        )
+      ; ( "vm_test_migrate_holds_dynamic_max_until_150_s_offset_a_page_high"
+        , `Quick
+        , vm_test_migrate_holds_dynamic_max_until_150_s ~offset_error:4096L
+        )
+      ; ( "vm_test_migrate_holds_dynamic_max_until_150_s_offset_256_kib_high"
+        , `Quick
+        , vm_test_migrate_holds_dynamic_max_until_150_s
+            ~offset_error:(256L ** 1024L)
+        )
+      ; ( "vm_test_migrate_stall_timeout_never_hurts"
+        , `Quick
+        , vm_test_migrate_stall_timeout_never_hurts
+        )
       ; ("ionice_qos_scheduler", `Quick, ionice_qos_scheduler)
       ; ("ionice_output", `Quick, ionice_output)
       ; ("barrier_ordering", `Quick, barrier_ordering)
