@@ -704,11 +704,19 @@ functor
         TaskHelper.assert_op_valid ~__context task ;
         let local_fn = cancel ~task in
         let remote_fn = Client.Task.cancel ~task in
-        let forwarded_to = Db.Task.get_forwarded_to ~__context ~self:task in
-        if Db.is_valid_ref __context forwarded_to then
-          do_op_on ~local_fn ~__context
-            ~host:(Db.Task.get_forwarded_to ~__context ~self:task)
-            ~remote_fn
+        (* A task that a pool member created for itself, such as the
+           subtask of an InternalAsync call, is not forwarded: cancel
+           it on the host it runs on, the only one that knows its
+           xenopsd or storage task. *)
+        let host =
+          let forwarded_to = Db.Task.get_forwarded_to ~__context ~self:task in
+          if Db.is_valid_ref __context forwarded_to then
+            forwarded_to
+          else
+            Db.Task.get_resident_on ~__context ~self:task
+        in
+        if Db.is_valid_ref __context host then
+          do_op_on ~local_fn ~__context ~host ~remote_fn
         else
           local_fn ~__context
     end

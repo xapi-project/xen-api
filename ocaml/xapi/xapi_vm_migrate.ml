@@ -1795,7 +1795,9 @@ let migrate_send' ~__context ~vm ~dest ~live:_ ~vdi_map ~vdi_format_map ~vif_map
          be no (clean) way back from this point, due to these destructive
          changes, so we don't want user intervention e.g. task cancellation.
       *)
-      TaskHelper.exn_if_cancelling ~__context ;
+      if TaskHelper.is_cancelling ~__context then
+        info "vm.migrate_send: VM %s: ignoring cancellation that came too late"
+          vm_uuid ;
       TaskHelper.set_not_cancellable ~__context ;
       XenAPI.VM.pool_migrate_complete ~rpc:remote.rpc ~session_id:remote.session
         ~vm:new_vm ~host:remote.dest_host ;
