@@ -26,9 +26,24 @@ open D
 let db_GC_TIMER = 30.0
 
 (* Toggle this to false when using the HA system for liveness *)
-let use_host_heartbeat_for_liveness = ref true
+let heartbeat_liveness = ref true
 
-let use_host_heartbeat_for_liveness_m = Mutex.create ()
+let heartbeat_liveness_m = Mutex.create ()
+
+let set_heartbeat_liveness value =
+  with_lock heartbeat_liveness_m (fun () -> heartbeat_liveness := value)
+
+let enable_heartbeat_liveness () = set_heartbeat_liveness true
+
+let disable_heartbeat_liveness () = set_heartbeat_liveness false
+
+let heartbeat_liveness_enabled () =
+  with_lock heartbeat_liveness_m (fun () -> !heartbeat_liveness)
+
+(* Runs [f] if heartbeat liveness is enabled, with the lock held so that it
+   cannot be disabled meanwhile *)
+let when_heartbeat_liveness f =
+  with_lock heartbeat_liveness_m (fun () -> if !heartbeat_liveness then f ())
 
 let host_heartbeat_table : (API.ref_host, Clock.Timer.t) Hashtbl.t =
   Hashtbl.create 16
@@ -76,7 +91,7 @@ let detect_clock_skew ~__context host skew =
     Hashtbl.remove already_sent_clock_skew_warnings host
 
 (* Master compares the database with the in-memory host heartbeat table and sets the live flag accordingly.
-   Called with the use_host_heartbeat_for_liveness_m and use_host_heartbeat_for_liveness is true (ie non-HA mode) *)
+   Called through when_heartbeat_liveness (ie non-HA mode) *)
 let check_host_liveness ~__context =
   (* CA-16351: when performing the initial GC pass on first boot there won't be a localhost *)
   let localhost = try Helpers.get_localhost ~__context with _ -> Ref.null in
@@ -237,31 +252,25 @@ let detect_rolling_upgrade ~__context =
 (* Act as if [host] stopped heartbeating long ago, so that it is marked not
    live now rather than after host_assumed_dead_interval. No-op under HA. *)
 let expire_host_heartbeat ~__context host =
-  with_lock use_host_heartbeat_for_liveness_m (fun () ->
-      if !use_host_heartbeat_for_liveness then (
-        with_lock host_table_m (fun () ->
-            Hashtbl.replace host_heartbeat_table host
-              (Clock.Timer.start ~duration:Mtime.Span.zero)
-        ) ;
-        check_host_liveness ~__context
-      )
+  when_heartbeat_liveness (fun () ->
+      with_lock host_table_m (fun () ->
+          Hashtbl.replace host_heartbeat_table host
+            (Clock.Timer.start ~duration:Mtime.Span.zero)
+      ) ;
+      check_host_liveness ~__context
   )
 
 (* A host has asked to tickle its heartbeat to keep it alive (if we're using that
    mechanism for host liveness). *)
 let tickle_heartbeat ~__context host stuff =
   (* debug "Tickling heartbeat for host: %s stuff = [ %s ]" (Ref.string_of host) (String.concat ";" (List.map (fun (a, b) -> a ^ "=" ^ b) stuff)); *)
-  let use_host_heartbeat_for_liveness =
-    with_lock use_host_heartbeat_for_liveness_m (fun () ->
-        !use_host_heartbeat_for_liveness
-    )
-  in
+  let liveness_enabled = heartbeat_liveness_enabled () in
   with_lock host_table_m (fun () ->
       (* When a host is going down it will send a negative heartbeat *)
       if List.mem_assoc _shutting_down stuff then (
         Hashtbl.remove host_skew_table host ;
         let reason = Xapi_hooks.reason__clean_shutdown in
-        if use_host_heartbeat_for_liveness then
+        if liveness_enabled then
           Xapi_host_helpers.mark_host_as_dead ~__context ~host ~reason
       ) else (
         Hashtbl.replace host_heartbeat_table host
@@ -275,8 +284,7 @@ let tickle_heartbeat ~__context host stuff =
             Hashtbl.replace host_skew_table host skew
           with _ -> ()
       )
-  ) ;
-  []
+  )
 
 let single_pass () =
   Server_helpers.exec_with_new_task "DB GC" (fun __context ->
@@ -288,10 +296,7 @@ let single_pass () =
           in
           List.iter time_one Db_gc_util.gc_subtask_list
       ) ;
-      with_lock use_host_heartbeat_for_liveness_m (fun () ->
-          if !use_host_heartbeat_for_liveness then
-            check_host_liveness ~__context
-      ) ;
+      when_heartbeat_liveness (fun () -> check_host_liveness ~__context) ;
       (* Note that we don't hold the DB lock, because we *)
       (* want to use the CLI from external script hooks: *)
       detect_rolling_upgrade ~__context
@@ -349,8 +354,8 @@ let start_heartbeat_thread () =
           else
             while true do
               try
-                Helpers.call_emergency_mode_functions address
-                  (fun rpc session_id ->
+                Helpers.call_emergency_mode_functions ~use_stunnel_cache:true
+                  address (fun rpc session_id ->
                     while true do
                       try
                         send_one_heartbeat ~__context rpc session_id ;

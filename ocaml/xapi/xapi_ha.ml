@@ -866,9 +866,7 @@ module Monitor = struct
                 Thread.delay !Xapi_globs.ha_monitor_interval
             done ;
             debug "Re-enabling host heartbeat" ;
-            with_lock Db_gc.use_host_heartbeat_for_liveness_m (fun () ->
-                Db_gc.use_host_heartbeat_for_liveness := true
-            ) ;
+            Db_gc.enable_heartbeat_liveness () ;
             debug "Stopping reading per-host HA stats" ;
             log_and_ignore_exn Rrdd.HA.disable ;
             debug "HA background thread told to stop"
@@ -895,9 +893,7 @@ module Monitor = struct
       "Disabling old heartbeat; live flag will be driven directly from xHA \
        liveset" ;
     (* NB in the xapi startup case this will prevent the db_gc.single_pass from setting any live flags *)
-    with_lock Db_gc.use_host_heartbeat_for_liveness_m (fun () ->
-        Db_gc.use_host_heartbeat_for_liveness := false
-    ) ;
+    Db_gc.disable_heartbeat_liveness () ;
     with_lock thread_m (fun () ->
         match !thread with
         | Some _ ->
