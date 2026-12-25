@@ -65,6 +65,8 @@ let vcpu_unrestricted = "vcpu-unrestricted"
 
 let hvm_pirq = "hvm-pirq"
 
+let max_grant_version = "max_grant_version"
+
 let tpm_version = "tpm_version"
 
 (* The default value of device model should be set as
@@ -109,6 +111,7 @@ let filtered_flags =
   ; nested_virt
   ; vcpu_unrestricted
   ; hvm_pirq
+  ; max_grant_version
   ]
 
 (* Other keys we might want to write to the platform map. *)
