@@ -1768,7 +1768,12 @@ module Xenopsd_metadata = struct
            running"
           id
     | Xenopsd_error (Does_not_exist _) ->
-        debug "Metadata for VM %s was already removed" id
+        debug "Metadata for VM %s was already removed" id ;
+        (* xenopsd no longer knows the VM (e.g. it already removed it after
+           migrating it away), so the caches are stale: drop them too, or a
+           later migration back to this host would be compared against them *)
+        Xenops_cache.unregister id ;
+        Xapi_cache.unregister id
 
   (* Unregisters a VM with xenopsd, and cleans up metadata and caches *)
   let pull ~__context id =
