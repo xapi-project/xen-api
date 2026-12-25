@@ -87,7 +87,6 @@ let fix_cookie = function
       in
       List.map split_pair cookies
 
-(* Transmits [req] and [s] to the service listening on [path] *)
 let hand_over_connection req s path =
   try
     debug "hand_over_connection %s %s to %s"
@@ -107,12 +106,7 @@ let hand_over_connection req s path =
           req.Http.Request.close <- true ;
           None
         ) else
-          let response = Http_client.response_of_fd control_fd in
-          match response with
-          | Some res ->
-              res.Http.Response.task
-          | None ->
-              None
+          Http_client.response_of_fd control_fd
       )
       (fun () -> Unix.close control_fd)
   with e ->

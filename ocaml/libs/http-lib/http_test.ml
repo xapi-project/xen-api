@@ -299,6 +299,36 @@ module Header = struct
   let tests = [("read http header", `Quick, test_read_http_request_header)]
 end
 
+module Request = struct
+  (* xapi hands requests over to other daemons, which can be of another version
+     while packages are being updated *)
+  let test_keep_alive_timeout_compatibility () =
+    let update f =
+      match
+        Http.Request.(rpc_of_t {empty with keep_alive_timeout= Some 30})
+      with
+      | Rpc.Dict fields ->
+          Http.Request.t_of_rpc (Rpc.Dict (f fields))
+      | _ ->
+          Alcotest.fail "a request must be marshalled to a dictionary"
+    in
+    let check name expected req =
+      Alcotest.(check (option int))
+        name expected req.Http.Request.keep_alive_timeout
+    in
+    check "field preserved" (Some 30) (update Fun.id) ;
+    check "field missing" None (update (List.remove_assoc "keep_alive_timeout")) ;
+    check "unknown field" (Some 30) (update (List.cons ("unknown", Rpc.Int 1L)))
+
+  let tests =
+    [
+      ( "keep_alive_timeout compatibility"
+      , `Quick
+      , test_keep_alive_timeout_compatibility
+      )
+    ]
+end
+
 let () =
   Alcotest.run "Test HTTP library"
     [
@@ -306,4 +336,5 @@ let () =
     ; ("Radix tree", Radix.tests)
     ; ("URL", URL.tests)
     ; ("Header", Header.tests)
+    ; ("Request", Request.tests)
     ]

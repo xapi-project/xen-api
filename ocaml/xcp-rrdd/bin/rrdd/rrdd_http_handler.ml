@@ -204,12 +204,21 @@ let get_rrd_updates_handler (req : Http.Request.t) (s : Unix.file_descr) _ =
   let reply =
     get_host_stats ~json ~start ~interval ~cfopt ~is_host ~vm_uuids ~sr_uuids ()
   in
+  let keep_alive = not req.Http.Request.close in
+  let keep_alive_header =
+    match req.Http.Request.keep_alive_timeout with
+    | Some timeout when keep_alive ->
+        [Printf.sprintf "Keep-Alive: timeout=%d" timeout]
+    | _ ->
+        []
+  in
   let headers =
     List.concat
       [
         Http.http_200_ok_with_content
           (Int64.of_int (String.length reply))
-          ~version:"1.1" ~keep_alive:true ()
+          ~version:"1.1" ~keep_alive ()
+      ; keep_alive_header
       ; [
           content_type json
         ; "Access-Control-Allow-Origin: *"
