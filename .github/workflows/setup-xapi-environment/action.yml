@@ -14,7 +14,7 @@ runs:
     - name: Pull configuration from xs-opam
       shell: bash
       run: |
-        curl --fail --silent https://raw.githubusercontent.com/xapi-project/xs-opam/master/tools/xs-opam-ci.env | cut -f2 -d " " > .env
+        curl --fail --silent --retry 3 --retry-delay 5 --retry-all-errors https://raw.githubusercontent.com/xapi-project/xs-opam/master/tools/xs-opam-ci.env | cut -f2 -d " " > .env
         cat /etc/os-release
 
     - name: Download XE_SR_ERRORCODES.xml
