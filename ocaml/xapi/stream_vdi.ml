@@ -27,6 +27,12 @@ module D = Debug.Make (struct let name = "stream_vdi" end)
 
 open D
 
+(** Versions refer to [Importexport.version.export_vsn]. *)
+type checksum_state =
+  | Trailing_only of (string * string) list (* version 0, computed checksums *)
+  | Inline_and_trailing (* version 1 *)
+  | Inline_only (* version 2 and standalone VDI TAR archives *)
+
 (** Inside the tar we divide each VDI into small 'chunk_size' blocks: *)
 let chunk_size = Int64.mul 1024L 1024L
 
@@ -53,15 +59,9 @@ let with_open_vdi __context rpc session_id vdi_ref mode flags perms f =
       finally (fun () -> f ofd dom0_path) (fun () -> Unix.close ofd)
   )
 
-(** Used to sort VDI prefixes into a canonical order for streaming. Currently lexicographic
-    sort on the externalised reference (used as a 'directory name') *)
-let vdi_ordering (a, _, _) (b, _, _) = compare a b
-
-(** Lock a bunch of VDIs and then call <f> with them sorted via <vdi_ordering>
-    the function 'f' is responsible for doing attach/activate then deactivate/detach at the end *)
-let for_each_vdi __context f prefix_vdis =
-  let sorted_prefix_vdis = List.sort vdi_ordering prefix_vdis in
-  List.iter f sorted_prefix_vdis
+(** Both ends stream VDIs in lexicographic order of their TAR directory names. *)
+let sort_vdis (vdis : vdi list) =
+  List.sort (fun (a, _, _) (b, _, _) -> String.compare a b) vdis
 
 (** Represent the progress made streaming a set of disks *)
 type progress = {
@@ -465,15 +465,14 @@ let send_one ofd (__context : Context.t) rpc session_id progress refresh_session
   ) ;
   debug "Finished streaming VDI"
 
-(** Stream a set of VDIs split into chunks in a tar format in a defined order. Return an
-    association list mapping tar filename -> string (containing the SHA1 checksums) *)
+(** Stream a set of VDIs split into chunks in a tar archive. *)
 let send_all refresh_session ofd ~__context rpc session_id
     (prefix_vdis : vdi list) =
   TaskHelper.set_cancellable ~__context ;
   let progress = new_progress_record __context prefix_vdis in
-  for_each_vdi __context
+  List.iter
     (send_one ofd __context rpc session_id progress refresh_session)
-    prefix_vdis
+    (sort_vdis prefix_vdis)
 
 exception Invalid_checksum of string
 
@@ -522,18 +521,12 @@ let verify_inline_checksum ifd file_name buffer =
 
 (** Return the computed checksums only for archives without inline checksums. *)
 let recv_all_vdi refresh_session ifd (__context : Context.t) rpc session_id
-    ~has_inline_checksums ~force prefix_vdis =
+    ~checksum_state ~force prefix_vdis =
   TaskHelper.set_cancellable ~__context ;
   let progress = new_progress_record __context prefix_vdis in
-  let checksum_table =
-    if has_inline_checksums then
-      None
-    else
-      Some (ref [])
-  in
   let firstchunklength = ref (-1) in
   let zerochunkstring = ref Bytes.empty in
-  let recv_one ifd (__context : Context.t) (prefix, vdi_ref, size) =
+  let recv_one checksum_state (prefix, vdi_ref, size) =
     let vdi_skip_zeros =
       not (Sm_fs_ops.must_write_zeroes_into_new_vdi ~__context vdi_ref)
     in
@@ -547,10 +540,13 @@ let recv_all_vdi refresh_session ifd (__context : Context.t) rpc session_id
     with_open_vdi __context rpc session_id vdi_ref `RW [Unix.O_WRONLY] 0o644
       (fun ofd _ ->
         let reusable_buffer = Bytes.make (Int64.to_int chunk_size) '\000' in
-        let rec stream_from (last_suffix : string) (offset : int64) =
+        let rec stream_from (last_suffix : string) (offset : int64)
+            checksum_state =
           refresh_session () ;
           let remaining = Int64.sub size offset in
-          if remaining > 0L then (
+          if remaining <= 0L then (
+            Unix.fsync ofd ; checksum_state
+          ) else
             let hdr = Tar_unix.get_next_header ifd in
             let file_name = hdr.Tar.Header.file_name in
             let length = hdr.Tar.Header.file_size in
@@ -606,30 +602,39 @@ let recv_all_vdi refresh_session ifd (__context : Context.t) rpc session_id
             Tar_helpers.skip ifd (Tar.Header.compute_zero_padding_length hdr) ;
             made_progress __context progress (Int64.add skipped_size length) ;
             let buffer_string = Bytes.unsafe_to_string buffer in
-            ( match checksum_table with
-            | None -> (
-              try verify_inline_checksum ifd file_name buffer_string
-              with Invalid_checksum _ as e -> if not force then raise e
-            )
-            | Some table ->
-                let csum = Sha1.to_hex (Sha1.string buffer_string) in
-                table := (file_name, csum) :: !table
-            ) ;
-            stream_from suffix (Int64.add skipped_size (Int64.add offset length))
-          )
+            let checksum_state =
+              match checksum_state with
+              | Inline_only | Inline_and_trailing ->
+                  ( try verify_inline_checksum ifd file_name buffer_string
+                    with Invalid_checksum _ when force -> ()
+                  ) ;
+                  checksum_state
+              | Trailing_only table ->
+                  let csum = Sha1.to_hex (Sha1.string buffer_string) in
+                  Trailing_only ((file_name, csum) :: table)
+            in
+            stream_from suffix
+              (Int64.add skipped_size (Int64.add offset length))
+              checksum_state
         in
-        stream_from "-1" 0L ; Unix.fsync ofd
+        stream_from "-1" 0L checksum_state
     )
   in
-  ( try for_each_vdi __context (recv_one ifd __context) prefix_vdis
-    with Unix.Unix_error (Unix.EIO, _, _) ->
-      raise
-        (Api_errors.Server_error (Api_errors.vdi_io_error, ["Device I/O error"]))
-  ) ;
-  Option.map ( ! ) checksum_table
+  try List.fold_left recv_one checksum_state (sort_vdis prefix_vdis)
+  with Unix.Unix_error (Unix.EIO, _, _) ->
+    raise
+      (Api_errors.Server_error (Api_errors.vdi_io_error, ["Device I/O error"]))
+
+let checksum_state_of_vsn = function
+  | n when n <= 0 ->
+      Trailing_only []
+  | 1 ->
+      Inline_and_trailing
+  | _ ->
+      Inline_only
 
 let recv_all refresh_session ifd (__context : Context.t) rpc session_id vsn
     force =
-  let has_inline_checksums = vsn.Importexport.export_vsn > 0 in
-  recv_all_vdi refresh_session ifd __context rpc session_id
-    ~has_inline_checksums ~force
+  let checksum_state = checksum_state_of_vsn vsn.Importexport.export_vsn in
+  recv_all_vdi refresh_session ifd __context rpc session_id ~checksum_state
+    ~force
