@@ -60,7 +60,7 @@ let max_idle = ref (5. *. 60.) (* seconds *)
 (* can briefly contain one more than maximum. *)
 let capacity = Atomic.get max_stunnel + 1
 
-(** An index of endpoints to stunnel IDs *)
+(** An index of endpoints to stunnel IDs, the most recently donated first *)
 let index : (endpoint, int list) Hashtbl.t ref = ref (Hashtbl.create capacity)
 
 (** A mapping of stunnel unique IDs to donation times *)
@@ -191,38 +191,22 @@ let add (x : Stunnel.t) =
       unlocked_gc ()
   )
 
-(** Returns an Stunnel.t for this endpoint (oldest first), raising Not_found
-    if none can be found. First performs a garbage-collection, which discards
-    expired stunnels if needed. *)
+(** Calls [f] with the most recently used stunnel for this endpoint, which
+    should be more likely to still work than the others, or returns None if
+    there is none. First performs a garbage-collection, which discards expired
+    stunnels if needed. *)
 let with_remove ~host ~port f =
   let ep = {host; port} in
   let get_id () =
     with_lock m (fun () ->
         unlocked_gc () ;
-        let ( let* ) = Option.bind in
-        let* ids = Hashtbl.find_opt !index ep in
-        let table =
-          List.filter_map
-            (fun id ->
-              Option.map (fun time -> (id, time)) (Hashtbl.find_opt !times id)
-            )
-            ids
-        in
-        let sorted = List.sort (fun a b -> compare (snd a) (snd b)) table in
-        match sorted with
-        | (id, time) :: _ ->
-            Option.iter
-              (fun stunnel ->
-                debug "Removing stunnel id %s (idle %.2f) from the cache"
-                  (id_of_stunnel stunnel)
-                  (Unix.gettimeofday () -. time)
-              )
-              (Tbl.find !stunnels id) ;
-            Hashtbl.remove !times id ;
-            Hashtbl.replace !index ep (List.filter (fun x -> x <> id) ids) ;
-            Some id
-        | _ ->
+        match Hashtbl.find_opt !index ep with
+        | None | Some [] ->
             None
+        | Some (id :: ids) ->
+            Hashtbl.remove !times id ;
+            Hashtbl.replace !index ep ids ;
+            Some id
     )
   in
   let id_opt = get_id () in

@@ -1,9 +1,10 @@
 (tests
- (names test_stunnel_log_scanner test_with_connect)
+ (names test_stunnel_cache test_stunnel_log_scanner test_with_connect)
  (package stunnel)
  (libraries
   alcotest
   astring
+  safe-resources
   stunnel
   unix
   xapi-stdext-pervasives
