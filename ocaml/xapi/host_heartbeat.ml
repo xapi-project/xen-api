@@ -216,6 +216,16 @@ let send ~__context ?(shutting_down = false) rpc session_id =
 
 (* debug "Master responded with [ %s ]" (String.concat ";" (List.map (fun (a, b) -> a ^ "=" ^ b) response)); *)
 
+let send_now ~__context =
+  Helpers.call_emergency_mode_functions
+    (Pool_role.get_master_address ())
+    (send ~__context)
+
+let announce_shutdown ~__context =
+  Helpers.call_api_functions ~__context (fun rpc session_id ->
+      send ~__context rpc ~shutting_down:true session_id
+  )
+
 let start_thread () =
   Debug.with_thread_named "heartbeat"
     (fun () ->

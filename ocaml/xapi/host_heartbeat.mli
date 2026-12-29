@@ -47,14 +47,12 @@ val expire : __context:Context.t -> API.ref_host -> unit
 
 (** {2 On pool members} *)
 
-val send :
-     __context:Context.t
-  -> ?shutting_down:bool
-  -> (Rpc.call -> Rpc.response)
-  -> API.ref_session
-  -> unit
-(** Sends a heartbeat to the master. With [~shutting_down:true], it tells the
-    master that this host is going down. *)
+val send_now : __context:Context.t -> unit
+(** Sends a heartbeat to the master, without waiting for the next periodic
+    one. *)
+
+val announce_shutdown : __context:Context.t -> unit
+(** Tells the master that this host is going down. *)
 
 val start_thread : unit -> unit
 (** On a pool member, sends a heartbeat to the master periodically, forever.

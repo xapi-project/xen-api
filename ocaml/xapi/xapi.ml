@@ -313,11 +313,7 @@ let on_master_restart ~__context =
      will mark the slave offline again before the regular heartbeat turns up. *)
   debug "sending an immediate heartbeat" ;
   Helpers.log_exn_continue "sending an immediate heartbeat"
-    (fun () ->
-      Helpers.call_emergency_mode_functions
-        (Pool_role.get_master_address ())
-        (Host_heartbeat.send ~__context)
-    )
+    (fun () -> Host_heartbeat.send_now ~__context)
     () ;
   debug
     "attempting to set Host_metrics.live to true immediately (unless I'm in \
