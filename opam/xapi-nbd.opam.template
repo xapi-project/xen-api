@@ -14,6 +14,7 @@ depends: [
   "alcotest" {with-test}
   "alcotest-lwt" {with-test}
   "cmdliner"
+  "conf-libev" # lwt uses select, limited to 1024 file descriptors, without it
   "lwt" {>= "3.0.0" & with-test}
   "lwt_log"
   "mirage-block-unix"

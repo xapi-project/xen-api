@@ -11,6 +11,7 @@ depends: [
   "cmdliner"
   "alcotest" {with-test}
   "cohttp-lwt"
+  "conf-libev" # lwt uses select, limited to 1024 file descriptors, without it
   "fmt" {with-test}
   "lwt" {with-test}
   "message-switch-lwt"

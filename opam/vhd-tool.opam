@@ -15,6 +15,7 @@ depends: [
   "cmdliner"
   "cohttp"
   "cohttp-lwt"
+  "conf-libev"
   "conf-libssl"
   "cstruct" {>= "3.0.0"}
   "ezxenstore" {= version}

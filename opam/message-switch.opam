@@ -20,6 +20,7 @@ depends: [
   "odoc" {with-doc}
   "cmdliner"
   "cohttp-lwt-unix"
+  "conf-libev" # lwt uses select, limited to 1024 file descriptors, without it
   "io-page" {>= "2.4.0"}
   "lwt_log"
   "message-switch-lwt"
