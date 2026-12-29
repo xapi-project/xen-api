@@ -71,7 +71,7 @@ let detect_clock_skew ~__context host skew =
 
 (* Master compares the database with the in-memory host heartbeat table and sets the live flag accordingly.
    Called with the use_host_heartbeat_for_liveness_m and use_host_heartbeat_for_liveness is true (ie non-HA mode) *)
-let check_host_liveness ~__context =
+let update_live_flags ~__context =
   (* CA-16351: when performing the initial GC pass on first boot there won't be a localhost *)
   let localhost = try Helpers.get_localhost ~__context with _ -> Ref.null in
   let check_host host =
@@ -136,20 +136,20 @@ let check_host_liveness ~__context =
 
 (* Act as if [host] stopped heartbeating long ago, so that it is marked not
    live now rather than after host_assumed_dead_interval. No-op under HA. *)
-let expire_host_heartbeat ~__context host =
+let expire ~__context host =
   with_lock use_host_heartbeat_for_liveness_m (fun () ->
       if !use_host_heartbeat_for_liveness then (
         with_lock host_table_m (fun () ->
             Hashtbl.replace host_heartbeat_table host
               (Clock.Timer.start ~duration:Mtime.Span.zero)
         ) ;
-        check_host_liveness ~__context
+        update_live_flags ~__context
       )
   )
 
 (* A host has asked to tickle its heartbeat to keep it alive (if we're using that
    mechanism for host liveness). *)
-let tickle_heartbeat ~__context host stuff =
+let tickle ~__context host stuff =
   (* debug "Tickling heartbeat for host: %s stuff = [ %s ]" (Ref.string_of host) (String.concat ";" (List.map (fun (a, b) -> a ^ "=" ^ b) stuff)); *)
   let use_host_heartbeat_for_liveness =
     with_lock use_host_heartbeat_for_liveness_m (fun () ->
@@ -178,7 +178,7 @@ let tickle_heartbeat ~__context host stuff =
   ) ;
   []
 
-let send_one_heartbeat ~__context ?(shutting_down = false) rpc session_id =
+let send ~__context ?(shutting_down = false) rpc session_id =
   let localhost = Helpers.get_localhost ~__context in
   let time =
     Unix.gettimeofday ()
@@ -203,7 +203,7 @@ let send_one_heartbeat ~__context ?(shutting_down = false) rpc session_id =
 
 (* debug "Master responded with [ %s ]" (String.concat ";" (List.map (fun (a, b) -> a ^ "=" ^ b) response)); *)
 
-let start_heartbeat_thread () =
+let start_thread () =
   Debug.with_thread_named "heartbeat"
     (fun () ->
       Server_helpers.exec_with_new_task "Heartbeat" (fun __context ->
@@ -219,7 +219,7 @@ let start_heartbeat_thread () =
                   (fun rpc session_id ->
                     while true do
                       try
-                        send_one_heartbeat ~__context rpc session_id ;
+                        send ~__context rpc session_id ;
                         Thread.delay !Xapi_globs.host_heartbeat_interval
                       with
                       | Api_errors.Server_error (x, _) as e

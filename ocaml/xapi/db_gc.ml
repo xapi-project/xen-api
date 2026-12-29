@@ -129,7 +129,7 @@ let single_pass () =
       ) ;
       with_lock Host_heartbeat.use_host_heartbeat_for_liveness_m (fun () ->
           if !Host_heartbeat.use_host_heartbeat_for_liveness then
-            Host_heartbeat.check_host_liveness ~__context
+            Host_heartbeat.update_live_flags ~__context
       ) ;
       (* Note that we don't hold the DB lock, because we *)
       (* want to use the CLI from external script hooks: *)

@@ -278,7 +278,7 @@ let check_no_other_masters () =
                   "Host %s did not answer the no-other-masters check in time; \
                    carrying on without it"
                   (Db.Host.get_uuid ~__context ~self:href) ;
-                Host_heartbeat.expire_host_heartbeat ~__context href
+                Host_heartbeat.expire ~__context href
             )
         | e ->
             (* if we couldn't contact slave then carry on regardless
@@ -316,7 +316,7 @@ let on_master_restart ~__context =
     (fun () ->
       Helpers.call_emergency_mode_functions
         (Pool_role.get_master_address ())
-        (Host_heartbeat.send_one_heartbeat ~__context)
+        (Host_heartbeat.send ~__context)
     )
     () ;
   debug
@@ -1360,7 +1360,7 @@ let server_init () =
             )
           ; ( "heartbeat thread"
             , [Startup.NoExnRaising; Startup.OnThread]
-            , Host_heartbeat.start_heartbeat_thread
+            , Host_heartbeat.start_thread
             )
           ; ( "trust root synchronization with coordinator"
             , [Startup.OnlySlave; Startup.NoExnRaising]

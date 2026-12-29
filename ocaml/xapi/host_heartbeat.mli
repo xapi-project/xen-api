@@ -24,24 +24,24 @@ val use_host_heartbeat_for_liveness : bool ref
 
 val use_host_heartbeat_for_liveness_m : Mutex.t
 
-val check_host_liveness : __context:Context.t -> unit
+val update_live_flags : __context:Context.t -> unit
 (** Marks hosts as live or not in the database, according to the heartbeats
     received. To be called with [use_host_heartbeat_for_liveness_m] held, and
     only if [use_host_heartbeat_for_liveness] is true. *)
 
-val tickle_heartbeat :
+val tickle :
   __context:Context.t -> API.ref_host -> (string * string) list -> 'a list
-(** [tickle_heartbeat ~__context host stuff] records a heartbeat received from
+(** [tickle ~__context host stuff] records a heartbeat received from
     [host], or marks it as dead if [stuff] says that it is shutting down. Always
     returns an empty list. *)
 
-val expire_host_heartbeat : __context:Context.t -> API.ref_host -> unit
-(** [expire_host_heartbeat ~__context host] acts as if [host] had stopped
+val expire : __context:Context.t -> API.ref_host -> unit
+(** [expire ~__context host] acts as if [host] had stopped
     sending heartbeats long ago, so that it is marked as not live now. *)
 
 (** {2 On pool members} *)
 
-val send_one_heartbeat :
+val send :
      __context:Context.t
   -> ?shutting_down:bool
   -> (Rpc.call -> Rpc.response)
@@ -50,6 +50,6 @@ val send_one_heartbeat :
 (** Sends a heartbeat to the master. With [~shutting_down:true], it tells the
     master that this host is going down. *)
 
-val start_heartbeat_thread : unit -> unit
+val start_thread : unit -> unit
 (** On a pool member, sends a heartbeat to the master periodically, forever.
     Returns immediately on the master. *)
