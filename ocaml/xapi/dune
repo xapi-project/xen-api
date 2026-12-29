@@ -182,6 +182,7 @@
   record_util
   result
   rresult
+  safe-resources
   rrd-transport.lib
   rrd-transport.file
   rrdd-plugin.base

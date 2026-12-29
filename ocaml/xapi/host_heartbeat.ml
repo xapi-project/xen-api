@@ -234,21 +234,44 @@ let announce_shutdown ~__context =
       send ~__context rpc ~shutting_down:true session_id
   )
 
-(* Send heartbeats to the master as long as the session is valid *)
+(* Call [f] with a function sending API calls to the master, all on the same
+   connection. A call fails if the master does not answer in time. *)
+let with_connection_to_master address f =
+  Stunnel.with_connect ~verify_cert:(Stunnel_client.pool ()) address
+    !Constants.https_port
+  @@ fun stunnel ->
+  let fd = Safe_resources.Unixfd.(!(stunnel.Stunnel.fd)) in
+  let timeout = !Xapi_globs.host_heartbeat_interval in
+  Unix.setsockopt_float fd Unix.SO_RCVTIMEO timeout ;
+  Unix.setsockopt_float fd Unix.SO_SNDTIMEO timeout ;
+  let rpc call =
+    let request =
+      Xmlrpc_client.xmlrpc ~version:"1.1" ~keep_alive:true
+        ~body:(Xmlrpc.string_of_call call)
+        "/"
+    in
+    Xmlrpc_client.with_http request
+      (fun (response, fd) ->
+        let length = Option.get response.Http.Response.content_length in
+        Xapi_stdext_unix.Unixext.really_read_string fd (Int64.to_int length)
+        |> Xmlrpc.response_of_string
+      )
+      fd
+  in
+  Xapi_stdext_pervasives.Pervasiveext.finally
+    (fun () -> f rpc)
+    (fun () -> Stunnel.disconnect ~wait:false ~force:true stunnel)
+
+(* Send heartbeats to the master until one fails *)
 let send_heartbeats ~__context address =
-  Helpers.call_emergency_mode_functions address (fun rpc session_id ->
+  with_connection_to_master address (fun rpc ->
+      let session_id =
+        Client.Client.Session.slave_local_login ~rpc
+          ~psecret:(Xapi_globs.pool_secret ())
+      in
       while true do
-        try
-          send ~__context rpc session_id ;
-          Thread.delay !Xapi_globs.host_heartbeat_interval
-        with
-        | Api_errors.Server_error (x, _) as e
-          when x = Api_errors.session_invalid ->
-            raise e
-        | e ->
-            debug "Caught exception in heartbeat thread: %s"
-              (ExnHelper.string_of_exn e) ;
-            Thread.delay !Xapi_globs.host_heartbeat_interval
+        send ~__context rpc session_id ;
+        Thread.delay !Xapi_globs.host_heartbeat_interval
       done
   )
 
