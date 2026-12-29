@@ -3003,7 +3003,7 @@ let hello ~__context ~host_uuid ~host_address =
       (* Update the heartbeat timestamp for this host so we don't mark it as
          	   offline in the next db_gc *)
       let (_ : (string * string) list) =
-        Db_gc.tickle_heartbeat ~__context host_ref []
+        Host_heartbeat.tickle_heartbeat ~__context host_ref []
       in
       `ok
     with e ->
