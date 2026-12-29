@@ -46,6 +46,10 @@ val with_remove :
   -> 'b option
 (** Given a host and port call a function with a cached stunnel, or return None. *)
 
+val remove_all : host:string -> port:int -> unit
+(** Remove from the cache all the stunnels connected to the given host and
+    port, and kill them. *)
+
 val flush : unit -> unit
 (** Empty the cache of all stunnels *)
 

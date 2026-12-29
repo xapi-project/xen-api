@@ -62,24 +62,7 @@ let force_connection_reset () =
   if !is_slave () then (
     let host = !get_master_address () in
     let port = !Db_globs.https_port in
-    (* We don't currently have a method to enumerate all the stunnel links
-       		   to an address in the cache. The easiest way is, for each valid config
-       		   combination, we pop out (remove) its links until Not_found is raised.
-       		   Here, we have two such combinations, i.e. verify_cert=true/false, as
-       		   host and port are fixed values. *)
-    let rec purge_stunnels verify_cert =
-      match
-        Stunnel_cache.with_remove ~host ~port @@ fun st ->
-        try Stunnel.disconnect ~wait:false ~force:true st with _ -> ()
-      with
-      | None ->
-          () (* not found in cache: stop *)
-      | Some () ->
-          purge_stunnels verify_cert
-    in
-    purge_stunnels None ;
-    purge_stunnels (Some Stunnel.pool) ;
-    purge_stunnels (Some Stunnel.appliance) ;
+    Stunnel_cache.remove_all ~host ~port ;
     info
       "force_connection_reset: all cached connections to the master have been \
        purged"

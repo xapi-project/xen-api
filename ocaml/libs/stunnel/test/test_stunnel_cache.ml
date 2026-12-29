@@ -52,6 +52,24 @@ let test_most_recent_first () =
   check "no more" None (take ~host:"a") ;
   check "other host" (Some 4) (take ~host:"b")
 
+let test_remove_all () =
+  Stunnel_cache.flush () ;
+  List.iter (add ~host:"a") [1; 2] ;
+  add ~host:"b" 3 ;
+  Stunnel_cache.remove_all ~host:"a" ~port ;
+  Stunnel_cache.remove_all ~host:"unknown" ~port ;
+  check "removed" None (take ~host:"a") ;
+  check "other host kept" (Some 3) (take ~host:"b") ;
+  add ~host:"a" 4 ;
+  check "can be used again" (Some 4) (take ~host:"a")
+
 let () =
   Alcotest.run "Stunnel_cache"
-    [("stunnel_cache", [("most recent first", `Quick, test_most_recent_first)])]
+    [
+      ( "stunnel_cache"
+      , [
+          ("most recent first", `Quick, test_most_recent_first)
+        ; ("remove all", `Quick, test_remove_all)
+        ]
+      )
+    ]

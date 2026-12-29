@@ -215,6 +215,23 @@ let with_remove ~host ~port f =
      (* cannot call while holding above mutex or we deadlock *)
      Tbl.with_find_moved_exn !stunnels id f
 
+let remove_all ~host ~port =
+  let ep = {host; port} in
+  with_lock m (fun () ->
+      Option.value (Hashtbl.find_opt !index ep) ~default:[]
+      |> List.iter (fun id ->
+          Option.iter
+            (fun stunnel ->
+              try Stunnel.disconnect ~wait:false ~force:true stunnel
+              with _ -> ()
+            )
+            (Tbl.find !stunnels id) ;
+          Tbl.remove !stunnels id ;
+          Hashtbl.remove !times id
+      ) ;
+      Hashtbl.remove !index ep
+  )
+
 (** Flush the cache - remove everything *)
 let flush () =
   with_lock m (fun () ->
