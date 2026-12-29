@@ -58,7 +58,11 @@ To build xen-api from source, we recommend using [opam](https://opam.ocaml.org/d
 6) Install all the Packages.
 
     ```bash
-    opam install xs-toolstack
+    # Install the dependencies declared in this repository, including the ones
+    # needed to build the tests and benchmarks. These are the commands the CI uses.
+    # With opam>=2.6, the first one is needed to get all the system packages.
+    opam install . --depext-only --with-test
+    opam install . --deps-only --with-test
 
     # Install developer tools (utop, ocamlformat, ocaml-lsp-server, etc.)
     opam install dev-tools
@@ -114,7 +118,7 @@ opam switch create xen-api-26.1-lcm ocaml-base-compiler.$OCAML_VERSION_FULL
 eval $(opam env --switch=xen-api-26.1-lcm --set-switch)
 opam repo add xs-opam-6.99-lcm "https://github.com/xapi-project/xs-opam.git#6.99-lcm"
 opam repo remove default
-opam install xs-toolstack
+# Then install the packages as described in the README of that branch
 ```
 
 Working From a Fork
