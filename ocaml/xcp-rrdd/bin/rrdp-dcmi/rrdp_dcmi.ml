@@ -25,9 +25,14 @@ open Process
 
 let ipmitool_bin = "/usr/bin/ipmitool"
 
-let ipmitool args =
-  (* we connect to the local /dev/ipmi0 if available to read measurements from local BMC *)
-  ipmitool_bin :: args |> String.concat " "
+(* we connect to the local /dev/ipmi0 if available to read measurements from local BMC *)
+let ipmitool description args =
+  Command.Fixed.create ~description ~program:ipmitool_bin ~args
+
+let dcmi_power_reading =
+  ipmitool "DCMI power reading" ["dcmi"; "power"; "reading"]
+
+let dcmi_discover = ipmitool "DCMI discovery" ["dcmi"; "discover"]
 
 type discovery_error =
   | Devices_missing
@@ -48,7 +53,7 @@ let discovery_error_to_string = function
   | Unknown ->
       "unknown"
 
-let result_of_exec_cmd ~default = function
+let result_of_run ~default = function
   | [], [] ->
       default
   | [], err :: _ ->
@@ -71,11 +76,8 @@ let get_dcmi_power_reading () =
       )
     with _ -> None
   in
-  Utils.exec_cmd
-    (module Process.D)
-    ~cmdstring:(ipmitool ("dcmi" :: command))
-    ~read_out_line ~read_err_line
-  |> result_of_exec_cmd ~default:(Error Unknown)
+  Command.Fixed.run dcmi_power_reading ~read_out_line ~read_err_line
+  |> result_of_run ~default:(Error Unknown)
 
 let discover () =
   let ( let* ) = Result.bind in
@@ -98,11 +100,8 @@ let discover () =
       None
   in
   let* (_ : unit list) =
-    Utils.exec_cmd
-      (module Process.D)
-      ~cmdstring:(ipmitool ["dcmi"; "discover"])
-      ~read_out_line ~read_err_line
-    |> result_of_exec_cmd ~default:(Error Power_management_unavailable)
+    Command.Fixed.run dcmi_discover ~read_out_line ~read_err_line
+    |> result_of_run ~default:(Error Power_management_unavailable)
   in
   get_dcmi_power_reading ()
 
