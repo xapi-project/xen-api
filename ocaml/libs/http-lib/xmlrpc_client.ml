@@ -173,6 +173,54 @@ let assert_dest_is_ok host =
     raise Stunnel_connection_failed
   )
 
+(** Create a fresh connection, make sure it works and call [f] with it. *)
+let with_fresh_stunnel ?use_fork_exec_helper ?write_to_log ?verify_cert host
+    port f =
+  let max_attempts = 10 in
+  let delay = 10. in
+  (* seconds *)
+  let attempt_number = ref 0 in
+  let result = ref None in
+  while !result = None && !attempt_number < max_attempts do
+    incr attempt_number ;
+    try
+      let unique_id = get_new_stunnel_id () in
+      Stunnel.with_connect ~unique_id ?use_fork_exec_helper ?write_to_log
+        ~verify_cert host port
+      @@ fun x ->
+      if check_reusable x.Stunnel.fd (Stunnel.getpid x.Stunnel.pid) then
+        result :=
+          Some (try Ok (f x) with e -> Backtrace.is_important e ; Error e)
+      else (
+        assert_dest_is_ok host ;
+        StunnelDebug.error
+          "get_reusable_stunnel: fresh stunnel failed reusable check; delaying \
+           %.2f seconds before reconnecting to %s:%d (attempt %d / %d)"
+          delay host port !attempt_number max_attempts ;
+        Thread.delay delay ;
+        Stunnel.disconnect x
+      )
+    with e ->
+      assert_dest_is_ok host ;
+      StunnelDebug.error
+        "get_reusable_stunnel: fresh stunnel connection failed with exception: \
+         %s: delaying %.2f seconds before reconnecting to %s:%d (attempt %d / \
+         %d)"
+        (Printexc.to_string e) delay host port !attempt_number max_attempts ;
+      Thread.delay delay
+  done ;
+  match !result with
+  | Some (Ok r) ->
+      r
+  | Some (Error e) ->
+      raise e
+  | None ->
+      StunnelDebug.error
+        "get_reusable_stunnel: failed to acquire a working stunnel to connect \
+         to %s:%d"
+        host port ;
+      raise Stunnel_connection_failed
+
 (** Returns an stunnel, either from the persistent cache or a fresh one which
     has been checked out and guaranteed to work. *)
 let with_reusable_stunnel ?use_fork_exec_helper ?write_to_log ?verify_cert host
@@ -198,60 +246,14 @@ let with_reusable_stunnel ?use_fork_exec_helper ?write_to_log ?verify_cert host
         (* found in cache, but not reusable, keep trying until no stunnels
            for this host in cache *)
         loop ()
-    | None -> (
+    | None ->
         StunnelDebug.debug
           "get_reusable_stunnel: stunnel cache is empty; creating a fresh \
            connection to %s:%d"
           host port ;
         (* 2. Create a fresh connection and make sure it works *)
-        let max_attempts = 10 in
-        let delay = 10. in
-        (* seconds *)
-        let attempt_number = ref 0 in
-        let result = ref None in
-        while !result = None && !attempt_number < max_attempts do
-          incr attempt_number ;
-          try
-            let unique_id = get_new_stunnel_id () in
-            Stunnel.with_connect ~unique_id ?use_fork_exec_helper ?write_to_log
-              ~verify_cert host port
-            @@ fun x ->
-            if check_reusable x.Stunnel.fd (Stunnel.getpid x.Stunnel.pid) then
-              result :=
-                Some
-                  (try Ok (f x) with e -> Backtrace.is_important e ; Error e)
-            else (
-              assert_dest_is_ok host ;
-              StunnelDebug.error
-                "get_reusable_stunnel: fresh stunnel failed reusable check; \
-                 delaying %.2f seconds before reconnecting to %s:%d (attempt \
-                 %d / %d)"
-                delay host port !attempt_number max_attempts ;
-              Thread.delay delay ;
-              Stunnel.disconnect x
-            )
-          with e ->
-            assert_dest_is_ok host ;
-            StunnelDebug.error
-              "get_reusable_stunnel: fresh stunnel connection failed with \
-               exception: %s: delaying %.2f seconds before reconnecting to \
-               %s:%d (attempt %d / %d)"
-              (Printexc.to_string e) delay host port !attempt_number
-              max_attempts ;
-            Thread.delay delay
-        done ;
-        match !result with
-        | Some (Ok r) ->
-            r
-        | Some (Error e) ->
-            raise e
-        | None ->
-            StunnelDebug.error
-              "get_reusable_stunnel: failed to acquire a working stunnel to \
-               connect to %s:%d"
-              host port ;
-            raise Stunnel_connection_failed
-      )
+        with_fresh_stunnel ?use_fork_exec_helper ?write_to_log ?verify_cert host
+          port f
   in
   loop ()
 
