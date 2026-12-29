@@ -31,9 +31,32 @@ let host_skew_table : (API.ref_host, float) Hashtbl.t = Hashtbl.create 16
 
 let host_table_m = Mutex.create ()
 
+type message = {
+    host_time: float option  (** Time on the host that sends the heartbeat *)
+  ; shutting_down: bool
+}
+
+let alive = {host_time= None; shutting_down= false}
+
 let _time = "time"
 
 let _shutting_down = "shutting-down"
+
+let message_of_stuff stuff =
+  {
+    host_time= Option.bind (List.assoc_opt _time stuff) float_of_string_opt
+  ; shutting_down= List.mem_assoc _shutting_down stuff
+  }
+
+let stuff_of_message {host_time; shutting_down} =
+  let time = Option.map (fun time -> (_time, string_of_float time)) host_time in
+  let shutting_down =
+    if shutting_down then
+      Some (_shutting_down, "true")
+    else
+      None
+  in
+  List.filter_map Fun.id [time; shutting_down]
 
 let already_sent_clock_skew_warnings = Hashtbl.create 10
 
@@ -149,8 +172,7 @@ let expire ~__context host =
 
 (* A host has asked to tickle its heartbeat to keep it alive (if we're using that
    mechanism for host liveness). *)
-let tickle ~__context host stuff =
-  (* debug "Tickling heartbeat for host: %s stuff = [ %s ]" (Ref.string_of host) (String.concat ";" (List.map (fun (a, b) -> a ^ "=" ^ b) stuff)); *)
+let tickle ~__context host {host_time; shutting_down} =
   let use_host_heartbeat_for_liveness =
     with_lock use_host_heartbeat_for_liveness_m (fun () ->
         !use_host_heartbeat_for_liveness
@@ -158,7 +180,7 @@ let tickle ~__context host stuff =
   in
   with_lock host_table_m (fun () ->
       (* When a host is going down it will send a negative heartbeat *)
-      if List.mem_assoc _shutting_down stuff then (
+      if shutting_down then (
         Hashtbl.remove host_skew_table host ;
         let reason = Xapi_hooks.reason__clean_shutdown in
         if use_host_heartbeat_for_liveness then
@@ -168,15 +190,13 @@ let tickle ~__context host stuff =
           (Clock.Timer.start ~duration:!Xapi_globs.host_assumed_dead_interval) ;
         let now = Unix.gettimeofday () in
         (* compute the clock skew for later analysis *)
-        if List.mem_assoc _time stuff then
-          try
-            let slave = float_of_string (List.assoc _time stuff) in
-            let skew = abs_float (now -. slave) in
-            Hashtbl.replace host_skew_table host skew
-          with _ -> ()
+        Option.iter
+          (fun host_time ->
+            Hashtbl.replace host_skew_table host (abs_float (now -. host_time))
+          )
+          host_time
       )
-  ) ;
-  []
+  )
 
 let send ~__context ?(shutting_down = false) rpc session_id =
   let localhost = Helpers.get_localhost ~__context in
@@ -188,14 +208,7 @@ let send ~__context ?(shutting_down = false) rpc session_id =
     else
       0.
   in
-  let stuff =
-    [(_time, string_of_float time)]
-    @
-    if shutting_down then
-      [(_shutting_down, "true")]
-    else
-      []
-  in
+  let stuff = stuff_of_message {host_time= Some time; shutting_down} in
   let (_ : (string * string) list) =
     Client.Client.Host.tickle_heartbeat ~rpc ~session_id ~host:localhost ~stuff
   in

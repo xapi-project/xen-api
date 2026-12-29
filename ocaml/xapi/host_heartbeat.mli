@@ -29,11 +29,17 @@ val update_live_flags : __context:Context.t -> unit
     received. To be called with [use_host_heartbeat_for_liveness_m] held, and
     only if [use_host_heartbeat_for_liveness] is true. *)
 
-val tickle :
-  __context:Context.t -> API.ref_host -> (string * string) list -> 'a list
-(** [tickle ~__context host stuff] records a heartbeat received from
-    [host], or marks it as dead if [stuff] says that it is shutting down. Always
-    returns an empty list. *)
+type message
+
+val alive : message
+(** A message from a host that is alive, without its time *)
+
+val message_of_stuff : (string * string) list -> message
+(** The message in the [stuff] parameter of [Host.tickle_heartbeat] *)
+
+val tickle : __context:Context.t -> API.ref_host -> message -> unit
+(** Records a heartbeat received from the given host, or marks it as dead if it
+    says that it is shutting down. *)
 
 val expire : __context:Context.t -> API.ref_host -> unit
 (** [expire ~__context host] acts as if [host] had stopped
