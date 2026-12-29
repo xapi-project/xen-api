@@ -234,6 +234,24 @@ let announce_shutdown ~__context =
       send ~__context rpc ~shutting_down:true session_id
   )
 
+(* Send heartbeats to the master as long as the session is valid *)
+let send_heartbeats ~__context address =
+  Helpers.call_emergency_mode_functions address (fun rpc session_id ->
+      while true do
+        try
+          send ~__context rpc session_id ;
+          Thread.delay !Xapi_globs.host_heartbeat_interval
+        with
+        | Api_errors.Server_error (x, _) as e
+          when x = Api_errors.session_invalid ->
+            raise e
+        | e ->
+            debug "Caught exception in heartbeat thread: %s"
+              (ExnHelper.string_of_exn e) ;
+            Thread.delay !Xapi_globs.host_heartbeat_interval
+      done
+  )
+
 let start_thread () =
   Debug.with_thread_named "heartbeat"
     (fun () ->
@@ -245,24 +263,7 @@ let start_thread () =
             ()
           else
             while true do
-              try
-                Helpers.call_emergency_mode_functions address
-                  (fun rpc session_id ->
-                    while true do
-                      try
-                        send ~__context rpc session_id ;
-                        Thread.delay !Xapi_globs.host_heartbeat_interval
-                      with
-                      | Api_errors.Server_error (x, _) as e
-                        when x = Api_errors.session_invalid ->
-                          raise e
-                      | e ->
-                          debug "Caught exception in heartbeat thread: %s"
-                            (ExnHelper.string_of_exn e) ;
-                          Thread.delay !Xapi_globs.host_heartbeat_interval
-                    done
-                )
-              with
+              try send_heartbeats ~__context address with
               | Api_errors.Server_error (code, _)
                 when code = Api_errors.session_authentication_failed ->
                   debug
