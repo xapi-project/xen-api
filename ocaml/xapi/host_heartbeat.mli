@@ -17,17 +17,16 @@
 
 (** {2 On the master} *)
 
-val use_host_heartbeat_for_liveness : bool ref
-(** Whether the heartbeats are used to know which hosts are live: false while HA,
-    which has its own mechanism, is enabled. Protected by
-    [use_host_heartbeat_for_liveness_m]. *)
+val enable_liveness : unit -> unit
+(** Use the heartbeats to know which hosts are live. This is the default. *)
 
-val use_host_heartbeat_for_liveness_m : Mutex.t
+val disable_liveness : unit -> unit
+(** Stop using the heartbeats to know which hosts are live, while HA, which has
+    its own mechanism, is enabled. *)
 
 val update_live_flags : __context:Context.t -> unit
 (** Marks hosts as live or not in the database, according to the heartbeats
-    received. To be called with [use_host_heartbeat_for_liveness_m] held, and
-    only if [use_host_heartbeat_for_liveness] is true. *)
+    received. Does nothing after [disable_liveness]. *)
 
 type message
 

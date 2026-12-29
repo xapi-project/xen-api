@@ -20,9 +20,16 @@ module D = Debug.Make (struct let name = "host_heartbeat" end)
 open D
 
 (* Toggle this to false when using the HA system for liveness *)
-let use_host_heartbeat_for_liveness = ref true
+let liveness_enabled = ref true
 
-let use_host_heartbeat_for_liveness_m = Mutex.create ()
+let liveness_m = Mutex.create ()
+
+let set_liveness value =
+  with_lock liveness_m (fun () -> liveness_enabled := value)
+
+let enable_liveness () = set_liveness true
+
+let disable_liveness () = set_liveness false
 
 let host_heartbeat_table : (API.ref_host, Clock.Timer.t) Hashtbl.t =
   Hashtbl.create 16
@@ -93,8 +100,8 @@ let detect_clock_skew ~__context host skew =
     Hashtbl.remove already_sent_clock_skew_warnings host
 
 (* Master compares the database with the in-memory host heartbeat table and sets the live flag accordingly.
-   Called with the use_host_heartbeat_for_liveness_m and use_host_heartbeat_for_liveness is true (ie non-HA mode) *)
-let update_live_flags ~__context =
+   Called with the liveness_m and liveness_enabled is true (ie non-HA mode) *)
+let unlocked_update_live_flags ~__context =
   (* CA-16351: when performing the initial GC pass on first boot there won't be a localhost *)
   let localhost = try Helpers.get_localhost ~__context with _ -> Ref.null in
   let check_host host =
@@ -157,33 +164,34 @@ let update_live_flags ~__context =
   let all_hosts = Db.Host.get_all ~__context in
   List.iter check_host all_hosts
 
+let update_live_flags ~__context =
+  with_lock liveness_m (fun () ->
+      if !liveness_enabled then unlocked_update_live_flags ~__context
+  )
+
 (* Act as if [host] stopped heartbeating long ago, so that it is marked not
    live now rather than after host_assumed_dead_interval. No-op under HA. *)
 let expire ~__context host =
-  with_lock use_host_heartbeat_for_liveness_m (fun () ->
-      if !use_host_heartbeat_for_liveness then (
+  with_lock liveness_m (fun () ->
+      if !liveness_enabled then (
         with_lock host_table_m (fun () ->
             Hashtbl.replace host_heartbeat_table host
               (Clock.Timer.start ~duration:Mtime.Span.zero)
         ) ;
-        update_live_flags ~__context
+        unlocked_update_live_flags ~__context
       )
   )
 
 (* A host has asked to tickle its heartbeat to keep it alive (if we're using that
    mechanism for host liveness). *)
 let tickle ~__context host {host_time; shutting_down} =
-  let use_host_heartbeat_for_liveness =
-    with_lock use_host_heartbeat_for_liveness_m (fun () ->
-        !use_host_heartbeat_for_liveness
-    )
-  in
+  let liveness_enabled = with_lock liveness_m (fun () -> !liveness_enabled) in
   with_lock host_table_m (fun () ->
       (* When a host is going down it will send a negative heartbeat *)
       if shutting_down then (
         Hashtbl.remove host_skew_table host ;
         let reason = Xapi_hooks.reason__clean_shutdown in
-        if use_host_heartbeat_for_liveness then
+        if liveness_enabled then
           Xapi_host_helpers.mark_host_as_dead ~__context ~host ~reason
       ) else (
         Hashtbl.replace host_heartbeat_table host
