@@ -225,37 +225,35 @@ let with_fresh_stunnel ?use_fork_exec_helper ?write_to_log ?verify_cert host
     has been checked out and guaranteed to work. *)
 let with_reusable_stunnel ?use_fork_exec_helper ?write_to_log ?verify_cert host
     port f =
-  (* 1. First check if there is a suitable stunnel in the cache. *)
-  let rec loop () =
-    match
-      Stunnel_cache.with_remove ~host ~port @@ fun x ->
-      if check_reusable x.Stunnel.fd (Stunnel.getpid x.Stunnel.pid) then
-        Ok (f x)
-      else (
-        StunnelDebug.debug
-          "get_reusable_stunnel: Found non-reusable stunnel in the cache. \
-           disconnecting from %s:%d"
-          host port ;
-        Stunnel.disconnect x ;
-        Error ()
-      )
-    with
-    | Some (Ok r) ->
-        r (* got result *)
-    | Some (Error ()) ->
-        (* found in cache, but not reusable, keep trying until no stunnels
-           for this host in cache *)
-        loop ()
-    | None ->
-        StunnelDebug.debug
-          "get_reusable_stunnel: stunnel cache is empty; creating a fresh \
-           connection to %s:%d"
-          host port ;
-        (* 2. Create a fresh connection and make sure it works *)
-        with_fresh_stunnel ?use_fork_exec_helper ?write_to_log ?verify_cert host
-          port f
+  let from_cache =
+    Stunnel_cache.with_remove ~host ~port @@ fun x ->
+    if check_reusable x.Stunnel.fd (Stunnel.getpid x.Stunnel.pid) then
+      Ok (f x)
+    else (
+      StunnelDebug.debug
+        "get_reusable_stunnel: Found non-reusable stunnel in the cache. \
+         disconnecting from %s:%d"
+        host port ;
+      Stunnel.disconnect x ;
+      Error ()
+    )
   in
-  loop ()
+  let fresh () =
+    StunnelDebug.debug
+      "get_reusable_stunnel: creating a fresh connection to %s:%d" host port ;
+    with_fresh_stunnel ?use_fork_exec_helper ?write_to_log ?verify_cert host
+      port f
+  in
+  match from_cache with
+  | Some (Ok r) ->
+      r
+  | Some (Error ()) ->
+      (* This was the most recently used stunnel: the others are even less
+         likely to work *)
+      Stunnel_cache.remove_all ~host ~port ;
+      fresh ()
+  | None ->
+      fresh ()
 
 module SSL = struct
   type t = {
