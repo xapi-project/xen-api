@@ -1,5 +1,5 @@
-(test
- (name test_stunnel_log_scanner)
+(tests
+ (names test_stunnel_log_scanner test_with_connect)
  (package stunnel)
  (libraries
   alcotest

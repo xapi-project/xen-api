@@ -524,7 +524,9 @@ let with_connect ?unique_id ?use_fork_exec_helper ?write_to_log ~verify_cert
         ; verified= verify_cert
         }
       in
-      f t
+      Xapi_stdext_pervasives.Pervasiveext.finally
+        (fun () -> f t)
+        (fun () -> disconnect t)
     )
     5
 

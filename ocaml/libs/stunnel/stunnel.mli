@@ -86,6 +86,10 @@ val with_connect :
   -> 'b
 (** Connects via stunnel (optionally via an external 'fork/exec' helper) to
     a host and port.
+    When the function given ends, the connection is closed, and stunnel is given
+    30 seconds to exit before it is killed. The function can call {!disconnect}
+    itself to end it in another way, or keep the connection with
+    {!move_out_exn}.
     NOTE: this does not guarantee the connection to the remote server actually works.
     For server-side connections, use Xmlrpcclient.get_reusable_stunnel instead.
 *)
