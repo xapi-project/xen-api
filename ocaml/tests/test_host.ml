@@ -31,7 +31,7 @@ let add_host __context name =
        ~ntp_custom_servers:[] ~timezone:"UTC"
        ~numa_affinity_policy:`default_policy
        ~latest_synced_updates_applied:`unknown ~pending_guidances_full:[]
-       ~pending_guidances_recommended:[]
+       ~pending_guidances_recommended:[] ~iscsi_iqn:"" ~multipathing:false
     )
 
 (* Creates an unlicensed pool with the maximum number of hosts *)

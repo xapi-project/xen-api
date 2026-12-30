@@ -1320,6 +1320,8 @@ let create_or_get_host_on_master __context rpc session_id (host_ref, host) :
           ~pending_guidances_full:host.API.host_pending_guidances_full
           ~pending_guidances_recommended:
             host.API.host_pending_guidances_recommended
+          ~iscsi_iqn:host.API.host_iscsi_iqn
+          ~multipathing:host.API.host_multipathing
       in
       (* Copy other-config into newly created host record: *)
       no_exn

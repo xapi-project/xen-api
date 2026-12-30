@@ -1072,7 +1072,7 @@ let create ~__context ~uuid ~name_label ~name_description:_ ~hostname ~address
     ~secure_boot ~software_version ~https_only ~max_cstate ~ntp_mode
     ~ntp_custom_servers ~timezone ~numa_affinity_policy
     ~latest_synced_updates_applied ~pending_guidances_full
-    ~pending_guidances_recommended =
+    ~pending_guidances_recommended ~iscsi_iqn ~multipathing =
   (* fail-safe. We already test this on the joining host, but it's racy, so multiple concurrent
      pool-join might succeed. Note: we do it in this order to avoid a problem checking restrictions during
      the initial setup of the database *)
@@ -1130,8 +1130,8 @@ let create ~__context ~uuid ~name_label ~name_description:_ ~hostname ~address
         else
           [0L]
       )
-    ~control_domain:Ref.null ~updates_requiring_reboot:[] ~iscsi_iqn:""
-    ~multipathing:false ~uefi_certificates:"" ~editions:[] ~pending_guidances:[]
+    ~control_domain:Ref.null ~updates_requiring_reboot:[] ~iscsi_iqn
+    ~multipathing ~uefi_certificates:"" ~editions:[] ~pending_guidances:[]
     ~tls_verification_enabled ~last_software_update ~last_update_hash
     ~recommended_guidances:[] ~latest_synced_updates_applied
     ~pending_guidances_recommended ~pending_guidances_full ~ssh_enabled
