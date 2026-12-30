@@ -213,7 +213,8 @@ let localhost_handler rpc session_id vdi_opt (req : Request.t)
                     in
                     (* VDIs exported as TAR archives will always have inline checksums *)
                     Stream_vdi.recv_all_vdi refresh_session s __context rpc
-                      session_id ~has_inline_checksums:true ~force:false
+                      session_id ~checksum_state:Stream_vdi.Inline_only
+                      ~force:false
                       [(Xapi_globs.vdi_tar_export_dir, vdi, size)]
                     |> ignore
                 ) ;

@@ -29,6 +29,7 @@
     rpclib.json
     rresult
     tapctl
+    tar
     tests_common
     threads.posix
     uuid
@@ -49,12 +50,14 @@
     xapi-test-utils
     xapi-tracing
     xapi-types
+    xapi_aux
     xapi_xenopsd
     xapi_cli_server
     xapi_database
     xapi_internal
     xml-light2
     xmlm
+    xxhash
     yojson
   )
   (deps

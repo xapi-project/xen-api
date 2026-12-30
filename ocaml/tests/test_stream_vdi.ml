@@ -13,8 +13,8 @@
  *)
 
 (* Host-free unit tests for the vhd-tool allocation-map parsers
-   (Vhd_qcow_parsing.parse_header / parse_header_interval) and the XVA chunk
-   arithmetic in Stream_vdi. The send/recv round-trip (needs a live host) is in
+   (Vhd_qcow_parsing.parse_header / parse_header_interval), XVA chunk arithmetic
+   and the receiver in Stream_vdi. The send/recv round-trip (needs a live host) is in
    ocaml/quicktest; the qemu-img parser parse_header_qemu_img is covered separately. *)
 
 (* Feed [json] to [f] through a temp-file fd. The parsers close the fd
@@ -156,6 +156,193 @@ let test_chunks_respects_offset () =
   Alcotest.(check (list int64))
     "a non-zero starting offset shifts the chunk number" [1L] result
 
+(* Stream_vdi.recv_all and recv_all_vdi *)
+
+module Unixext = Xapi_stdext_unix.Unixext
+
+let sha1 data = Digestif.SHA1.(to_hex (digest_string data))
+
+let xxhash data = Printf.sprintf "%016LX" (XXHash.XXH64.hash data)
+
+let with_temp_fd f =
+  Helpers.with_temp_file_of_content "test_stream_vdi" "" "" @@ fun path ->
+  Unixext.with_file path [Unix.O_RDWR] 0 f
+
+let rewind fd = ignore (Unix.lseek fd 0 Unix.SEEK_SET)
+
+let vbd_rpc ~__context call =
+  match (call.Rpc.name, call.Rpc.params) with
+  | "VBD.create", [_; Rpc.Dict fields] ->
+      let vDI = API.ref_VDI_of_rpc (List.assoc "VDI" fields) in
+      let vM = API.ref_VM_of_rpc (List.assoc "VM" fields) in
+      let device = Db.VDI.get_location ~__context ~self:vDI in
+      Test_common.make_vbd ~__context ~vM ~vDI ~device ()
+      |> API.rpc_of_ref_VBD
+      |> Rpc.success
+  | "VBD.destroy", [_; self] ->
+      Db.VBD.destroy ~__context ~self:(API.ref_VBD_of_rpc self) ;
+      Rpc.success Rpc.Null
+  | ("VBD.get_uuid" | "VM.get_uuid" | "VBD.plug" | "VBD.unplug"), _ ->
+      Rpc.success (Rpc.String "")
+  | _ ->
+      Alcotest.failf "Unhandled RPC in VBD mock: %s" call.Rpc.name
+
+let with_disks ~__context disks f =
+  let sR = Test_common.make_sr ~__context () in
+  let contents = Alcotest.testable (Fmt.using sha1 Fmt.string) String.equal in
+  let rec loop vdis = function
+    | [] ->
+        f vdis
+    | (prefix, expected) :: rest ->
+        with_temp_fd @@ fun fd ->
+        (* Sm_fs_ops prefixes the VBD device with /dev/. Keep the file open
+           so that /dev/fd/<n> points to this disk throughout the import. *)
+        let location = Printf.sprintf "fd/%d" (Unixext.int_of_file_descr fd) in
+        let virtual_size = Int64.of_int (String.length expected) in
+        let vdi =
+          Test_common.make_vdi ~__context ~sR ~location ~virtual_size ()
+        in
+        let result = loop ((prefix, vdi, virtual_size) :: vdis) rest in
+        rewind fd ;
+        Alcotest.check contents prefix expected (Unixext.string_of_fd fd) ;
+        result
+  in
+  loop [] disks
+
+let receive ?(force = false) format disks entries =
+  let __context = Test_common.make_test_database () in
+  let rpc = vbd_rpc ~__context in
+  (* Stream_vdi.with_open_vdi uses the RPC passed to recv_all_vdi for
+     attachment, but gets the cleanup RPC from the context. *)
+  Context.set_test_rpc __context rpc ;
+  with_disks ~__context disks @@ fun vdis ->
+  with_temp_fd @@ fun fd ->
+  let write_entry (name, data) =
+    let hdr = Tar.Header.make name (Int64.of_int (String.length data)) in
+    Tar_helpers.write_block hdr
+      (fun fd -> Unixext.really_write_string fd data)
+      fd
+  in
+  List.iter write_entry entries ;
+  let position () = Unix.lseek fd 0 Unix.SEEK_CUR in
+  let end_of_disks = position () in
+  (* The caller, not the VDI receiver, consumes any trailing table. *)
+  ( match format with
+  | `Xva (0 | 1) ->
+      write_entry ("checksums.xml", "<value/>")
+  | _ ->
+      ()
+  ) ;
+  Tar_helpers.write_end fd ;
+  rewind fd ;
+  let state =
+    match format with
+    | `Xva export_vsn ->
+        let version = {(Importexport.this_version __context) with export_vsn} in
+        Stream_vdi.recv_all ignore fd __context rpc Ref.null version force vdis
+    | `Tar ->
+        Stream_vdi.recv_all_vdi ignore fd __context rpc Ref.null
+          ~checksum_state:Inline_only ~force:false vdis
+  in
+  Alcotest.(check int) "end of VDI data" end_of_disks (position ()) ;
+  state
+
+let first = "Ref:0/00000000"
+
+let second = "Ref:0/00000001"
+
+let half_mib = 512 * 1024
+
+let test_recv_v0 () =
+  let a = String.make half_mib 'a' in
+  let b = String.make half_mib 'b' in
+  let c = String.make half_mib 'c' in
+  let chunks = [(first, a); (second, b); ("Ref:1/00000000", c)] in
+  match receive (`Xva 0) [("Ref:0", a ^ b); ("Ref:1", c)] chunks with
+  | Trailing_only table ->
+      Alcotest.(check (slist (pair string string) compare))
+        "SHA1 checksums across VDIs"
+        (List.map (fun (name, data) -> (name, sha1 data)) chunks)
+        table
+  | _ ->
+      Alcotest.fail "Missing computed checksums"
+
+let expect_bad_checksum f =
+  match f () with
+  | exception Stream_vdi.Invalid_checksum _ ->
+      ()
+  | _ ->
+      Alcotest.fail "Accepted an incorrect checksum"
+
+let test_recv_v1 () =
+  let data = String.make (2 * half_mib) 'a' in
+  let run checksum =
+    receive (`Xva 1)
+      [("Ref:0", data)]
+      [(first, data); (first ^ ".checksum", checksum)]
+  in
+  expect_bad_checksum (fun () -> run (sha1 "b")) ;
+  match run (sha1 data) with
+  | Inline_and_trailing ->
+      ()
+  | _ ->
+      Alcotest.fail "Expected a trailing table after the inline checksum"
+
+let check_inline_only = function
+  | Stream_vdi.Inline_only ->
+      ()
+  | _ ->
+      Alcotest.fail "Unexpected trailing table"
+
+let test_recv_v2_sparse () =
+  let a = String.make half_mib 'a' in
+  let b = String.make half_mib 'b' in
+  let chunk (name, data) = [(name, data); (name ^ ".xxhash", xxhash data)] in
+  receive (`Xva 2)
+    [("Ref:0", a ^ String.make half_mib '\000' ^ b)]
+    (List.concat_map chunk [(first, a); ("Ref:0/00000002", b)])
+  |> check_inline_only
+
+let test_recv_padded_tar () =
+  let a = String.make (half_mib + 1) 'a' in
+  let b = String.make (half_mib - 1) 'b' in
+  let chunk (i, data) =
+    let name = Printf.sprintf "%s/%08d" Xapi_globs.vdi_tar_export_dir i in
+    [(name, data); (name ^ ".checksum", sha1 data)]
+  in
+  receive `Tar
+    [(Xapi_globs.vdi_tar_export_dir, a ^ b)]
+    (List.concat_map chunk [(0, a); (1, b)])
+  |> check_inline_only
+
+let test_recv_bad_checksum () =
+  let a = String.make half_mib 'a' in
+  let b = String.make half_mib 'b' in
+  let checksum = xxhash b in
+  let entries =
+    [
+      (first, a)
+    ; (first ^ ".xxhash", checksum)
+    ; (second, b)
+    ; (second ^ ".xxhash", checksum)
+    ]
+  in
+  let run force = receive ~force (`Xva 2) [("Ref:0", a ^ b)] entries in
+  expect_bad_checksum (fun () -> run false) ;
+  check_inline_only (run true)
+
+let test_recv_wrong_checksum_name () =
+  let data = String.make (2 * half_mib) 'a' in
+  match
+    receive ~force:true (`Xva 2)
+      [("Ref:0", data)]
+      [(first, data); (second ^ ".checksum", sha1 data)]
+  with
+  | exception Stream_vdi.Failure _ ->
+      ()
+  | _ ->
+      Alcotest.fail "Accepted a checksum for another chunk"
+
 let test =
   [
     ("parse_header vhd-tool shape", `Quick, test_parse_header_vhd_tool)
@@ -191,4 +378,16 @@ let test =
   ; ("chunk numbers: zero skipped", `Quick, test_chunks_zero_is_skipped)
   ; ("chunk numbers: dedup within chunk", `Quick, test_chunks_dedup_within_chunk)
   ; ("chunk numbers: respects offset", `Quick, test_chunks_respects_offset)
+  ; ("recv_all: XVA v0 across two VDIs", `Quick, test_recv_v0)
+  ; ("recv_all: XVA v1 leaves the trailing table unread", `Quick, test_recv_v1)
+  ; ("recv_all: sparse XVA v2 with xxHash", `Quick, test_recv_v2_sparse)
+  ; ("recv_all_vdi: padded TAR chunks", `Quick, test_recv_padded_tar)
+  ; ( "recv_all: only force permits a bad checksum"
+    , `Quick
+    , test_recv_bad_checksum
+    )
+  ; ( "recv_all: force still checks chunk names"
+    , `Quick
+    , test_recv_wrong_checksum_name
+    )
   ]
