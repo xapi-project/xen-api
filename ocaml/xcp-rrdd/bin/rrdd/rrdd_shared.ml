@@ -144,10 +144,17 @@ let send_rrd ?(session_id : string option)
   let open Xmlrpc_client in
   with_transport transport
     (with_http request (fun (_response, fd) ->
-         try Rrd_unix.to_fd ~internal:true rrd fd with e -> log_backtrace e
+         try
+           Rrd_unix.to_fd ~internal:true rrd fd ;
+           finish_upload fd ;
+           debug "Sending RRD complete."
+         with e ->
+           error "Failed to send RRD for object uuid=%s to %s: %s" uuid
+             (Xmlrpc_client.string_of_transport transport)
+             (Printexc.to_string e) ;
+           log_backtrace e
      )
-    ) ;
-  debug "Sending RRD complete."
+    )
 
 let archive_rrd_internal ?(transport = None) ~uuid ~rrd () =
   match transport with

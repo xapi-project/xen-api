@@ -375,6 +375,32 @@ let with_transport ?(stunnel_wait_disconnect = true) transport f =
             )
       )
 
+exception Upload_failed of string
+
+let () =
+  Printexc.register_printer (function
+    | Upload_failed reason ->
+        Some (Printf.sprintf "Upload_failed(%s)" reason)
+    | _ ->
+        None
+    )
+
+let finish_upload ?(timeout = 30.) fd =
+  Unix.setsockopt_float fd Unix.SO_RCVTIMEO timeout ;
+  let buf = Bytes.create 1 in
+  match Unix.read fd buf 0 (Bytes.length buf) with
+  | 0 ->
+      ()
+  | _ ->
+      raise (Upload_failed "the receiver reported an error")
+  | exception Unix.(Unix_error ((EAGAIN | EWOULDBLOCK), _, _)) ->
+      raise
+        (Upload_failed
+           (Printf.sprintf "no answer from the receiver after %.0f seconds"
+              timeout
+           )
+        )
+
 let with_http request f s =
   try Http_client.rpc s request (fun response s -> f (response, s))
   with Unix.Unix_error (Unix.ECONNRESET, _, _) -> raise Connection_reset
