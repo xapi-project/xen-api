@@ -1357,7 +1357,7 @@ let create_or_get_host_on_master __context rpc session_id (host_ref, host) :
       ) ;
       (* Copy the suspend image SR *)
       let my_suspend_image_sr =
-        Db.Host.get_crash_dump_sr ~__context ~self:host_ref
+        Db.Host.get_suspend_image_sr ~__context ~self:host_ref
       in
       if my_suspend_image_sr <> Ref.null then (
         let my_suspend_image_sr_rec =
