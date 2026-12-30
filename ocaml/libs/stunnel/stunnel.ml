@@ -337,14 +337,20 @@ let disconnect_with_pid ?(wait = true) ?(force = false) pid =
 
 let disconnect ?(wait = true) ?(force = false) x =
   ignore_exn Unixfd.safe_close x.fd ;
-  ( match disconnect_with_pid ~wait ~force x.pid with
-  | Killed ->
-      D.warn "stunnel %d had to be killed: a peer still held its stdio"
-        (getpid x.pid)
-  | Exited ->
-      D.debug "stunnel disconnect: peer exited"
-  | Running ->
-      D.debug "stunnel disconnect: peer still running"
+  ( match x.pid with
+  | Nopid ->
+      (* already disconnected, or moved *)
+      ()
+  | StdFork _ | FEFork _ -> (
+    match disconnect_with_pid ~wait ~force x.pid with
+    | Killed ->
+        D.warn "stunnel %d had to be killed: a peer still held its stdio"
+          (getpid x.pid)
+    | Exited ->
+        D.debug "stunnel disconnect: peer exited"
+    | Running ->
+        D.debug "stunnel disconnect: peer still running"
+  )
   ) ;
   (* make disconnect idempotent, need to do it here,
      due to the recursive call *)
@@ -737,7 +743,10 @@ let test host port =
     )
   done
 
-let move_out_exn t = {t with fd= Safe.move_exn t.fd}
+let move_out_exn t =
+  let moved = {t with fd= Safe.move_exn t.fd} in
+  t.pid <- Nopid ;
+  moved
 
 let with_moved_exn t f =
   Safe.within (Safe.move_exn t.fd) @@ fun fd -> f {t with fd}

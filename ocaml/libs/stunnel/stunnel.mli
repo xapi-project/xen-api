@@ -98,6 +98,9 @@ val diagnose_failure : t -> unit
 val test : string -> int -> unit
 
 val move_out_exn : t -> t
+(** [move_out_exn t] returns a new owner for the connection and the process of
+    [t], to keep them after the end of {!with_connect}. [t] cannot be used any
+    more, and disconnecting it has no effect. *)
 
 val with_moved_exn : t -> (t -> 'd) -> 'd
 
