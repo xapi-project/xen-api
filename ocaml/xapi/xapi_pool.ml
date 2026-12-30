@@ -1224,7 +1224,39 @@ let pre_join_checks ~__context ~rpc ~session_id ~force =
   assert_no_hosts_in_updating () ;
   assert_sm_features_compatible ()
 
-let rec create_or_get_host_on_master __context rpc session_id (host_ref, host) :
+let create_or_get_sr_on_master __context rpc session_id (_sr_ref, sr) :
+    API.ref_SR =
+  let my_uuid = sr.API.sR_uuid in
+  try Client.SR.get_by_uuid ~rpc ~session_id ~uuid:my_uuid
+  with _ ->
+    if sr.API.sR_is_tools_sr then (* find the tools SR and return it *)
+      try
+        Client.SR.get_all_records ~rpc ~session_id
+        |> List.find (fun (_, sr) -> sr.API.sR_is_tools_sr)
+        |> fun (ref, _) -> ref
+      with Not_found ->
+        Helpers.internal_error "can't find SR %s of tools iso" my_uuid
+    else (
+      debug "Found no SR with uuid = '%s' on the master, so creating one."
+        my_uuid ;
+      let ref =
+        Client.SR.introduce ~rpc ~session_id ~uuid:my_uuid
+          ~name_label:sr.API.sR_name_label
+          ~name_description:sr.API.sR_name_description ~_type:sr.API.sR_type
+          ~content_type:sr.API.sR_content_type ~shared:false
+          ~sm_config:sr.API.sR_sm_config
+      in
+      (* copy other-config into newly created sr record: *)
+      no_exn
+        (fun () ->
+          Client.SR.set_other_config ~rpc ~session_id ~self:ref
+            ~value:sr.API.sR_other_config
+        )
+        () ;
+      ref
+    )
+
+let create_or_get_host_on_master __context rpc session_id (host_ref, host) :
     API.ref_host =
   let my_uuid = host.API.host_uuid in
   let new_host_ref =
@@ -1354,38 +1386,6 @@ let rec create_or_get_host_on_master __context rpc session_id (host_ref, host) :
       ref
   in
   new_host_ref
-
-and create_or_get_sr_on_master __context rpc session_id (_sr_ref, sr) :
-    API.ref_SR =
-  let my_uuid = sr.API.sR_uuid in
-  try Client.SR.get_by_uuid ~rpc ~session_id ~uuid:my_uuid
-  with _ ->
-    if sr.API.sR_is_tools_sr then (* find the tools SR and return it *)
-      try
-        Client.SR.get_all_records ~rpc ~session_id
-        |> List.find (fun (_, sr) -> sr.API.sR_is_tools_sr)
-        |> fun (ref, _) -> ref
-      with Not_found ->
-        Helpers.internal_error "can't find SR %s of tools iso" my_uuid
-    else (
-      debug "Found no SR with uuid = '%s' on the master, so creating one."
-        my_uuid ;
-      let ref =
-        Client.SR.introduce ~rpc ~session_id ~uuid:my_uuid
-          ~name_label:sr.API.sR_name_label
-          ~name_description:sr.API.sR_name_description ~_type:sr.API.sR_type
-          ~content_type:sr.API.sR_content_type ~shared:false
-          ~sm_config:sr.API.sR_sm_config
-      in
-      (* copy other-config into newly created sr record: *)
-      no_exn
-        (fun () ->
-          Client.SR.set_other_config ~rpc ~session_id ~self:ref
-            ~value:sr.API.sR_other_config
-        )
-        () ;
-      ref
-    )
 
 let create_or_get_pbd_on_master __context rpc session_id (_pbd_ref, pbd) :
     API.ref_PBD =
