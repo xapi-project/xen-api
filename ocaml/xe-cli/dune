@@ -1,12 +1,18 @@
+(library
+  (name xe_filenames)
+  (modules xe_filenames)
+  (libraries astring fpath xapi-cli-protocol)
+)
+
 (executable
   (modes exe)
   (name newcli)
+  (modules newcli options)
   (public_name xe)
   (package xe)
   (libraries
     astring
     
-    fpath
     safe-resources
     stunnel
     threads
@@ -18,5 +24,6 @@
     xapi-cli-protocol
     xapi-stdext-pervasives
     xapi-stdext-unix
+    xe_filenames
   )
 )

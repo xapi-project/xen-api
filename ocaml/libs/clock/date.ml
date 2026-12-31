@@ -109,6 +109,10 @@ let to_rfc3339 {t; tz} =
   let tz = print_tz tz in
   Printf.sprintf "%04i%02i%02iT%02i:%02i:%02i%s" y mon d h min s tz
 
+(* The dates of [to_rfc3339] already have no hyphens *)
+let to_iso8601_basic d =
+  to_rfc3339 d |> String.split_on_char ':' |> String.concat ""
+
 (* Extracted from tondering.dk/claus/cal/chrweek.php#calcdow *)
 let weekday ~year ~mon ~day =
   let a = (14 - mon) / 12 in
