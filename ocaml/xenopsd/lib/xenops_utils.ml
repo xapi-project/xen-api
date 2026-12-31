@@ -685,3 +685,64 @@ let xenstore_encoded_entry_size_bytes key value =
      hence the `char_max_encoded_length` table above to determine the largest encoding among the two.
   *)
   entry_overhead + str_max_encoded_length key + str_max_encoded_length value
+
+(* Wait while the balloon driver of a domain is active, for at most [timeout]
+   seconds, and with [stall_timeout], only while the memory of the domain in
+   KiB, which [memory ()] returns, has changed within that many seconds, or
+   [may_end_early ()] returns false: a driver that is still active once its
+   guest has stopped giving or taking memory is not about to finish, but it
+   may move again later, and ending the wait must not lose that chance when
+   nothing better can be done then. [may_end_early] is called only once the
+   memory has not changed for [stall_timeout], every second while it does not
+   change and [may_end_early] returns false; by default it returns true.
+   [wait_inactive s] waits for at most [s] seconds and returns whether the
+   driver is no longer active; [now ()] is a monotonic time in seconds.
+   Without [stall_timeout], wait once, for the whole timeout, and do not call
+   [memory] or [may_end_early]. Raise Ballooning_timeout_before_migration if
+   the driver is still active. *)
+let wait_balloon_driver ?stall_timeout ?(may_end_early = fun () -> true)
+    ~timeout ~now ~memory ~wait_inactive () =
+  let give_up fmt =
+    Printf.ksprintf
+      (fun msg ->
+        info "The balloon driver is still active %s: not waiting any more" msg ;
+        raise (Xenopsd_error Ballooning_timeout_before_migration)
+      )
+      fmt
+  in
+  match stall_timeout with
+  | None ->
+      if not (wait_inactive timeout) then give_up "after %.0f s" timeout
+  | Some stall ->
+      let deadline = now () +. timeout in
+      (* whether the wait went on after a stall, since the last change *)
+      let went_on = ref false in
+      let rec wait last changed =
+        let remaining = deadline -. now () in
+        if remaining <= 0. then
+          give_up "after %.0f s, with its domain at %Ld KiB" timeout last ;
+        if not (wait_inactive (Float.min 1. remaining)) then
+          let memory' = memory () and t = now () in
+          if memory' <> last then (
+            went_on := false ;
+            wait memory' t
+          ) else if t -. changed >= stall then
+            if may_end_early () then
+              give_up
+                "and its domain has stayed at %Ld KiB for %.0f s (%.0f s at \
+                 most)"
+                last (t -. changed) stall
+            else (
+              if not !went_on then
+                debug
+                  "The balloon driver is still active and its domain has \
+                   stayed at %Ld KiB for %.0f s, but nothing would be gained \
+                   by giving up now: waiting for up to %.0f s"
+                  last (t -. changed) timeout ;
+              went_on := true ;
+              wait last changed
+            )
+          else
+            wait last changed
+      in
+      wait (memory ()) (now ())
