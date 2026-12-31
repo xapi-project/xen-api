@@ -223,10 +223,18 @@ let do_set_shadow_multiplier_nolock vm m () =
   else
     DB.write vm.Vm.id {d with Domain.shadow_multiplier= m}
 
+(* TESTING: when set, the next VM.set_memory_dynamic_range sets the range,
+   then fails, as when squeezed fails to rebalance *)
+let fail_next_range = ref false
+
 let do_set_memory_dynamic_range_nolock vm min max () =
   let d = DB.read_exn vm.Vm.id in
+  let fail = !fail_next_range in
+  fail_next_range := false ;
   DB.write vm.Vm.id
-    {d with Domain.memory_dynamic_min= min; memory_dynamic_max= max}
+    {d with Domain.memory_dynamic_min= min; memory_dynamic_max= max} ;
+  if fail then
+    raise (Xenopsd_error (Internal_error "simulated failure to rebalance"))
 
 let add_vif vm vif () =
   let d = DB.read_exn vm in
@@ -617,6 +625,8 @@ module VM = struct
     with_lock m (request_shutdown_nolock vm reason)
 
   let wait_shutdown _ _vm _reason _timeout = true
+
+  let assert_can_save _vm = ()
 
   let save _ _cb vm flags data vgpu_data _pre_suspend_callback =
     with_lock m (save_nolock vm flags data vgpu_data)
