@@ -2819,8 +2819,8 @@ module VM = struct
             internal_error "can't mount %s (not a file or block dev)" path
       )
 
-  let wait_ballooning task vm =
-    on_domain task vm (fun _ xs _ _ di ->
+  let wait_ballooning ?stall_timeout ?may_end_early task vm =
+    on_domain task vm (fun xc xs _ _ di ->
         let domid = di.Xenctrl.domid in
         let balloon_active_path =
           xs.Xs.getdomainpath domid ^ "/control/balloon-active"
@@ -2833,24 +2833,45 @@ module VM = struct
         | None | Some "0" ->
             ()
         (* Ballooning in progress, we need to wait *)
-        | Some _ -> (
+        | Some _ ->
             let watches =
               [
                 Watch.value_to_become balloon_active_path "0"
               ; Watch.key_to_disappear balloon_active_path
               ]
             in
-            (* raise Cancelled on task cancellation and Watch.Timeout on timeout *)
-            try
-              cancellable_watch (Domain domid) watches [] task ~xs
-                ~timeout:!Xenopsd.additional_ballooning_timeout
-                ()
-              |> ignore
-            with Watch.Timeout _ ->
-              raise
-                (Xenops_interface.Xenopsd_error
-                   Ballooning_timeout_before_migration
-                )
+            (* raise Cancelled on task cancellation *)
+            let wait_inactive timeout =
+              try
+                cancellable_watch (Domain domid) watches [] task ~xs ~timeout ()
+              with Watch.Timeout _ -> false
+            in
+            (* tot_pages, read only with [stall_timeout] *)
+            let memory () =
+              let pages =
+                try (Xenctrl.domain_getinfo xc domid).Xenctrl.total_memory_pages
+                with _ -> di.Xenctrl.total_memory_pages
+              in
+              Xenctrl.pages_to_kib (Int64.of_nativeint pages)
+            in
+            let now () =
+              Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
+            in
+            wait_balloon_driver ?stall_timeout ?may_end_early
+              ~timeout:!Xenopsd.additional_ballooning_timeout
+              ~now ~memory ~wait_inactive ()
+    )
+
+  let get_memory_offset vm =
+    with_xs (fun xs ->
+        match domid_of_uuid ~xs (uuid_of_vm vm) with
+        | None ->
+            0L
+        | Some domid -> (
+            (* written by squeezed once the guest has booted *)
+            let path = xs.Xs.getdomainpath domid ^ "/memory/memory-offset" in
+            try xs.Xs.read path |> Int64.of_string |> Memory.bytes_of_kib
+            with Xs_protocol.Enoent _ | Failure _ -> 0L
           )
     )
 
