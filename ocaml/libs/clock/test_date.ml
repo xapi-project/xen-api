@@ -141,6 +141,14 @@ let tests =
     let formatted = of_unix_time unix_timestamp |> to_rfc822 in
     check_string "String is properly RFC-822-formatted" expected formatted
   in
+  let test_iso8601_basic () =
+    let check date expected =
+      check_string date expected (date |> of_iso8601 |> to_iso8601_basic)
+    in
+    check "2020-12-10T17:19:20Z" "20201210T171920Z" ;
+    check "2020-12-10T17:19:20+03:00" "20201210T171920+0300" ;
+    check "2020-12-10T17:19:20-02:30" "20201210T171920-0230"
+  in
   let test_no_timezone_to_unix () =
     (* this is allowed, but it will print a warning to stdout *)
     let missing_tz_no_dash = "20201210T17:19:20" in
@@ -183,6 +191,7 @@ let tests =
     , test_no_timezone_to_unix
     )
   ; ("RFC 822 formatting", `Quick, test_email_dates)
+  ; ("ISO 8601 basic formatting", `Quick, test_iso8601_basic)
   ]
 
 let () = Alcotest.run "Date" [("Conversions", tests)]

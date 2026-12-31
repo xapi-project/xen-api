@@ -46,6 +46,10 @@ val to_rfc3339 : t -> string
 (** Convert date/time to an RFC-3339-formatted string. It also complies with
     the ISO 8601 format *)
 
+val to_iso8601_basic : t -> string
+(** Convert date/time to a string in the ISO 8601 basic format, which has
+    neither hyphens in the date nor colons: 20201210T171920Z *)
+
 val of_iso8601 : string -> t
 (** Convert ISO 8601 formatted string to a date/time value. Timezone can be
     missing from the string, but that means some conversions will assume UTC,
