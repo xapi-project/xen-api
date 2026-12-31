@@ -4660,7 +4660,7 @@ let vgpu_record rpc session_id vgpu =
   let pci_record p =
     ref (ToGet (fun () -> Client.PCI.get_record ~rpc ~session_id ~self:p))
   in
-  let xp () = lzy_get (pci_record (x ()).API.vGPU_PCI) in
+  let xp () = lzy_get (pci_record (x ()).API.vGPU_attached_PCI) in
   {
     setref=
       (fun r ->

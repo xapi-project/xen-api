@@ -7899,10 +7899,26 @@ module VGPU = struct
             ~default_value:(Some (VString "")) "extra_args"
             "Extra arguments for vGPU and passed to demu"
         ; field ~qualifier:DynamicRO ~ty:(Ref _pci)
-            ~lifecycle:[(Published, rel_quebec, "")]
+            ~lifecycle:
+              [
+                (Published, rel_quebec, "")
+              ; (Deprecated, "26.25.0", "Use VGPU.attached_PCI instead")
+              ]
             ~default_value:(Some (VRef null_ref)) "PCI"
             "Device passed trough to VM, either as full device or SR-IOV \
-             virtual function"
+             virtual function. Deprecated: use attached_PCI. While a VM \
+             migrates within a pool whose hosts run different versions, this \
+             may name the virtual function reserved on the destination."
+        ; field ~qualifier:DynamicRO ~ty:(Ref _pci) ~lifecycle:[]
+            ~default_value:(Some (VRef null_ref)) "attached_PCI"
+            "Device passed through to the VM, either as full device or SR-IOV \
+             virtual function, on the host it runs on. During a migration, \
+             this names the device the VM holds on the source host."
+        ; field ~qualifier:DynamicRO ~ty:(Ref _pci) ~lifecycle:[]
+            ~internal_only:true ~default_value:(Some (VRef null_ref))
+            "scheduled_to_be_assigned_to"
+            "SR-IOV virtual function reserved for this vGPU on the destination \
+             of a migration"
         ]
       ()
 end

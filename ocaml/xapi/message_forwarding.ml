@@ -1511,6 +1511,8 @@ functor
         Db.VM.get_VGPUs ~__context ~self:vm
         |> List.iter (fun vgpu ->
             Db.VGPU.set_scheduled_to_be_resident_on ~__context ~self:vgpu
+              ~value:Ref.null ;
+            Db.VGPU.set_scheduled_to_be_assigned_to ~__context ~self:vgpu
               ~value:Ref.null
         ) ;
         (* pcis *)
@@ -1527,6 +1529,25 @@ functor
           | _ ->
               ()
           )
+
+      (* While an intra-pool vGPU migration runs through a host on another
+         version than the coordinator, the legacy VGPU.PCI names the VF
+         reserved on the destination; see Vgpuops.assign_virtual_function. *)
+      let with_legacy_vgpu_pcis_reconciled ~__context ~vm f =
+        let source = Db.VM.get_resident_on ~__context ~self:vm in
+        match f () with
+        | result ->
+            log_and_ignore_exn (fun () ->
+                Vgpuops.take_legacy_pcis ~__context ~vm
+            ) ;
+            result
+        | exception e ->
+            Backtrace.is_important e ;
+            log_and_ignore_exn (fun () ->
+                if Db.VM.get_resident_on ~__context ~self:vm = source then
+                  Vgpuops.restore_legacy_pcis ~__context ~vm
+            ) ;
+            raise e
 
       (* Notes on memory checking/reservation logic:
          When computing the hosts free memory we consider all VMs resident_on (ie running
@@ -2502,11 +2523,13 @@ functor
                 ) ;
             (* Make sure the target has enough memory to receive the VM *)
             let snapshot = Db.VM.get_record ~__context ~self:vm in
-            reserve_memory_for_vm ~__context ~vm ~host ~snapshot
-              ~host_op:`vm_migrate (fun () ->
-                if Db.VM.get_VGPUs ~__context ~self:vm <> [] then
-                  Xapi_stats.incr_pool_vgpu_migration_count () ;
-                forward_vm_op ~local_fn ~__context ~vm ~remote_fn
+            with_legacy_vgpu_pcis_reconciled ~__context ~vm (fun () ->
+                reserve_memory_for_vm ~__context ~vm ~host ~snapshot
+                  ~host_op:`vm_migrate (fun () ->
+                    if Db.VM.get_VGPUs ~__context ~self:vm <> [] then
+                      Xapi_stats.incr_pool_vgpu_migration_count () ;
+                    forward_vm_op ~local_fn ~__context ~vm ~remote_fn
+                )
             )
         ) ;
         Vm_message.create ~__context ~vm
@@ -2612,13 +2635,15 @@ functor
                     clear_reservations ~__context ~vm
                 )
               in
-              finally
-                (fun () ->
-                  allocate_vm_to_host ~__context ~vm ~host ~snapshot
-                    ~host_op:`vm_migrate () ;
-                  forward_internal_async ()
-                )
-                clear_migrate_op
+              with_legacy_vgpu_pcis_reconciled ~__context ~vm (fun () ->
+                  finally
+                    (fun () ->
+                      allocate_vm_to_host ~__context ~vm ~host ~snapshot
+                        ~host_op:`vm_migrate () ;
+                      forward_internal_async ()
+                    )
+                    clear_migrate_op
+              )
         in
         let result =
           with_vm_operation ~__context ~self:vm ~doc:"VM.migrate_send"

@@ -997,6 +997,22 @@ let upgrade_secureboot_certificates_state =
       )
   }
 
+let upgrade_vgpu_attached_pci =
+  {
+    description= "Set VGPU.attached_PCI from VGPU.PCI"
+  ; version= (fun x -> x < (5, 913))
+  ; fn=
+      (fun ~__context ->
+        List.iter
+          (fun self ->
+            let pci = Db.VGPU.get_PCI ~__context ~self in
+            if Db.is_valid_ref __context pci then
+              Db.VGPU.set_attached_PCI ~__context ~self ~value:pci
+          )
+          (Db.VGPU.get_all ~__context)
+      )
+  }
+
 let rules =
   [
     upgrade_domain_type
@@ -1028,6 +1044,7 @@ let rules =
   ; upgrade_update_guidance
   ; upgrade_ca_fingerprints
   ; upgrade_secureboot_certificates_state
+  ; upgrade_vgpu_attached_pci
   ]
 
 (* Maybe upgrade most recent db *)

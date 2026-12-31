@@ -106,8 +106,12 @@ let allocate_vgpu_to_gpu ?(dry_run = false) ?(pre_allocate_list = []) ~__context
           ~value:hd ;
       (vgpu.vgpu_ref, hd) :: pre_allocate_list
 
-(* Take a PCI device and assign it to the VM *)
+(* Take a PCI device and assign it to the VM. VGPU.PCI is deprecated, but
+   other pools read it to find the VF assigned to the VM in a cross-pool
+   migration, and hosts on older versions read it, so it mirrors
+   VGPU.attached_PCI. *)
 let add_pcis_to_vm ~__context _host vm vgpu pci =
+  Db.VGPU.set_attached_PCI ~__context ~self:vgpu.vgpu_ref ~value:pci ;
   Db.VGPU.set_PCI ~__context ~self:vgpu.vgpu_ref ~value:pci ;
   (* Add a platform key to the VM if any of the PCIs are integrated GPUs;
    * otherwise remove the key. *)
@@ -117,6 +121,72 @@ let add_pcis_to_vm ~__context _host vm vgpu pci =
   if pci_bus = 0 && Xapi_pci_helpers.igd_is_whitelisted ~__context pci then
     Db.VM.add_to_platform ~__context ~self:vm ~key:Xapi_globs.igd_passthru_key
       ~value:"true"
+
+(* Reserve [vf] on [host], the destination of a migration of a running VM.
+   VGPU.attached_PCI keeps naming the VF the VM holds on [source] until the
+   destination's pool_migrate_complete moves it to the reserved one. Hosts on
+   another version than the coordinator take the destination VF only from the
+   legacy VGPU.PCI, and don't move it on completion, so point VGPU.PCI at it
+   while either end of the migration runs one. *)
+let reserve_vf_for_migration ~__context ~source host vgpu vf =
+  Db.VGPU.set_scheduled_to_be_assigned_to ~__context ~self:vgpu.vgpu_ref
+    ~value:vf ;
+  let same_as_coordinator host =
+    Helpers.Checks.RPU.are_host_versions_same_on_master ~__context ~host
+  in
+  if not (same_as_coordinator source && same_as_coordinator host) then
+    Db.VGPU.set_PCI ~__context ~self:vgpu.vgpu_ref ~value:vf
+
+let assign_virtual_function ~__context host vm vgpu vf =
+  let source = Db.VM.get_resident_on ~__context ~self:vm in
+  let held = Db.VGPU.get_attached_PCI ~__context ~self:vgpu.vgpu_ref in
+  if Db.is_valid_ref __context source && Db.is_valid_ref __context held then
+    reserve_vf_for_migration ~__context ~source host vgpu vf
+  else
+    add_pcis_to_vm ~__context host vm vgpu vf
+
+(* The vGPUs of [vm] whose legacy VGPU.PCI differs from VGPU.attached_PCI.
+   In a pool on one version they never differ. *)
+let diverged_legacy_pcis ~__context ~vm =
+  Db.VM.get_VGPUs ~__context ~self:vm
+  |> List.filter_map (fun vgpu ->
+      let attached = Db.VGPU.get_attached_PCI ~__context ~self:vgpu in
+      let legacy = Db.VGPU.get_PCI ~__context ~self:vgpu in
+      if attached <> legacy then
+        Some (vgpu, attached, legacy)
+      else
+        None
+  )
+
+let take_legacy_pcis ~__context ~vm =
+  let host = Db.VM.get_resident_on ~__context ~self:vm in
+  diverged_legacy_pcis ~__context ~vm
+  |> List.iter (fun (vgpu, attached, legacy) ->
+      if
+        Db.is_valid_ref __context legacy
+        && Db.PCI.get_host ~__context ~self:legacy = host
+      then (
+        debug
+          "%s: VGPU %s of VM %s migrated to VF %s; setting attached_PCI from %s"
+          __FUNCTION__ (Ref.string_of vgpu) (Ref.string_of vm)
+          (Ref.string_of legacy) (Ref.string_of attached) ;
+        Db.VGPU.set_attached_PCI ~__context ~self:vgpu ~value:legacy
+      )
+  )
+
+let restore_legacy_pcis ~__context ~vm =
+  let still_held pci =
+    Db.is_valid_ref __context pci
+    && List.mem vm (Db.PCI.get_attached_VMs ~__context ~self:pci)
+  in
+  diverged_legacy_pcis ~__context ~vm
+  |> List.iter (fun (vgpu, attached, _) ->
+      if still_held attached then (
+        debug "%s: restoring PCI %s of VGPU %s for VM %s" __FUNCTION__
+          (Ref.string_of attached) (Ref.string_of vgpu) (Ref.string_of vm) ;
+        Db.VGPU.set_PCI ~__context ~self:vgpu ~value:attached
+      )
+  )
 
 let reserve_free_virtual_function ~__context vm impl pf =
   let host = Db.PCI.get_host ~__context ~self:pf in
@@ -186,7 +256,7 @@ let add_vgpus_to_vm ~__context host vm vgpus =
           in
           Db.PGPU.get_PCI ~__context ~self:pgpu
           |> reserve_free_virtual_function ~__context vm impl
-          |> add_pcis_to_vm ~__context host vm vgpu
+          |> assign_virtual_function ~__context host vm vgpu
       | None ->
           Pool_features.assert_enabled ~__context ~f:Features.VGPU ;
           debug "Creating virtual VGPUs" ;
@@ -221,7 +291,7 @@ let list_pcis_for_passthrough ~__context ~vm :
         None
     | vgpu ->
         (* The GPU PCI devices that xapi manages may have dependencies *)
-        let pci = Db.VGPU.get_PCI ~__context ~self:vgpu in
+        let pci = Db.VGPU.get_attached_PCI ~__context ~self:vgpu in
         let dependent_pcis = Db.PCI.get_dependencies ~__context ~self:pci in
         pci :: dependent_pcis
         |> List.map (Pciops.pcidev_of_pci ~__context)
