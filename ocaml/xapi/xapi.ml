@@ -278,7 +278,7 @@ let check_no_other_masters () =
                   "Host %s did not answer the no-other-masters check in time; \
                    carrying on without it"
                   (Db.Host.get_uuid ~__context ~self:href) ;
-                Db_gc.expire_host_heartbeat ~__context href
+                Host_heartbeat.expire ~__context href
             )
         | e ->
             (* if we couldn't contact slave then carry on regardless
@@ -313,11 +313,7 @@ let on_master_restart ~__context =
      will mark the slave offline again before the regular heartbeat turns up. *)
   debug "sending an immediate heartbeat" ;
   Helpers.log_exn_continue "sending an immediate heartbeat"
-    (fun () ->
-      Helpers.call_emergency_mode_functions
-        (Pool_role.get_master_address ())
-        (Db_gc.send_one_heartbeat ~__context)
-    )
+    (fun () -> Host_heartbeat.send_now ~__context)
     () ;
   debug
     "attempting to set Host_metrics.live to true immediately (unless I'm in \
@@ -1360,7 +1356,7 @@ let server_init () =
             )
           ; ( "heartbeat thread"
             , [Startup.NoExnRaising; Startup.OnThread]
-            , Db_gc.start_heartbeat_thread
+            , Host_heartbeat.start_thread
             )
           ; ( "trust root synchronization with coordinator"
             , [Startup.OnlySlave; Startup.NoExnRaising]
