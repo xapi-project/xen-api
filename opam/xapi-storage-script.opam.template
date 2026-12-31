@@ -22,7 +22,7 @@ depends: [
   "rpclib"
   "rpclib-lwt"
   "sexplib0"
-  "xapi-idl" {>= "0.10.0"}
+  "xapi-idl"
   "clock"
   "xapi-storage"
 ]
