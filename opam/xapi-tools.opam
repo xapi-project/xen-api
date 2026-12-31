@@ -12,6 +12,7 @@ depends: [
   "astring"
   "base64"
   "cmdliner"
+  "conf-libev"
   "cstruct-unix"
   "fmt"
   "logs"

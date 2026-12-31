@@ -372,6 +372,8 @@
   astring
   base64
   cmdliner
+  ; lwt uses select, limited to 1024 file descriptors, without it
+  conf-libev
   cstruct-unix
   fmt
   logs
@@ -542,6 +544,8 @@
   cmdliner
   cohttp
   cohttp-lwt
+  ; lwt uses select, limited to 1024 file descriptors, without it
+  conf-libev
   conf-libssl
   (cstruct
    (>= "3.0.0"))
@@ -648,6 +652,8 @@
   (depends
     qcow-stream
     cmdliner
+    ; lwt uses select, limited to 1024 file descriptors, without it
+    conf-libev
     xapi-consts
     yojson
   )
