@@ -2012,6 +2012,7 @@ let bind ~volume_script_dir =
 
   let module DP = DPImpl (RuntimeMeta) in
   S.DP.destroy2 DP.dp_destroy2 ;
+  S.DP.destroy_stale (u "DP.destroy_stale") ;
   S.DP.attach_info DP.dp_attach_info_impl ;
 
   let module DATA = DATAImpl (RuntimeMeta) in

@@ -39,6 +39,9 @@ module DP = struct
   let destroy2 ctx ~dbg ~dp ~sr ~vdi ~vm ~allow_leak =
     Storage_interface.unimplemented __FUNCTION__
 
+  let destroy_stale ctx ~dbg ~dp ~sr ~vdi ~vm ~allow_leak =
+    Storage_interface.unimplemented __FUNCTION__
+
   let attach_info ctx ~dbg ~sr ~vdi ~dp ~vm =
     Storage_interface.unimplemented __FUNCTION__
 

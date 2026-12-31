@@ -576,7 +576,7 @@ functor
               )
               (Sr.find vdi sr_t)
 
-      (* Attempt to clear leaked datapaths associed with this vdi *)
+      (* Attempt to clear leaked datapaths associated with this vdi *)
       let remove_datapaths_andthen_nolock context ~dbg ~sr ~vdi ?vm which next =
         let dpv =
           match Host.find sr !Host.host with
@@ -972,7 +972,8 @@ functor
       (** [destroy_sr context dp sr allow_leak vdi_already_locked] attempts to free
         		    the resources associated with [dp] in [sr]. If [vdi_already_locked] then
         		    it is assumed that all VDIs are already locked. *)
-      let destroy_sr context ~dbg ~dp ~sr ~sr_t ~allow_leak vdi_already_locked =
+      let destroy_sr context ~dbg ~dp ~sr ~sr_t ~allow_leak
+          ?(only_stale = false) vdi_already_locked =
         (* Every VDI in use by this session should be detached and deactivated
            This code makes the assumption that a datapath is only on 0 or 1 VDIs. However, it retains debug code (identified below) to verify this.
            It also assumes that the VDIs associated with a datapath don't change during its execution - again it retains debug code to verify this.
@@ -1025,8 +1026,24 @@ functor
               locker vdi (fun () ->
                   try
                     let vm = Vdi.get_dp_vm dp vdi_t in
-                    VDI.destroy_datapath_nolock context ~dbg ~dp ~sr ~vdi ~vm
-                      ~allow_leak ;
+                    (* If [only_stale], only remove non-live datapaths
+                       (attached but not activated). To avoid TOCTOU issues,
+                       re-check the VDI state under the lock () *)
+                    if only_stale then
+                      match Sr.find vdi sr_t with
+                      | Some vdi_t -> (
+                        match Vdi.get_dp_state dp vdi_t with
+                        | Vdi_automaton.Attached _ ->
+                            VDI.destroy_datapath_nolock context ~dbg ~dp ~sr
+                              ~vdi ~vm ~allow_leak
+                        | _ ->
+                            ()
+                      )
+                      | _ ->
+                          ()
+                    else
+                      VDI.destroy_datapath_nolock context ~dbg ~dp ~sr ~vdi ~vm
+                        ~allow_leak ;
                     None
                   with e -> Some e
               )
@@ -1079,12 +1096,13 @@ functor
         ) ;
         failure
 
-      let destroy' context ~dbg ~dp ~allow_leak =
+      let destroy' ?only_stale context ~dbg ~dp ~allow_leak =
         info "DP.destroy dbg:%s dp:%s allow_leak:%b" dbg dp allow_leak ;
         let failures =
           Host.list !Host.host
           |> List.filter_map (fun (sr, sr_t) ->
-              destroy_sr context ~dbg ~dp ~sr ~sr_t ~allow_leak false
+              destroy_sr context ~dbg ~dp ~sr ~sr_t ~allow_leak ?only_stale
+                false
           )
         in
         match (failures, allow_leak) with
@@ -1107,6 +1125,13 @@ functor
           dp (s_of_sr sr) (s_of_vdi vdi) (s_of_vm vm) allow_leak ;
         let dbg = Debug_info.to_string di in
         destroy' context ~dbg ~dp ~allow_leak
+
+      let destroy_stale context ~dbg ~dp ~sr ~vdi ~vm:_ ~allow_leak =
+        with_dbg ~name:"DP.destroy_stale" ~dbg @@ fun di ->
+        info "DP.destroy_stale dbg:%s dp:%s sr:%s vdi:%s allow_leak:%b" dbg dp
+          (s_of_sr sr) (s_of_vdi vdi) allow_leak ;
+        let dbg = Debug_info.to_string di in
+        destroy' context ~dbg ~dp ~allow_leak ~only_stale:true
 
       let diagnostics _context () =
         let srs = Host.list !Host.host in
