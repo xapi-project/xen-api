@@ -444,8 +444,7 @@ functor
             Sr.add_or_replace vdi new_vdi_t sr_t ;
             new_vdi_t
           with
-          | Storage_interface.Storage_error
-              (Internal_error "Storage_access.No_VDI") as e
+          | Storage_utils.No_VDI as e
             when op = Vdi_automaton.Deactivate || op = Vdi_automaton.Detach ->
               error
                 "Storage_smapiv1_wrapper: caught exception %s while doing %s . \
