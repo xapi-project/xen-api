@@ -52,6 +52,21 @@ val with_transport :
 (** [with_transport transport f] calls [f fd] with [fd] connected via
     	the requested [transport] *)
 
+exception Upload_failed of string
+
+val finish_upload : ?timeout:float -> Unix.file_descr -> unit
+(** [finish_upload ?timeout fd] is to be called once all the data of an upload
+    has been written to [fd]. It waits until the receiver closes the connection,
+    for at most [timeout] seconds (30 by default). Closing [fd] without waiting
+    can make stunnel lose the end of the data.
+    The receiver must be able to find the end of the data by itself. It is not
+    told that there is no more data, because its stunnel would then close the
+    connection after one second (TIMEOUTclose), whether it has finished or not.
+    Raises [Upload_failed] if the receiver sends anything, as it only does this
+    to report an error, or if it does not close the connection in time.
+    The connection cannot be used any more, so it must not come from the
+    stunnel cache. *)
+
 val with_http :
      Http.Request.t
   -> (Http.Response.t * Unix.file_descr -> 'a)
