@@ -1188,6 +1188,20 @@ let create_params =
     ; param_release= numbered_release "26.0.0"
     ; param_default= Some (VSet [])
     }
+  ; {
+      param_type= String
+    ; param_name= "iscsi_iqn"
+    ; param_doc= "The initiator IQN for the host"
+    ; param_release= numbered_release "26.25.0-next"
+    ; param_default= Some (VString "")
+    }
+  ; {
+      param_type= Bool
+    ; param_name= "multipathing"
+    ; param_doc= "Specifies whether multipathing is enabled"
+    ; param_release= numbered_release "26.25.0-next"
+    ; param_default= Some (VBool false)
+    }
   ]
 
 let create =
@@ -1207,6 +1221,11 @@ let create =
            configured for new host"
         )
       ; (Changed, "25.38.0-next", "Added --https_only to disable http")
+      ; ( Changed
+        , "26.25.0-next"
+        , "Added --iscsi_iqn --multipathing options to keep these settings \
+           when a host joins a pool"
+        )
       ]
     ~versioned_params:create_params ~doc:"Create a new host record"
     ~result:(Ref _host, "Reference to the newly created host object.")
