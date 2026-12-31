@@ -955,7 +955,7 @@ let redo_log_ha_enabled_during_runtime __context =
   ) else (
     info "Switching on HA redo log." ;
     Redo_log.enable_and_flush
-      (Context.database_of __context |> Xapi_database.Db_ref.get_database)
+      (Context.database_of __context)
       ha_redo_log Xapi_globs.ha_metadata_vdi_reason
     (* upon the first attempt to write a delta, it will realise that a DB flush
      * is necessary as the I/O process will not be running *)

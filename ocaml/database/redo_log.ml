@@ -16,7 +16,9 @@ open Xapi_stdext_unix
 
 let with_lock = Xapi_stdext_threads.Threadext.Mutex.execute
 
-module R = Debug.Make (struct let name = "redo_log" end)
+let r_brand = "redo_log"
+
+module R = Debug.Make (struct let name = r_brand end)
 
 (** By default, logging from redo_log is disabled in xapi.conf. To
     get some logging to debug CA-379472, introduce a second loging
@@ -100,20 +102,37 @@ let ready_to_write = ref true
 
 let is_enabled log = !(log.enabled)
 
+let is_active log = is_enabled log && not log.read_only
+
+(* [any_active] caches [RedoLogSet.exists is_active !all_redo_logs] so that
+   database writes can check it without taking a lock. It is recomputed,
+   under [enabled_mutex], after every change to a log's [enabled] flag. A
+   log's [read_only] is fixed at creation, and a log is created disabled and
+   disabled before deletion, so adding or removing a log never changes it. *)
+let any_active = Atomic.make false
+
+let enabled_mutex = Mutex.create ()
+
+let set_enabled log value =
+  with_lock enabled_mutex (fun () ->
+      log.enabled := value ;
+      Atomic.set any_active (RedoLogSet.exists is_active !all_redo_logs)
+  )
+
 let enable_existing log vdi_reason =
   D.info "Enabling use of redo log" ;
   log.device := get_static_device vdi_reason ;
-  log.enabled := true
+  set_enabled log true
 
 let enable_block_existing log path =
   D.info "Enabling use of redo log" ;
   log.device := Some path ;
-  log.enabled := true
+  set_enabled log true
 
 let disable log =
   D.info "Disabling use of redo log" ;
   log.device := None ;
-  log.enabled := false
+  set_enabled log false
 
 (* ------------------------------------------------------------------------------------------------ *)
 (* Functions relating to whether the latest attempt to read/write the redo-log succeeded or failed. *)
@@ -816,11 +835,7 @@ let delete log =
 (* Helper functions for interacting with multiple redo_logs *)
 let with_active_redo_logs f =
   with_lock redo_log_creation_mutex (fun () ->
-      let active_redo_logs =
-        RedoLogSet.filter
-          (fun log -> is_enabled log && not log.read_only)
-          !all_redo_logs
-      in
+      let active_redo_logs = RedoLogSet.filter is_active !all_redo_logs in
       RedoLogSet.iter f active_redo_logs
   )
 
@@ -896,74 +911,79 @@ let flush_db_exn db log =
   if not (flush_db_to_redo_log db log) then
     raise (RedoLogFailure "Cannot connect to redo log")
 
-let enable_and_flush db log reason =
+(* The database is read only after the log is enabled. [database_callback]
+   relies on this to skip deltas when [any_active] is false, see there. *)
+let enable_and_flush db_ref log reason =
   enable_existing log reason ;
-  with_lock redo_log_creation_mutex @@ fun () -> flush_db_exn db log
+  with_lock redo_log_creation_mutex @@ fun () ->
+  flush_db_exn (Db_ref.get_database db_ref) log
 
-let enable_block_and_flush db log path =
+let enable_block_and_flush db_ref log path =
   enable_block_existing log path ;
-  with_lock redo_log_creation_mutex @@ fun () -> flush_db_exn db log
+  with_lock redo_log_creation_mutex @@ fun () ->
+  flush_db_exn (Db_ref.get_database db_ref) log
 
 (* Write the given database to all active redo_logs *)
 let flush_db_to_all_active_redo_logs db =
   D.info "Flushing database to all active redo-logs" ;
   with_active_redo_logs (fun log -> ignore (flush_db_to_redo_log db log))
 
-(* Write a delta to all active redo_logs *)
+(* Write a delta to all active redo_logs.
+
+   Deltas are skipped without taking any lock when [any_active] is false.
+   This cannot lose a delta to a log that is being enabled concurrently:
+   [Db_ref.update_database] publishes the new database before the callbacks
+   run, so a writer that reads [any_active = false] did so before the
+   enabling thread set it to true. That thread reads the database only
+   afterwards, in [enable_and_flush] or [enable_block_and_flush], so the
+   full database it flushes already contains the skipped write. A writer
+   that reads [true] goes on to [with_active_redo_logs] and writes to the
+   log, serialised with the flush by [redo_log_creation_mutex]. Logs enabled with
+   [enable_existing] are played back rather than flushed, and xapi enables
+   those at startup before the database is written to. *)
 let database_callback event db =
-  let to_write =
-    match event with
-    | Db_cache_types.RefreshRow (_, _) ->
-        None
-    | Db_cache_types.WriteField (tblname, objref, fldname, oldval, newval) ->
+  let persistent_table tblname =
+    Schema.is_table_persistent (Db_cache_types.Database.schema db) tblname
+  in
+  let write entry =
+    with_active_redo_logs (fun log ->
+        write_delta
+          (Db_cache_types.Manifest.generation
+             (Db_cache_types.Database.manifest db)
+          )
+          entry
+          (fun () ->
+            (* the function which will be invoked if a database write is required instead of a delta *)
+            ignore (flush_db_to_redo_log db log)
+          )
+          log
+    )
+  in
+  match event with
+  | Db_cache_types.RefreshRow (_, _) | Db_cache_types.PreDelete (_, _) ->
+      ()
+  | Db_cache_types.WriteField (tblname, objref, fldname, oldval, newval) ->
+      if not (Debug.is_disabled r_brand Syslog.Debug) then
         R.debug "WriteField(%s, %s, %s, %s, %s)" tblname objref fldname
           (Schema.Value.marshal oldval)
           (Schema.Value.marshal newval) ;
-        if
-          Schema.is_field_persistent
-            (Db_cache_types.Database.schema db)
-            tblname fldname
-        then
-          Some
-            (WriteField (tblname, objref, fldname, Schema.Value.marshal newval))
-        else
-          None
-    | Db_cache_types.PreDelete (_, _) ->
-        None
-    | Db_cache_types.Delete (tblname, objref, _) ->
-        if
-          Schema.is_table_persistent (Db_cache_types.Database.schema db) tblname
-        then
-          Some (DeleteRow (tblname, objref))
-        else
-          None
-    | Db_cache_types.Create (tblname, objref, kvs) ->
-        if
-          Schema.is_table_persistent (Db_cache_types.Database.schema db) tblname
-        then
-          Some
-            (CreateRow
-               ( tblname
-               , objref
-               , List.map (fun (k, v) -> (k, Schema.Value.marshal v)) kvs
-               )
-            )
-        else
-          None
-  in
-  Option.iter
-    (fun entry ->
-      with_active_redo_logs (fun log ->
-          write_delta
-            (Db_cache_types.Manifest.generation
-               (Db_cache_types.Database.manifest db)
-            )
-            entry
-            (fun () ->
-              (* the function which will be invoked if a database write is required instead of a delta *)
-              ignore (flush_db_to_redo_log db log)
-            )
-            log
-      )
-    )
-    to_write
+      if
+        Schema.is_field_persistent
+          (Db_cache_types.Database.schema db)
+          tblname fldname
+        && Atomic.get any_active
+      then
+        write
+          (WriteField (tblname, objref, fldname, Schema.Value.marshal newval))
+  | Db_cache_types.Delete (tblname, objref, _) ->
+      if persistent_table tblname && Atomic.get any_active then
+        write (DeleteRow (tblname, objref))
+  | Db_cache_types.Create (tblname, objref, kvs) ->
+      if persistent_table tblname && Atomic.get any_active then
+        write
+          (CreateRow
+             ( tblname
+             , objref
+             , List.map (fun (k, v) -> (k, Schema.Value.marshal v)) kvs
+             )
+          )

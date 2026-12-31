@@ -37,16 +37,14 @@ val enable_existing : [< `RO | `RW] redo_log -> string -> unit
     The redo log is expected to contain some data to be played back.
  *)
 
-val enable_and_flush :
-  Db_cache_types.Database.t -> [< `RW] redo_log -> string -> unit
-(** Like {!enable_existing} but the redo log is freshly created and will trigger an immediate database flush  *)
+val enable_and_flush : Db_ref.t -> [< `RW] redo_log -> string -> unit
+(** Like {!enable_existing} but the redo log is freshly created and will trigger an immediate flush of the database read from the [Db_ref.t] after enabling *)
 
 val enable_block_existing : [< `RO] redo_log -> string -> unit
 (** Enables writing deltas to the block device. Subsequent modifications to the database will be persisted to the block device. Takes a path as argument to select the device to use. *)
 
-val enable_block_and_flush :
-  Db_cache_types.Database.t -> [< `RW] redo_log -> string -> unit
-(** Like {!enable_block_existing} but the redo log is freshly created and will trigger an immediate database flush  *)
+val enable_block_and_flush : Db_ref.t -> [< `RW] redo_log -> string -> unit
+(** Like {!enable_block_existing} but the redo log is freshly created and will trigger an immediate flush of the database read from the [Db_ref.t] after enabling *)
 
 val disable : _ redo_log -> unit
 (** Disables writing deltas to the block device. Subsequent modifications to the database will not be persisted to the block device. *)
