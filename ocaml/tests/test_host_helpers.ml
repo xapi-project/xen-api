@@ -50,7 +50,10 @@ let setup_test_oc_watcher () =
   let host1 = !Xapi_globs.localhost_ref in
   let host2 = Test_common.make_host ~__context () in
   let watcher =
-    Xapi_host_helpers.Configuration.watch_other_configs ~__context 0.0
+    Helpers.call_api_functions ~__context (fun rpc session_id ->
+        Xapi_host_helpers.Configuration.watch_other_configs ~__context ~rpc
+          ~session_id 0.0
+    )
   in
   let token = watcher ("", Helpers.rolling_upgrade_in_progress ~__context) in
   (__context, calls, host1, host2, watcher, token)
