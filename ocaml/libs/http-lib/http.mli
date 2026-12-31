@@ -87,6 +87,11 @@ module Request : sig
     ; host: string option
     ; user_agent: string option
     ; mutable close: bool
+    ; keep_alive_timeout: int option
+          (** Set by a server handing over the connection to another process,
+              when it intends to keep the connection open afterwards: for how
+              many seconds the response can promise to do so. Never set from
+              the headers sent by the client. *)
     ; additional_headers: (string * string) list
     ; body: string option
   }

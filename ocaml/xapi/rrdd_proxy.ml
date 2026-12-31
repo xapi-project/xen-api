@@ -169,17 +169,34 @@ let get_sr_rrd_forwarder (req : Http.Request.t) (s : Unix.file_descr) _ =
           )
   )
 
-(* Forward the request for obtaining RRD data updates to the RRDD HTTP handler. *)
+(* How long clients polling rrd_updates are told that they can keep an idle
+   connection open, in seconds. xapi itself does not close idle connections. *)
+let rrd_updates_keep_alive_timeout = 30
+
+(* Forward the request for obtaining RRD data updates to the RRDD HTTP handler.
+   Clients poll it every few seconds, so the connection is kept open, unless the
+   client asked to close it or RRDD does not confirm that it sent a complete
+   response: the client could otherwise wait forever for the missing part. *)
 let get_rrd_updates_forwarder (req : Http.Request.t) (s : Unix.file_descr) _ =
   (* Do not log this event, since commonly called. *)
   let query = req.Http.Request.query in
+  let forwarded_req =
+    if req.Http.Request.close then
+      req
+    else
+      {req with keep_alive_timeout= Some rrd_updates_keep_alive_timeout}
+  in
   req.Http.Request.close <- true ;
   Xapi_http.with_context ~dummy:true "Get RRD updates." req s (fun __context ->
       if List.mem_assoc "start" query then
-        ignore
-          (Xapi_services.hand_over_connection req s
-             !Rrd_interface.forwarded_path
-          )
+        match
+          Xapi_services.hand_over_connection forwarded_req s
+            !Rrd_interface.forwarded_path
+        with
+        | Some {Http.Response.code= "200"; _} ->
+            req.Http.Request.close <- false
+        | _ ->
+            ()
       else
         fail_req_with s "get_rrd_updates: missing the 'start' parameter"
           Http.http_400_badrequest
