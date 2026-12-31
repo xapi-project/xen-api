@@ -306,6 +306,76 @@ module VMUpdateSecurebootCertificatesOnBoot = Generic.MakeStateful (struct
       ]
 end)
 
+module VMSetHaRestartPriority = Generic.MakeStateful (struct
+  module Io = struct
+    (* (current_priority, current_ha_always_run, power_state, new_priority) *)
+    type input_t = string * bool * API.vm_power_state * string
+
+    (* (ha_restart_priority, ha_always_run) after the call *)
+    type output_t = string * bool
+
+    let string_of_input_t (prio, arf, ps, new_prio) =
+      Printf.sprintf "prio=%S arf=%b power_state=%s new_prio=%S" prio arf
+        (Record_util.vm_power_state_to_string ps)
+        new_prio
+
+    let string_of_output_t (prio, arf) =
+      Printf.sprintf "prio=%S arf=%b" prio arf
+  end
+
+  module State = Test_state.XapiDb
+
+  let name_label = "ha-restart-priority"
+
+  let load_input __context (ha_restart_priority, ha_always_run, power_state, _)
+      =
+    let self =
+      Test_common.make_vm ~__context ~name_label ~ha_restart_priority
+        ~ha_always_run ()
+    in
+    (* VM.create only allows Halted (or Suspended with a suspend VDI), so
+       set the power state directly in the database. *)
+    Db.VM.set_power_state ~__context ~self ~value:power_state
+
+  let extract_output __context (_, _, _, value) =
+    let self =
+      match Db.VM.get_by_name_label ~__context ~label:name_label with
+      | [vm] ->
+          vm
+      | _ ->
+          Alcotest.fail "expected exactly one test VM"
+    in
+    Xapi_vm.set_ha_restart_priority ~__context ~self ~value ;
+    ( Db.VM.get_ha_restart_priority ~__context ~self
+    , Db.VM.get_ha_always_run ~__context ~self
+    )
+
+  let tests =
+    let restart = Constants.ha_restart in
+    let best_effort = Constants.ha_restart_best_effort in
+    let no_priority = "" in
+    `QuickAndAutoDocumented
+      [
+        (* Leaving "restart" clears the flag, whatever the power state *)
+        ((restart, true, `Halted, best_effort), (best_effort, false))
+      ; ((restart, true, `Suspended, best_effort), (best_effort, false))
+      ; ((restart, true, `Running, best_effort), (best_effort, false))
+      ; ((restart, true, `Halted, no_priority), (no_priority, false))
+      ; ((restart, true, `Suspended, no_priority), (no_priority, false))
+      ; ((restart, true, `Running, no_priority), (no_priority, false))
+        (* Entering "restart" sets the flag only on a running VM *)
+      ; ((best_effort, false, `Running, restart), (restart, true))
+      ; ((best_effort, false, `Suspended, restart), (restart, false))
+      ; ((best_effort, false, `Halted, restart), (restart, false))
+      ; ((no_priority, false, `Running, restart), (restart, true))
+      ; ((no_priority, false, `Suspended, restart), (restart, false))
+      ; ((no_priority, false, `Halted, restart), (restart, false))
+        (* A stale flag is cleared *)
+      ; ((best_effort, true, `Halted, no_priority), (no_priority, false))
+      ; ((best_effort, true, `Halted, restart), (restart, false))
+      ]
+end)
+
 let tests =
   [
     ("test_vm_set_bios_strings", VMSetBiosStrings.tests)
@@ -315,4 +385,5 @@ let tests =
   ; ( "test_vm_update_secureboot_certificates_on_boot"
     , VMUpdateSecurebootCertificatesOnBoot.tests
     )
+  ; ("test_vm_set_ha_restart_priority", VMSetHaRestartPriority.tests)
   ]
