@@ -14,6 +14,8 @@ POOL_DB_BACKUP=/var/backup/pool-database-${DATE}
 [ -e ${POOL_DB_BACKUP} ] && rm -f ${POOL_DB_BACKUP}
 mkdir -p $(dirname ${POOL_DB_BACKUP})
 
+# Called through the EXIT trap below, which ShellCheck does not follow.
+# shellcheck disable=SC2329
 function cleanup {
   # Remove the backup of the pool-database. 
   # We only need it to be present in the tar file.
@@ -32,9 +34,25 @@ xe pool-dump-database file-name=${POOL_DB_BACKUP}
 # (as it might contain large sparse files).  The directories themselves still need to
 # exist, however, for xapi to function correctly.
 
-tar --exclude 'tmp/*' --exclude 'tmp/.*' --exclude 'var/crash/*' --exclude 'var/crash/.*' \
+# xapi writes temp files in /var/lib/xcp that can be half written when tar reads them.
+# tar exits 1 if a file changed while it was archived. xapi replaces state.db by rename,
+# so the archived copy is still complete, and only that case is accepted.
+
+TAR_STATUS=0
+{ TAR_ERR=$(tar --exclude 'tmp/*' --exclude 'tmp/.*' \
+    --exclude 'var/crash/*' --exclude 'var/crash/.*' \
     --exclude 'var/log/audit*' \
     --exclude 'var/xsconfig/*' --exclude 'var/xsconfig/.*' \
     --exclude 'var/xapi/[0-9a-f]*-[0-9a-f]*-[0-9a-f]*-[0-9a-f]*-[0-9a-f]*' \
+    --exclude 'var/lib/xcp/*.tmp' \
     --warning='no-file-ignored' \
-    --sparse --preserve-permissions --to-stdout --gzip --one-file-system -C / -c . boot/efi
+    --sparse --preserve-permissions --to-stdout --gzip --one-file-system -C / -c . boot/efi \
+    2>&1 1>&3 3>&-) || TAR_STATUS=$?; } 3>&1
+if [ -n "${TAR_ERR}" ]; then printf '%s\n' "${TAR_ERR}" >&2; fi
+
+if [ "${TAR_STATUS}" -eq 1 ] \
+   && printf '%s\n' "${TAR_ERR}" | grep -q -E '^tar: .*: file changed as we read it$' \
+   && ! printf '%s\n' "${TAR_ERR}" | grep -q -v -E '^tar: .*: file changed as we read it$'; then
+  TAR_STATUS=0
+fi
+exit ${TAR_STATUS}
