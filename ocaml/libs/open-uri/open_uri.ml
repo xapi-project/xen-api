@@ -57,11 +57,7 @@ let with_open_uri ?verify_cert uri f =
       let verify_cert =
         Option.value ~default:(Stunnel_client.pool ()) verify_cert
       in
-      let process (s : Stunnel.t) =
-        finally
-          (fun () -> f Safe_resources.Unixfd.(!(s.Stunnel.fd)))
-          (fun () -> Stunnel.disconnect s)
-      in
+      let process (s : Stunnel.t) = f Safe_resources.Unixfd.(!(s.Stunnel.fd)) in
       match (Uri.host uri, Uri.port uri) with
       | Some host, Some port ->
           Stunnel.with_connect ~verify_cert host port process
