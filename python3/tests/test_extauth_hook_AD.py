@@ -4,8 +4,11 @@ Test module for extauth_hook_ad
 
 import logging
 import os
+import stat
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from python3.tests.import_helper import import_file_as_module, mocked_modules
 
@@ -212,19 +215,99 @@ class TestNssConfig(TestCase):
 @patch("extauth_hook_AD.open")
 class TestSshdConfig(TestCase):
     def test_ad_not_enabled(self, mock_open, mock_install, mock_run_cmd):
-        expected_config = "ChallengeResponseAuthentication no"
         # mock empty file exists
         mock_open.return_value.__enter__.return_value.readlines.return_value = []
         sshd = SshdConfig(mock_session, args_bd_winbind, False)
         sshd.apply()
-        self.assertTrue(line_exists_in_config(sshd._lines, expected_config))
+        for expected_config in (
+            "KbdInteractiveAuthentication no",
+            "ChallengeResponseAuthentication no",
+        ):
+            self.assertTrue(line_exists_in_config(sshd._lines, expected_config))
         mock_run_cmd.assert_called()
 
     def test_ad_enabled(self, mock_open, mock_install, mock_run_cmd):
-        expected_config = "ChallengeResponseAuthentication yes"
         # mock empty file exists
         mock_open.return_value.__enter__.return_value.readlines.return_value = []
         sshd = SshdConfig(mock_session, args_bd_winbind, True)
         sshd.apply()
-        self.assertTrue(line_exists_in_config(sshd._lines, expected_config))
+        for expected_config in (
+            "KbdInteractiveAuthentication yes",
+            "ChallengeResponseAuthentication yes",
+        ):
+            self.assertTrue(line_exists_in_config(sshd._lines, expected_config))
         mock_run_cmd.assert_called()
+
+
+PACKAGED_SSHD_CONFIG = """# sshd_config header
+PermitRootLogin yes
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+GSSAPIAuthentication no
+GSSAPICleanupCredentials no
+UsePAM yes
+"""
+
+
+@pytest.fixture(name="sshd")
+def fixture_sshd(tmp_path, monkeypatch):
+    """Redirect the sshd configuration paths of the hook to tmp_path"""
+    sshd_config = tmp_path / "sshd_config"
+    dropin = tmp_path / "sshd_config.d" / "50-xapi-extauth-AD.conf"
+    monkeypatch.setattr(testee, "SSHD_CONFIG", str(sshd_config))
+    monkeypatch.setattr(testee, "SSHD_DROPIN_DIR", str(dropin.parent))
+    monkeypatch.setattr(testee, "SSHD_DROPIN", str(dropin))
+    monkeypatch.setattr(testee, "run_cmd", MagicMock())
+    include = "Include {}/*.conf\n".format(dropin.parent)
+    return sshd_config, dropin, include
+
+
+def test_sshd_dropin(sshd):
+    """When sshd_config includes the drop-in directory first, use a drop-in"""
+    sshd_config, dropin, include = sshd
+    sshd_config.write_text(include + PACKAGED_SSHD_CONFIG)
+
+    SshdConfig(mock_session, args_bd_winbind, True).apply()
+    lines = dropin.read_text().splitlines()
+    for key in SshdConfig.ad_keys:
+        assert "{} yes".format(key) in lines
+    assert stat.S_IMODE(dropin.stat().st_mode) == 0o600
+    assert stat.S_IMODE(dropin.parent.stat().st_mode) == 0o700
+    assert sshd_config.read_text() == include + PACKAGED_SSHD_CONFIG
+    testee.run_cmd.assert_called_with(
+        ["/usr/bin/systemctl", "reload-or-restart", "sshd"]
+    )
+
+    SshdConfig(mock_session, args_bd_winbind, False).apply()
+    lines = dropin.read_text().splitlines()
+    for key in SshdConfig.ad_keys:
+        assert "{} no".format(key) in lines
+    assert sshd_config.read_text() == include + PACKAGED_SSHD_CONFIG
+
+    # An up to date drop-in is not rewritten
+    mtime = dropin.stat().st_mtime_ns
+    SshdConfig(mock_session, args_bd_winbind, False).apply()
+    assert dropin.stat().st_mtime_ns == mtime
+
+
+@pytest.mark.parametrize("include_last", [False, True])
+def test_sshd_no_dropin(sshd, include_last):
+    """
+    Without an Include of the drop-in directory before the other directives,
+    which it could not override, the settings are written to sshd_config
+    """
+    sshd_config, dropin, include = sshd
+    sshd_config.write_text(PACKAGED_SSHD_CONFIG + (include if include_last else ""))
+    sshd_config.chmod(0o600)
+
+    SshdConfig(mock_session, args_bd_winbind, True).apply()
+    lines = sshd_config.read_text().splitlines()
+    for key in SshdConfig.ad_keys:
+        assert "{} yes".format(key) in lines
+    assert not dropin.exists()
+
+    SshdConfig(mock_session, args_bd_winbind, False).apply()
+    lines = sshd_config.read_text().splitlines()
+    for key in SshdConfig.ad_keys:
+        assert "{} no".format(key) in lines
+    assert stat.S_IMODE(sshd_config.stat().st_mode) == 0o600
