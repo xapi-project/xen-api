@@ -22,6 +22,19 @@ module TaskSet = Set.Make (struct
   let compare = compare
 end)
 
+(* State of [wait_for_all_inner] during one round, i.e. between two calls
+   to Event.from. It is updated at each call to Event.from. *)
+type wait_state = {
+    task_set: TaskSet.t
+        (** Tasks we are still waiting for. A task leaves the set when it is
+        finished (no longer pending, or destroyed). *)
+  ; next_new_tasks: TaskSet.t
+        (** Tasks that Event.from has not reported yet. At the first round,
+        it contains all tasks. Then we check them at each round. *)
+  ; completed_task_count: int
+        (** Number of finished tasks since the beginning of the wait. *)
+}
+
 (* Return once none of the tasks have a `pending status. *)
 let wait_for_all_inner ~rpc ~session_id ~all_timeout ~tasks ~callback
     ~on_progress =
@@ -42,13 +55,75 @@ let wait_for_all_inner ~rpc ~session_id ~all_timeout ~tasks ~callback
       (fun task l -> Printf.sprintf "task/%s" (Ref.string_of task) :: l)
       task_set []
   in
-  let rec wait ~token ~task_set ~completed_task_count ~classes =
-    if TaskSet.is_empty task_set then
+  (* Return false if [task] is no longer in the database (for example, the
+     GC destroyed it). *)
+  let task_exists task =
+    try
+      ignore @@ Client.Task.get_status ~rpc ~session_id ~self:task ;
+      true
+    with
+    | Api_errors.Server_error (code, _) when code = Api_errors.handle_invalid ->
+      false
+  in
+  (* [task] is finished (no longer pending, or destroyed): stop waiting for it
+     and call [callback]. We also wait for the tasks that [callback] returns.
+     They are new, so we add them to [next_new_tasks] too. Do nothing if we are
+     not waiting for [task]. *)
+  let complete_task (s : wait_state) task : wait_state =
+    if TaskSet.mem task s.task_set then
+      let task_set = TaskSet.remove task s.task_set in
+      let completed_task_count = s.completed_task_count + 1 in
+      let tasks_to_add = callback completed_task_count task in
+      let task_set, next_new_tasks =
+        List.fold_left
+          (fun (set1, set2) task ->
+            (TaskSet.add task set1, TaskSet.add task set2)
+          )
+          (task_set, s.next_new_tasks)
+          tasks_to_add
+      in
+      {task_set; next_new_tasks; completed_task_count}
+    else
+      s
+  in
+  (* Check the tasks in [next_new_tasks] and empty it. Event.from does not
+     report a task that was created and destroyed since our token. So if a
+     task no longer exists, we complete it here. *)
+  let complete_destroyed_new_tasks (s : wait_state) : wait_state =
+    let new_tasks = s.next_new_tasks in
+    TaskSet.fold
+      (fun task s' ->
+        if task_exists task then
+          s'
+        else
+          complete_task s' task
+      )
+      new_tasks
+      {s with next_new_tasks= TaskSet.empty}
+  in
+  (* A task is finished if its status is not pending, or if it is destroyed
+     (event without record). *)
+  let handle_record (s : wait_state) (e : Event_helper.event_record) :
+      wait_state =
+    match e with
+    | Event_helper.Task (t, Some t_rec) ->
+        on_progress t s.completed_task_count t_rec.API.task_progress ;
+        if t_rec.API.task_status <> `pending then
+          complete_task s t
+        else
+          s
+    | Event_helper.Task (t, None) ->
+        complete_task s t
+    | _ ->
+        s
+  in
+  let rec wait ~token ~state ~classes =
+    if TaskSet.is_empty state.task_set then
       true
     else
       match timeout_span with
       | Some span when Mtime.Span.compare (Mtime_clock.count timer) span > 0 ->
-          let tasks = TaskSet.elements task_set in
+          let tasks = TaskSet.elements state.task_set in
           let tasks_str =
             tasks |> List.map Ref.really_pretty_and_small |> String.concat ","
           in
@@ -63,39 +138,12 @@ let wait_for_all_inner ~rpc ~session_id ~all_timeout ~tasks ~callback
           let records =
             List.map Event_helper.record_of_event event_from.events
           in
-          (* If any records indicate that a task is no longer pending, remove that task from the set. *)
-          let pending_task_set, completed_task_count =
-            List.fold_left
-              (fun (task_set', completed_task_count) record ->
-                match record with
-                | Event_helper.Task (t, Some t_rec) ->
-                    on_progress t completed_task_count t_rec.API.task_progress ;
-                    if
-                      TaskSet.mem t task_set'
-                      && t_rec.API.task_status <> `pending
-                    then
-                      let new_task_set = TaskSet.remove t task_set' in
-                      let completed_task_count = completed_task_count + 1 in
+          let state = complete_destroyed_new_tasks state in
 
-                      (* Call the callback function, wait for new tasks if any *)
-                      let tasks_to_add = callback completed_task_count t in
-                      let new_task_set =
-                        List.fold_left
-                          (fun task_set task -> TaskSet.add task task_set)
-                          new_task_set tasks_to_add
-                      in
-                      (new_task_set, completed_task_count)
-                    else
-                      (task_set', completed_task_count)
-                | _ ->
-                    (task_set', completed_task_count)
-              )
-              (task_set, completed_task_count)
-              records
-          in
-          wait ~token:event_from.Event_types.token ~task_set:pending_task_set
-            ~completed_task_count
-            ~classes:(get_new_classes pending_task_set)
+          let new_state = List.fold_left handle_record state records in
+
+          wait ~token:event_from.Event_types.token ~state:new_state
+            ~classes:(get_new_classes new_state.task_set)
   in
   let token = "" in
   let task_set =
@@ -103,7 +151,9 @@ let wait_for_all_inner ~rpc ~session_id ~all_timeout ~tasks ~callback
       (fun task_set' task -> TaskSet.add task task_set')
       TaskSet.empty tasks
   in
-  wait ~token ~task_set ~completed_task_count:0 ~classes
+  (* When calling first all tasks are considered as new ones *)
+  let state = {task_set; next_new_tasks= task_set; completed_task_count= 0} in
+  wait ~token ~state ~classes
 
 let wait_for_all ~rpc ~session_id ~tasks =
   wait_for_all_inner ~rpc ~session_id ~all_timeout:None ~tasks
