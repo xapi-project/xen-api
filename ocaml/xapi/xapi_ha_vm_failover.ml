@@ -1314,6 +1314,8 @@ let last_start_attempt : (API.ref_VM, float) Hashtbl.t = Hashtbl.create 10
    according to how hong the host becomes enabled since it is in HA live set. *)
 let tried_best_eff_vms = ref VMMap.empty
 
+let lost_best_effort = ref []
+
 (* Takes the current live_set and number of hosts we're planning to handle, updates the host records in the database
    and restarts any offline protected VMs *)
 let restart_auto_run_vms ~__context ~last_live_set ~live_set n =
@@ -1321,6 +1323,7 @@ let restart_auto_run_vms ~__context ~last_live_set ~live_set n =
      	   all VMs that are "running" or "paused" with resident_on set to one of the hosts that is now dead
   *)
   debug "restart_auto_run_vms called" ;
+  if last_live_set = [] then lost_best_effort := [] ;
   let hosts = Db.Host.get_all ~__context in
   (* Keep a list of all the VMs whose power-states we force to Halted to use later in the
      	   'best-effort' restart code. Note that due to the weakly consistent database this is not
@@ -1376,8 +1379,10 @@ let restart_auto_run_vms ~__context ~last_live_set ~live_set n =
   (* ensure all vms resident_on this host running or paused have their powerstates reset *)
   List.iter
     (fun vm ->
-      if Xapi_vm_lifecycle_helpers.is_live ~__context ~self:vm then
+      if Xapi_vm_lifecycle_helpers.is_live ~__context ~self:vm then (
+        lost_best_effort := vm :: !lost_best_effort ;
         Xapi_vm_lifecycle.force_state_reset ~__context ~self:vm ~value:`Halted
+      )
     )
     !reset_vms ;
   (* host_post_declare_dead may take a long time if the SR is locked *)
@@ -1659,14 +1664,25 @@ let restart_auto_run_vms ~__context ~last_live_set ~live_set n =
         (* Carefully decide which best-effort VMs should attempt to start. *)
         let all_prot_is_ok = List.for_all (fun (_, r) -> r = Ok ()) started in
         let is_better = List.compare_lengths live_set last_live_set > 0 in
+        let lost =
+          List.filter_map
+            (fun vm ->
+              try
+                let r = Db.VM.get_record ~__context ~self:vm in
+                if is_best_effort r then
+                  Some (vm, r)
+                else
+                  None
+              with _ -> None
+            )
+            !lost_best_effort
+        in
+        (* Forget VMs that started or were deleted, so a later shutdown sticks *)
+        lost_best_effort := List.map fst lost ;
         ( match (all_prot_is_ok, is_better, last_live_set = live_set) with
           | true, true, _ ->
-              (* Try to start all the best-effort halted VMs when HA is being
-               enabled or some hosts are transiting to HA live.
-               The DB has been updated by Xapi_vm_lifecycle.force_state_reset.
-               Read again. *)
               tried_best_eff_vms := VMMap.empty ;
-              Db.VM.get_all_records ~__context
+              lost
           | true, false, true ->
               (* Retry for best-effort VMs which attepmted but failed last time. *)
               let to_retry, m = revalidate_tried !tried_best_eff_vms in

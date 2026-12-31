@@ -1393,9 +1393,148 @@ module Slave1EvacuationPlan = Generic.MakeStateful (struct
       ]
 end)
 
+module BestEffortRestart = struct
+  module T = Test_common
+
+  (* Records each VM start attempt and fails it, so the VM stays Halted *)
+  let setup () =
+    let __context = T.make_test_database () in
+    let starts = ref [] in
+    let test_rpc (call : Rpc.call) =
+      match (call.Rpc.name, call.Rpc.params) with
+      | "Async.VM.start", [_; vm_rpc; _; _] ->
+          starts := API.ref_VM_of_rpc vm_rpc :: !starts ;
+          Rpc.
+            {
+              success= false
+            ; contents=
+                Rpc.Enum [Rpc.String "INTERNAL_ERROR"; Rpc.String "test"]
+            ; is_notification= false
+            }
+      | _ ->
+          Mock_rpc.rpc __context call
+    in
+    Context.set_test_rpc __context test_rpc ;
+    (__context, !Xapi_globs.localhost_ref, T.make_host ~__context (), starts)
+
+  let started starts = List.sort compare (List.map Ref.string_of !starts)
+
+  let restart ~__context ~last ~live =
+    Xapi_ha_vm_failover.restart_auto_run_vms ~__context ~last_live_set:last
+      ~live_set:live 0
+
+  let best_effort ~__context ?(power_state = `Halted) ?(resident_on = Ref.null)
+      name =
+    let vm =
+      T.make_vm ~__context ~name_label:name
+        ~ha_restart_priority:Constants.ha_restart_best_effort ~power_state ()
+    in
+    Db.VM.set_power_state ~__context ~self:vm ~value:power_state ;
+    Db.VM.set_resident_on ~__context ~self:vm ~value:resident_on ;
+    vm
+
+  let test_ha_enable_starts_nothing () =
+    let __context, localhost, dead, starts = setup () in
+    ignore (best_effort ~__context "halted-1") ;
+    ignore (best_effort ~__context "halted-2") ;
+    restart ~__context ~last:[] ~live:[localhost; dead] ;
+    Alcotest.(check (list string))
+      "halted VMs not started on HA enable" [] (started starts)
+
+  let test_lost_vm_restarted_when_host_returns () =
+    let __context, localhost, dead, starts = setup () in
+    let vm =
+      best_effort ~__context ~power_state:`Running ~resident_on:dead "lost"
+    in
+    restart ~__context ~last:[localhost; dead] ~live:[localhost] ;
+    starts := [] ;
+    restart ~__context ~last:[localhost] ~live:[localhost; dead] ;
+    Alcotest.(check (list string))
+      "lost VM restarted when its host returns"
+      [Ref.string_of vm]
+      (started starts)
+
+  let test_shut_down_after_ha_start_not_restarted () =
+    let __context, localhost, dead, starts = setup () in
+    let vm =
+      best_effort ~__context ~power_state:`Running ~resident_on:dead "lost"
+    in
+    restart ~__context ~last:[localhost; dead] ~live:[localhost] ;
+    Db.VM.set_power_state ~__context ~self:vm ~value:`Running ;
+    restart ~__context ~last:[localhost; dead] ~live:[localhost; dead] ;
+    Db.VM.set_power_state ~__context ~self:vm ~value:`Halted ;
+    starts := [] ;
+    restart ~__context ~last:[localhost] ~live:[localhost; dead] ;
+    Alcotest.(check (list string))
+      "VM shut down on purpose stays down" [] (started starts)
+
+  let test_monitor_restart_forgets_lost_vms () =
+    let __context, localhost, dead, starts = setup () in
+    ignore
+      (best_effort ~__context ~power_state:`Running ~resident_on:dead "lost") ;
+    restart ~__context ~last:[localhost; dead] ~live:[localhost] ;
+    starts := [] ;
+    restart ~__context ~last:[] ~live:[localhost; dead] ;
+    Alcotest.(check (list string))
+      "lost VMs forgotten when the HA monitor starts" [] (started starts)
+
+  let test_lost_snapshot_not_restarted () =
+    let __context, localhost, dead, starts = setup () in
+    let vm =
+      best_effort ~__context ~power_state:`Running ~resident_on:dead "lost"
+    in
+    restart ~__context ~last:[localhost; dead] ~live:[localhost] ;
+    Db.VM.set_is_a_snapshot ~__context ~self:vm ~value:true ;
+    starts := [] ;
+    restart ~__context ~last:[localhost] ~live:[localhost; dead] ;
+    Alcotest.(check (list string))
+      "snapshot of a lost VM not restarted" [] (started starts)
+
+  let test_lost_vm_deleted_not_restarted () =
+    let __context, localhost, dead, starts = setup () in
+    let vm =
+      best_effort ~__context ~power_state:`Running ~resident_on:dead "lost"
+    in
+    restart ~__context ~last:[localhost; dead] ~live:[localhost] ;
+    Db.VM.destroy ~__context ~self:vm ;
+    starts := [] ;
+    restart ~__context ~last:[localhost] ~live:[localhost; dead] ;
+    Alcotest.(check (list string))
+      "deleted lost VM not restarted" [] (started starts)
+
+  let tests =
+    [
+      ( "halted VMs not started on HA enable"
+      , `Quick
+      , test_ha_enable_starts_nothing
+      )
+    ; ( "lost VM restarted when its host returns"
+      , `Quick
+      , test_lost_vm_restarted_when_host_returns
+      )
+    ; ( "VM shut down on purpose after HA start not restarted"
+      , `Quick
+      , test_shut_down_after_ha_start_not_restarted
+      )
+    ; ( "lost VMs forgotten when HA monitor starts"
+      , `Quick
+      , test_monitor_restart_forgets_lost_vms
+      )
+    ; ( "snapshot of lost VM not restarted"
+      , `Quick
+      , test_lost_snapshot_not_restarted
+      )
+    ; ( "deleted lost VM not restarted"
+      , `Quick
+      , test_lost_vm_deleted_not_restarted
+      )
+    ]
+end
+
 let tests =
   [
     ("plan_for_n_failures", PlanForNFailures.tests)
+  ; ("ha best-effort restart", BestEffortRestart.tests)
   ; ( "anti-affinity spread evenly plan"
     , Slave1EvacuationVMAntiAffinitySpreadEvenlyPlan.tests
     )
